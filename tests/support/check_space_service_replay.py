@@ -12,9 +12,11 @@ managed symbols they stay spelled. Replaying four times the records must
 cost less than eight times as much: linear replay costs about four, and a
 replay that rebuilds the match index on every removal about sixteen.
 """
+import atexit
 import importlib.util
 from pathlib import Path
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,10 +32,26 @@ Client, S, E = csp.Client, csp.S, csp.E
 SERVICE = str(Path(sys.argv[1]).resolve())
 SMALL, LARGE, LIMIT = 3000, 12000, 8.0
 
+# A check that fails, raises or is terminated still stops every service it
+# started: a service outlives its client otherwise.
+STARTED = []
+
+
+def stop_started():
+    for process in STARTED:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+atexit.register(stop_started)
+signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+
 
 def start(socket, data):
     process = subprocess.Popen([SERVICE, "--socket", socket, "--data", data],
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    STARTED.append(process)
     began = time.monotonic()
     while time.monotonic() - began < 600:
         if process.poll() is not None:
