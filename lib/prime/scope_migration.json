@@ -4,8 +4,8 @@
     {
       "source": "cwp.metta",
       "output": "cwp.metta",
-      "source_sha256": "18971d3638339e6aa5e20cc76bb0743c9b9ef4b662d27dd639b2c0f875067746",
-      "output_sha256": "18c11baf941de1c135641ef00c9eb12f1eaf980488e207d6be2db62157a307e1",
+      "source_sha256": "f1a67d4c3665105f0703f373261546ec36f60df60bebc52ebe1fc0440054375b",
+      "output_sha256": "588faa578534da5736d38a0acc0aabd674fddba87359d1ef7474e245d4f4f41d",
       "edits": 1,
       "code_diagnostics": 0
     },
