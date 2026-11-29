@@ -1,4 +1,4 @@
-; he-prime declared-constructor type-formation checks.
+; Prime's declared-constructor type-formation checks.
 (: Fact Type)
 (: fact Fact)
 (: WitnessOf (-> Fact Type))

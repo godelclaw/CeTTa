@@ -1,9 +1,9 @@
-; DTT-chainer showcase — verified capabilities, self-checking, --profile he-prime.
+; DTT-chainer showcase — verified capabilities, self-checking, on the Prime lane.
 ; Imports the verified nil_pln_core (Nil Geisweiller's PLN in dependent types).
 ; The FULL chainer (backward-search inhabitation) is the runnable demo at
-; ../showcase/nil_pln_dtt_exact_demo.metta; this suite test pins the
-; deterministic core so `make test-profiles` catches a regression.
-!(import! &self ../showcase/nil_pln_core.metta)
+; showcase/nil_pln_dtt_exact_demo.metta; this cross-dialect case pins the
+; deterministic core so `make test-prime-crossdialect` catches a regression.
+!(import! &self ../../../../showcase/nil_pln_core.metta)
 (: P Atom) (: Q Atom) (: R Atom)
 (: pP (≞ P (STV 0.8 0.9))) (: pQ (≞ Q (STV 0.7 0.8))) (: pR (≞ R (STV 0.6 0.7)))
 (: pPQ (≞ (→ P Q) (STV 0.75 0.8))) (: pQR (≞ (→ Q R) (STV 0.8 0.75)))

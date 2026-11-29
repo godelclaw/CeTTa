@@ -1,4 +1,4 @@
-; he-prime binder-aware telescope conformance.
+; he-dtt binder-aware telescope conformance.
 (: Fact Type)
 (: fact Fact)
 (: other Fact)

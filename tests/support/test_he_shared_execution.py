@@ -1024,7 +1024,7 @@ def main():
                     else:
                         env[key] = value
                 result = subprocess.run([str(binary), "--lang", "he",
-                                         "--profile", "he-prime", str(path)],
+                                         "--profile", "he-dtt", str(path)],
                                         cwd=root, env=env, capture_output=True,
                                         text=True, timeout=timeout)
                 if result.returncode or result.stdout != expected or result.stderr:

@@ -1,4 +1,4 @@
-; he-prime: a program's own declaration of a bare name types that name.  HE
+; he-dtt: a program's own declaration of a bare name types that name.  HE
 ; reserves no `Pair`, `pair` or `fst`; these are the program's declarations, and
 ; each answer is the one they give.
 (: A Type)

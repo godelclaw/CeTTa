@@ -1,4 +1,4 @@
-; he-prime intentionally exposes total structural equality for == after typed
+; Prime intentionally exposes total structural equality for == after typed
 ; equality cannot apply.
 
 !(assertEqual (== 1 "S") False)

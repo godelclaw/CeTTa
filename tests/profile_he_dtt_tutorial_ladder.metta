@@ -1,4 +1,4 @@
-; he-prime DTT tutorial ladder.
+; he-dtt tutorial ladder.
 ; These are small tutorial-style exercises translated into MeTTa syntax forms.
 
 ; EXERCISE: Bool and Nat are ordinary indexed-family foundations.
@@ -108,12 +108,12 @@
 ; PureKernel/MeTTa bridge rather than ad hoc runtime equations.
 (: TutNatRec (-> (: $P (-> TutNat Type))
                  ($P TutZ)
-                 (: $step (-> (: $n TutNat) ($P $n) ($P (TutS $n))))
+                 (: $step (-> (: $m TutNat) ($P $m) ($P (TutS $m))))
                  (: $n TutNat)
                  ($P $n)))
 !(assertAlphaEqual
   (get-type TutNatRec)
-  (-> (: $P (-> TutNat Type)) ($P TutZ) (: $step (-> (: $n TutNat) ($P $n) ($P (TutS $n)))) (: $n TutNat) ($P $n)))
+  (-> (: $P (-> TutNat Type)) ($P TutZ) (: $step (-> (: $m TutNat) ($P $m) ($P (TutS $m)))) (: $n TutNat) ($P $n)))
 
 ; RUNTIME SYNTAX: ordinary MeTTa equations can run a non-dependent Nat
 ; recursor-shaped program today. This is design pressure for the real kernel

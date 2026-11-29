@@ -1,4 +1,4 @@
-; he-prime DTT seed corpus.
+; he-dtt seed corpus.
 ; Each block is a typed sibling for an existing MeTTa idiom plus its proof intent.
 
 ; PROPERTY: a length-indexed vector drop preserves the element type and decrements

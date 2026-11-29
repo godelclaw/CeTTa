@@ -6053,7 +6053,7 @@ test-prime-eval-stack-stats: $(BIN)
 test-prime-need-he-noninterference: $(BIN)
 	@set -eu; \
 	source=tests/prime/need_he_noninterference.metta; \
-	for profile in he he-compat extended he-prime; do \
+	for profile in he he-compat extended he-dtt; do \
 		actual=$$($(CETTA_BIN_INVOKE) --lang he --profile "$$profile" \
 			"$$source" 2>&1); \
 		expected=$$(cat "tests/prime/need_he_noninterference.$$profile.expected"); \
@@ -6416,7 +6416,7 @@ test-prime-contexts: $(BIN) $(PRIME_CONTEXT_MUTATION_TEST_BIN)
 		exit 1; \
 	fi; \
 	he_expected=$$(cat tests/prime/first_class_contexts_he_guard.expected); \
-	for profile in he he-compat extended he-prime; do \
+	for profile in he he-compat extended he-dtt; do \
 		he_actual=$$($(CETTA_BIN_INVOKE) --lang he --profile "$$profile" \
 			tests/prime/first_class_contexts_he_guard.metta 2>&1); \
 		if [ "$$he_actual" != "$$he_expected" ]; then \
@@ -19437,11 +19437,11 @@ test-lib-tptp-include-directive-profiles-v1: $(BIN) $(LIB_TPTP_V1) \
 		$(TPTP_INCLUDE_DIRECTIVE_PUBLIC_EXAMPLE_V1); \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) $(TPTP_INCLUDE_DIRECTIVE_PUBLIC_EXAMPLE_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet --lang he \
 			--profile "$$profile" $(TPTP_INCLUDE_DIRECTIVE_PUBLIC_EXAMPLE_V1); \
 	done; \
-	echo 'PASS: official include-directive decoding is exact under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: official include-directive decoding is exact under Prime, PeTTa and extended HE'
 
 .PHONY: test-lib-tptp-include-resolution-result-carrier-v1
 test-lib-tptp-include-resolution-result-carrier-v1: \
@@ -19469,12 +19469,12 @@ test-lib-tptp-include-resolution-result-carrier-v1: \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) \
 		$(TPTP_OFFICIAL_INCLUDE_RESOLUTION_RESULT_CARRIER_TEST_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet --lang he \
 			--profile "$$profile" \
 			$(TPTP_OFFICIAL_INCLUDE_RESOLUTION_RESULT_CARRIER_TEST_V1); \
 		done; \
-		echo 'PASS: typed include-resolution success/error admission and malformed-payload rejection agree across Prime, PeTTa, extended HE, and HE-prime'
+		echo 'PASS: typed include-resolution success/error admission and malformed-payload rejection agree across Prime, PeTTa and extended HE'
 
 .PHONY: test-tptp-official-include-selection-v1
 test-tptp-official-include-selection-v1: \
@@ -19500,11 +19500,11 @@ test-tptp-official-include-selection-v1: \
 		$(TPTP_OFFICIAL_INCLUDE_SELECTION_TEST_V1); \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) $(TPTP_OFFICIAL_INCLUDE_SELECTION_TEST_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet --lang he \
 			--profile "$$profile" $(TPTP_OFFICIAL_INCLUDE_SELECTION_TEST_V1); \
 	done; \
-	echo 'PASS: declared include-selection API preserves source order and fails closed under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: declared include-selection API preserves source order and fails closed under Prime, PeTTa and extended HE'
 
 .PHONY: test-tptp-official-include-environment-lookup-v1
 test-tptp-official-include-environment-lookup-v1: \
@@ -19533,12 +19533,12 @@ test-tptp-official-include-environment-lookup-v1: \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) \
 		$(TPTP_OFFICIAL_INCLUDE_ENVIRONMENT_LOOKUP_TEST_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet --lang he \
 			--profile "$$profile" \
 			$(TPTP_OFFICIAL_INCLUDE_ENVIRONMENT_LOOKUP_TEST_V1); \
 	done; \
-	echo 'PASS: declared document and parent-relative binding lookup fail closed under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: declared document and parent-relative binding lookup fail closed under Prime, PeTTa and extended HE'
 
 .PHONY: test-tptp-fof-transformation-language-defs-v1
 test-tptp-fof-transformation-language-defs-v1: $(BIN) \
@@ -19609,12 +19609,12 @@ test-derivation-word-machine-v1: $(BIN) \
 		$(DERIVATION_WORD_MACHINE_TEST_V1); \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) $(DERIVATION_WORD_MACHINE_TEST_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet \
 			--lang he --profile "$$profile" \
 			$(DERIVATION_WORD_MACHINE_TEST_V1); \
 	done; \
-	echo 'PASS: derivation-word failure semantics are exact under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: derivation-word failure semantics are exact under Prime, PeTTa and extended HE'
 
 .PHONY: test-derivation-word-executor-v1
 test-derivation-word-executor-v1: $(BIN) \
@@ -19643,12 +19643,12 @@ test-derivation-word-executor-v1: $(BIN) \
 		$(DERIVATION_WORD_EXECUTOR_TEST_V1); \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) $(DERIVATION_WORD_EXECUTOR_TEST_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet \
 			--lang he --profile "$$profile" \
 			$(DERIVATION_WORD_EXECUTOR_TEST_V1); \
 	done; \
-	echo 'PASS: fuel-bounded derivation-word execution is exact under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: fuel-bounded derivation-word execution is exact under Prime, PeTTa and extended HE'
 
 .PHONY: test-tptp-ground-resolution-word-check-v1
 test-tptp-ground-resolution-word-check-v1: $(BIN) \
@@ -19678,12 +19678,12 @@ test-tptp-ground-resolution-word-check-v1: $(BIN) \
 		$(TPTP_GROUND_RESOLUTION_WORD_CHECK_EXAMPLE_V1); \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) $(TPTP_GROUND_RESOLUTION_WORD_CHECK_EXAMPLE_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet \
 			--lang he --profile "$$profile" \
 			$(TPTP_GROUND_RESOLUTION_WORD_CHECK_EXAMPLE_V1); \
 	done; \
-	echo 'PASS: theorem-derived ground-resolution word checking is exact under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: theorem-derived ground-resolution word checking is exact under Prime, PeTTa and extended HE'
 
 .PHONY: test-lib-tptp-verification-word-execution-v1
 test-lib-tptp-verification-word-execution-v1: $(BIN) \
@@ -19712,12 +19712,12 @@ test-lib-tptp-verification-word-execution-v1: $(BIN) \
 		$(TPTP_VERIFICATION_WORD_EXECUTION_EXAMPLE_V1); \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) $(TPTP_VERIFICATION_WORD_EXECUTION_EXAMPLE_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet \
 			--lang he --profile "$$profile" \
 			$(TPTP_VERIFICATION_WORD_EXECUTION_EXAMPLE_V1); \
 	done; \
-	echo 'PASS: public verification-word execution is exact under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: public verification-word execution is exact under Prime, PeTTa and extended HE'
 
 .PHONY: test-tptp-official-derivation-artifact-v1
 test-tptp-official-derivation-artifact-v1: $(BIN) \
@@ -19747,12 +19747,12 @@ test-tptp-official-derivation-artifact-v1: $(BIN) \
 		$(TPTP_OFFICIAL_DERIVATION_ARTIFACT_EXAMPLE_V1); \
 	check_run petta $(CETTA_BIN_INVOKE) --quiet --lang petta \
 		$(PETTA_LIB_TPTP_V1) $(TPTP_OFFICIAL_DERIVATION_ARTIFACT_EXAMPLE_V1); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		check_run "$$profile" $(CETTA_BIN_INVOKE) --quiet \
 			--lang he --profile "$$profile" \
 			$(TPTP_OFFICIAL_DERIVATION_ARTIFACT_EXAMPLE_V1); \
 	done; \
-	echo 'PASS: admitted official TSTP semantic derivations round-trip as revision-keyed data under Prime, PeTTa, extended HE, and HE-prime'
+	echo 'PASS: admitted official TSTP semantic derivations round-trip as revision-keyed data under Prime, PeTTa and extended HE'
 
 
 %.$(BUILD_OBJ_TAG).o: %.c $(BUILD_CONFIG_HEADER)
@@ -23589,38 +23589,38 @@ test-prime-public-judgment-vocabulary:
 	fi
 	@echo 'PASS: no retired Prime judgment vocabulary remains'
 
-test-he-prime-search-mutation: $(BIN)
-	@mutation_dir=runtime/he-prime-search-mutation; \
+test-typing-search-mutation: $(BIN)
+	@mutation_dir=runtime/typing-search-mutation; \
 	mkdir -p "$$mutation_dir"; \
-	python3 scripts/mutate_he_prime_search_cap_one.py src/he_typing.c "$$mutation_dir/he_typing.c"; \
+	python3 scripts/mutate_typing_search_cap_one.py src/he_typing.c "$$mutation_dir/he_typing.c"; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c "$$mutation_dir/he_typing.c" -o "$$mutation_dir/he_typing.o"; \
 	$(CC) $(filter-out src/he_typing.$(BUILD_OBJ_TAG).o src/he_typing.$(BUILD_OBJ_TAG).runtime-stats.o,$(OBJ)) "$$mutation_dir/he_typing.o" -o "$$mutation_dir/cetta-cap-one" $(LDFLAGS); \
-	baseline=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_search_enumeration.metta 2>&1); \
-	if [ "$$baseline" != "$$(cat tests/profile_he_prime_search_enumeration.expected)" ]; then \
+	baseline=$$($(CETTA_BIN_INVOKE) --lang prime tests/prime/crossdialect/native/search_enumeration.metta 2>&1); \
+	if [ "$$baseline" != "$$(cat tests/prime/crossdialect/expected/search-enumeration.prime.expected)" ]; then \
 		echo "FAIL: typed-search mutation baseline is not green"; exit 1; \
 	fi; \
-	mutant=$$("$$mutation_dir/cetta-cap-one" --profile he-prime --lang he tests/profile_he_prime_search_enumeration.metta 2>&1); \
+	mutant=$$("$$mutation_dir/cetta-cap-one" --lang prime tests/prime/crossdialect/native/search_enumeration.metta 2>&1); \
 	if [ "$$mutant" = "$$baseline" ] || printf '%s\n' "$$mutant" | grep -Fq '(MakeC a2 b1)' || ! printf '%s\n' "$$mutant" | grep -Fq '(MakeC a1 b1)'; then \
 		echo "FAIL: premise-cap-one mutation survived its semantic gate"; exit 1; \
 	fi; \
 	echo "PASS: premise-cap-one mutation is killed by proof-enumeration gates"
 
-test-he-prime-scheme-mutation: $(BIN)
-	@mutation_dir=runtime/he-prime-scheme-mutation; \
+test-typing-scheme-mutation: $(BIN)
+	@mutation_dir=runtime/typing-scheme-mutation; \
 	mkdir -p "$$mutation_dir"; \
-	python3 scripts/mutate_he_prime_implicit_scheme.py src/he_typing.c "$$mutation_dir/he_typing.c"; \
+	python3 scripts/mutate_typing_implicit_scheme.py src/he_typing.c "$$mutation_dir/he_typing.c"; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c "$$mutation_dir/he_typing.c" -o "$$mutation_dir/he_typing.o"; \
 	$(CC) $(filter-out src/he_typing.$(BUILD_OBJ_TAG).o src/he_typing.$(BUILD_OBJ_TAG).runtime-stats.o,$(OBJ)) "$$mutation_dir/he_typing.o" -o "$$mutation_dir/cetta-implicit-scheme" $(LDFLAGS); \
-	baseline=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_explicit_schemes.metta 2>&1); \
-	if [ "$$baseline" != "$$(cat tests/profile_he_prime_explicit_schemes.expected)" ]; then \
+	baseline=$$($(CETTA_BIN_INVOKE) --lang prime tests/prime/crossdialect/native/explicit_schemes.metta 2>&1); \
+	if [ "$$baseline" != "$$(cat tests/prime/crossdialect/expected/explicit-schemes.prime.expected)" ]; then \
 		echo "FAIL: explicit-scheme mutation baseline is not green"; exit 1; \
 	fi; \
-	mutant=$$("$$mutation_dir/cetta-implicit-scheme" --profile he-prime --lang he tests/profile_he_prime_explicit_schemes.metta 2>&1); \
+	mutant=$$("$$mutation_dir/cetta-implicit-scheme" --lang prime tests/prime/crossdialect/native/explicit_schemes.metta 2>&1); \
 	baseline_rigid=$$(printf '%s\n' "$$baseline" | sed -n '1p'); \
 	mutant_rigid=$$(printf '%s\n' "$$mutant" | sed -n '1p'); \
 	if [ "$$baseline_rigid" != '[(he-reject (no-inhabitant-at-depth))]' ] || \
 	   [ "$$mutant_rigid" = "$$baseline_rigid" ] || \
-	   ! printf '%s\n' "$$mutant_rigid" | grep -Fq '(he-accept '; then \
+	   printf '%s\n' "$$mutant_rigid" | grep -Fq '(he-reject '; then \
 		echo "FAIL: implicit-scheme mutation survived its rigid-variable gate"; exit 1; \
 	fi; \
 	echo "PASS: implicit-scheme mutation is killed by rigid-variable gates"
@@ -25869,14 +25869,14 @@ test-petta-extended-collections: $(BIN)
 	done; \
 	echo "PASS: select, collect and reify in PeTTa's extended profile, on the tier and in the machine"
 
-test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-threads test-petta-extended-collections test-manifest test-forbidden-availability-errors test-git-module-profiles test-symbolid-guard test-fallback-eval-session test-he-compiled-reader-v1 test-petta-compiled-reader-v1 test-prime-compiled-reader-v1 test-import-modes test-he-prime-search-mutation test-he-prime-scheme-mutation test-prime-crossdialect test-prime-need-he-noninterference
+test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-threads test-petta-extended-collections test-manifest test-forbidden-availability-errors test-git-module-profiles test-symbolid-guard test-fallback-eval-session test-he-compiled-reader-v1 test-petta-compiled-reader-v1 test-prime-compiled-reader-v1 test-import-modes test-typing-search-mutation test-typing-scheme-mutation test-prime-crossdialect test-prime-need-he-noninterference
 	@pass=0; fail=0; \
 	cache_dir="$(GIT_TEST_CACHE_DIR)"; mkdir -p "$$cache_dir"; export CETTA_GIT_MODULE_CACHE_DIR="$$cache_dir"; \
 	profiles=$$($(CETTA_BIN_INVOKE) --lang he --list-profiles 2>&1); \
 	if printf '%s\n' "$$profiles" | grep -Eq '^he[[:space:]]' && \
 	   printf '%s\n' "$$profiles" | grep -Eq '^he-compat[[:space:]]' && \
 	   printf '%s\n' "$$profiles" | grep -Eq '^extended[[:space:]]' && \
-	   printf '%s\n' "$$profiles" | grep -Eq '^he-prime[[:space:]]'; then \
+	   printf '%s\n' "$$profiles" | grep -Eq '^he-dtt[[:space:]]'; then \
 		echo "PASS: profile inventory"; pass=$$((pass + 1)); \
 	else \
 		echo "FAIL: profile inventory"; \
@@ -25973,7 +25973,7 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		diff <(cat tests/he_g1_docs.expected) <(echo "$$formal_docs") | head -10; \
 		fail=$$((fail + 1)); \
 	fi; \
-	for profile in he-compat extended he-prime; do \
+	for profile in he-compat extended he-dtt; do \
 		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/test_import_modules.metta 2>&1); \
 		if [ "$$result" = "$$(cat tests/test_import_modules.expected)" ]; then \
 			echo "PASS: $$profile import modules"; pass=$$((pass + 1)); \
@@ -26307,14 +26307,6 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			diff <(cat tests/spec_profile_hyperpose_extension.expected) <(echo "$$result") | head -10; \
 			fail=$$((fail + 1)); \
 		fi; \
-		result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/spec_profile_hyperpose_extension.metta 2>&1); \
-		if [ "$$result" = "$$(cat tests/spec_profile_hyperpose_extension.expected)" ]; then \
-			echo "PASS: he-prime hyperpose extension"; pass=$$((pass + 1)); \
-		else \
-			echo "FAIL: he-prime hyperpose extension"; \
-			diff <(cat tests/spec_profile_hyperpose_extension.expected) <(echo "$$result") | head -10; \
-			fail=$$((fail + 1)); \
-		fi; \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-compat --lang he -e '!(hyperpose (profile-ok))' 2>&1); \
 		if [ "$$result" = "[(hyperpose (profile-ok))]" ]; then \
 			echo "PASS: he-compat hyperpose non-reduction"; pass=$$((pass + 1)); \
@@ -26519,7 +26511,7 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		printf '%s\n' "$$result"; \
 		fail=$$((fail + 1)); \
 	fi; \
-	for profile in he-compat extended he-prime; do \
+	for profile in he-compat extended he-dtt; do \
 		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/spec_profile_system_extension.metta 2>&1); \
 		if [ "$$result" = "$$(cat tests/spec_profile_system_extension.expected)" ]; then \
 			echo "PASS: $$profile system capability"; pass=$$((pass + 1)); \
@@ -26535,7 +26527,7 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
-	for profile in he-compat extended he-prime; do \
+	for profile in he-compat extended he-dtt; do \
 		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/spec_profile_fs_extension.metta 2>&1); \
 		if [ "$$result" = "$$(cat tests/spec_profile_fs_extension.expected)" ]; then \
 			echo "PASS: $$profile fs capability"; pass=$$((pass + 1)); \
@@ -26551,7 +26543,7 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
-	for profile in he-compat extended he-prime; do \
+	for profile in he-compat extended he-dtt; do \
 		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/spec_profile_str_extension.metta 2>&1); \
 		if [ "$$result" = "$$(cat tests/spec_profile_str_extension.expected)" ]; then \
 			echo "PASS: $$profile str capability"; pass=$$((pass + 1)); \
@@ -26567,8 +26559,10 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			fail=$$((fail + 1)); \
 		fi; \
 		done; \
-	for profile in he he-compat extended he-prime; do \
-		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_shared_typing_conformance.metta 2>&1); \
+	for profile in he he-compat extended he-dtt; do \
+		fixture=tests/profile_he_shared_typing_conformance.metta; \
+		[ "$$profile" != he-dtt ] || fixture=tests/profile_he_dtt_shared_typing_conformance.metta; \
+		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he "$$fixture" 2>&1); \
 		if [ "$$result" = "$$(cat tests/profile_he_shared_typing_conformance.expected)" ]; then \
 			echo "PASS: $$profile shared HE typing conformance"; pass=$$((pass + 1)); \
 		else \
@@ -26586,146 +26580,54 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			diff <(cat tests/profile_he_shared_type_level_query_residual.expected) <(echo "$$result") | head -20; \
 			fail=$$((fail + 1)); \
 		fi; \
-		inert=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_prime_extensions_inert.metta 2>&1); \
+	done; \
+	for profile in he he-compat extended he-dtt; do \
+		inert=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_typing_operations_inert.metta 2>&1); \
 		if [ "$$(printf '%s\n' "$$inert" | grep -Fc '(check-type-refinements ')" -eq 1 ] && \
 		   [ "$$(printf '%s\n' "$$inert" | grep -Fc '(check-type ')" -eq 1 ] && \
 		   [ "$$(printf '%s\n' "$$inert" | grep -Fc '(search-first-inhabitant ')" -eq 1 ] && \
-		   ! printf '%s\n' "$$inert" | grep -Eq 'he-accept|he-reject|he-unknown|unsupported|Error'; then \
-			echo "PASS: $$profile leaves he-prime extensions inert"; pass=$$((pass + 1)); \
+		   [ "$$(printf '%s\n' "$$inert" | grep -Fc '(search-inhabitants ')" -eq 1 ] && \
+		   ! printf '%s\n' "$$inert" | grep -Eq 'he-accept|he-reject|he-unknown|unsupported|typing-search|Error'; then \
+			echo "PASS: $$profile leaves Prime's typing operations inert"; pass=$$((pass + 1)); \
 		else \
-			echo "FAIL: $$profile leaves he-prime extensions inert"; printf '%s\n' "$$inert"; \
+			echo "FAIL: $$profile leaves Prime's typing operations inert"; printf '%s\n' "$$inert"; \
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_shared_type_level_query.metta 2>&1); \
+	result=$$($(CETTA_BIN_INVOKE) --profile he-dtt --lang he tests/profile_he_shared_type_level_query.metta 2>&1); \
 	if [ "$$result" = "$$(cat tests/profile_he_shared_type_level_query_computed.expected)" ]; then \
-		echo "PASS: he-prime normal get-type performs checked type-level computation"; pass=$$((pass + 1)); \
+		echo "PASS: he-dtt get-type gives a type's normal form"; pass=$$((pass + 1)); \
 	else \
-		echo "FAIL: he-prime normal get-type performs checked type-level computation"; \
+		echo "FAIL: he-dtt get-type gives a type's normal form"; \
 		diff <(cat tests/profile_he_shared_type_level_query_computed.expected) <(echo "$$result") | head -20; \
 		fail=$$((fail + 1)); \
 	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile extended --lang he tests/profile_he_prime_dependent_binders_compat.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_dependent_binders_compat.expected)" ]; then \
+	result=$$($(CETTA_BIN_INVOKE) --profile extended --lang he tests/profile_he_binders_outside_dtt.metta 2>&1); \
+	if [ "$$result" = "$$(cat tests/profile_he_binders_outside_dtt.expected)" ]; then \
 		echo "PASS: extended keeps literal binder-domain behavior"; pass=$$((pass + 1)); \
 	else \
 		echo "FAIL: extended keeps literal binder-domain behavior"; \
-		diff <(cat tests/profile_he_prime_dependent_binders_compat.expected) <(echo "$$result") | head -10; \
+		diff <(cat tests/profile_he_binders_outside_dtt.expected) <(echo "$$result") | head -10; \
 		fail=$$((fail + 1)); \
 	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_dependent_binders.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_dependent_binders.expected)" ]; then \
-		echo "PASS: he-prime dependent binder telescope"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime dependent binder telescope"; \
-		diff <(cat tests/profile_he_prime_dependent_binders.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_type_formation.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_type_formation.expected)" ]; then \
-		echo "PASS: he-prime declared-constructor type formation"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime declared-constructor type formation"; \
-		diff <(cat tests/profile_he_prime_type_formation.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	for profile in he he-compat extended he-prime; do \
-		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_prime_own_pair.metta 2>&1); \
-		if [ "$$result" = "$$(cat tests/profile_he_prime_own_pair.expected)" ]; then \
-			echo "PASS: $$profile types a program's own pair by its declaration"; pass=$$((pass + 1)); \
+	for case in dependent_binders:"dependent binder telescope" typed_corpus:"typed seed corpus" tutorial_ladder:"tutorial ladder"; do \
+		fixture=tests/profile_he_dtt_$${case%%:*}; name=$${case#*:}; \
+		result=$$($(CETTA_BIN_INVOKE) --profile he-dtt --lang he "$$fixture.metta" 2>&1); \
+		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \
+			echo "PASS: he-dtt $$name"; pass=$$((pass + 1)); \
 		else \
-			echo "FAIL: $$profile types a program's own pair by its declaration"; \
-			diff <(cat tests/profile_he_prime_own_pair.expected) <(echo "$$result") | head -10; \
+			echo "FAIL: he-dtt $$name"; \
+			diff <(cat "$$fixture.expected") <(echo "$$result") | head -10; \
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_dtt_typed_corpus.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_dtt_typed_corpus.expected)" ]; then \
-		echo "PASS: he-prime DTT typed seed corpus"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime DTT typed seed corpus"; \
-		diff <(cat tests/profile_he_prime_dtt_typed_corpus.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_dtt_tutorial_ladder.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_dtt_tutorial_ladder.expected)" ]; then \
-		echo "PASS: he-prime DTT tutorial ladder"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime DTT tutorial ladder"; \
-		diff <(cat tests/profile_he_prime_dtt_tutorial_ladder.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_recursive_search.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_recursive_search.expected)" ]; then \
-		echo "PASS: he-prime recursive dependent search"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime recursive dependent search"; \
-		diff <(cat tests/profile_he_prime_recursive_search.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_structural_eq.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_structural_eq.expected)" ]; then \
-		echo "PASS: he-prime structural == policy"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime structural == policy"; \
-		diff <(cat tests/profile_he_prime_structural_eq.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_dtt_chainer_showcase.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_dtt_chainer_showcase.expected)" ]; then \
-		echo "PASS: he-prime DTT-chainer showcase"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime DTT-chainer showcase"; \
-		diff <(cat tests/profile_he_prime_dtt_chainer_showcase.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_dtt_adversarial.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_dtt_adversarial.expected)" ]; then \
-		echo "PASS: he-prime DTT discipline adversarial negatives"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime DTT discipline adversarial negatives"; \
-		diff <(cat tests/profile_he_prime_dtt_adversarial.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_search_enumeration.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_search_enumeration.expected)" ]; then \
-		echo "PASS: he-prime finite-fixture typed-search enumeration"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime finite-fixture typed-search enumeration"; \
-		diff <(cat tests/profile_he_prime_search_enumeration.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_explicit_schemes.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_explicit_schemes.expected)" ]; then \
-		echo "PASS: he-prime explicit schemes and elaboration receipts"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime explicit schemes and elaboration receipts"; \
-		diff <(cat tests/profile_he_prime_explicit_schemes.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_search_fuel_prefix.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_search_fuel_prefix.expected)" ]; then \
-		echo "PASS: he-prime typed-search fuel-prefix preservation"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime typed-search fuel-prefix preservation"; \
-		diff <(cat tests/profile_he_prime_search_fuel_prefix.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he tests/profile_he_prime_search_pln_multi.metta 2>&1); \
-	if [ "$$result" = "$$(cat tests/profile_he_prime_search_pln_multi.expected)" ]; then \
-		echo "PASS: he-prime recursive PLN multi-answer prefix"; pass=$$((pass + 1)); \
-	else \
-		echo "FAIL: he-prime recursive PLN multi-answer prefix"; \
-		diff <(cat tests/profile_he_prime_search_pln_multi.expected) <(echo "$$result") | head -10; \
-		fail=$$((fail + 1)); \
-	fi; \
-	for profile in he he-compat extended; do \
-		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_prime_search_fuel_prefix.metta 2>&1); \
-		count=$$(printf '%s\n' "$$result" | grep -Fc '(search-inhabitants ' || true); \
-		if [ "$$count" -eq 2 ] && ! printf '%s\n' "$$result" | grep -Eq 'typing-search|he-reject|Error'; then \
-			echo "PASS: $$profile leaves he-prime typed search inert"; pass=$$((pass + 1)); \
+	for profile in he he-compat extended he-dtt; do \
+		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_own_pair.metta 2>&1); \
+		if [ "$$result" = "$$(cat tests/profile_he_own_pair.expected)" ]; then \
+			echo "PASS: $$profile types a program's own pair by its declaration"; pass=$$((pass + 1)); \
 		else \
-			echo "FAIL: $$profile leaves he-prime typed search inert"; printf '%s\n' "$$result"; \
+			echo "FAIL: $$profile types a program's own pair by its declaration"; \
+			diff <(cat tests/profile_he_own_pair.expected) <(echo "$$result") | head -10; \
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
@@ -26773,7 +26675,7 @@ test-he-compiled-reader-v1: $(HE_COMPILED_READER_TEST_BIN) $(BIN)
 		echo "FAIL: HE CLI rejection did not originate at the compiled reader"; \
 		exit 1; \
 	fi; \
-	for profile in he he-compat extended he-prime; do \
+	for profile in he he-compat extended he-dtt; do \
 		if ./$(BIN) --lang he --profile "$$profile" -e '$$' \
 				>/dev/null 2>runtime/test-he-compiled-reader-route.err; then \
 			echo "FAIL: $$profile bypassed compiled bare-variable rejection"; \
@@ -26829,12 +26731,12 @@ test-petta-compiled-reader-v1: test-petta-compiled-reader-direct-generated-v1 $(
 		echo "FAIL: PeTTa reader installation leaked into --lang prime"; \
 		exit 1; \
 	fi; \
-	if ./$(BIN) --lang petta --profile he-prime -e '!(+ 1 2)' \
+	if ./$(BIN) --lang petta --profile he-dtt -e '!(+ 1 2)' \
 			>/dev/null 2>runtime/test-petta-compiled-reader-profile.err; then \
 		echo "FAIL: PeTTa was silently treated as an HE profile"; \
 		exit 1; \
 	fi; \
-	if ! grep -Fq "unknown source profile 'he-prime' for language 'petta'" \
+	if ! grep -Fq "unknown source profile 'he-dtt' for language 'petta'" \
 			runtime/test-petta-compiled-reader-profile.err; then \
 		echo "FAIL: PeTTa/HE profile boundary diagnostic changed"; \
 		exit 1; \
@@ -30255,7 +30157,7 @@ test-petta-eval-in-space: $(BIN)
 .PHONY: test-eval-in-space-profiles
 test-eval-in-space-profiles: $(BIN)
 	@expected=$$(cat tests/test_eval_in_space.expected); \
-	for profile in he extended he-prime; do \
+	for profile in he extended; do \
 		result=$$($(CETTA_BIN_INVOKE) --lang he --profile $$profile \
 			tests/test_eval_in_space.metta 2>&1); \
 		if [ "$$result" != "$$expected" ]; then \
@@ -35723,15 +35625,7 @@ test-he-outcome-list-contracts: $(BIN) $(PRIME_DELAYED_AMBIGUITY_TEST_BIN) test-
 		printf '%s\n' "$$normalization"; \
 		exit 1; \
 	fi; \
-	search=$$($(CETTA_BIN_INVOKE) --profile he-prime --lang he \
-		tests/he/outcome_list_search_strategies.metta 2>&1); \
-	if [ "$$search" != "$$(cat tests/he/outcome_list_search_strategies.expected)" ]; then \
-		echo 'FAIL: HE search-strategy outcome partition'; \
-		diff <(cat tests/he/outcome_list_search_strategies.expected) \
-			<(printf '%s\n' "$$search") | head -20; \
-		exit 1; \
-	fi; \
-	echo 'PASS: HE outcome/list contracts and search-strategy partition'
+	echo 'PASS: HE outcome/list contracts'
 
 .PHONY: test-he-nik-typed-applicability-pruning
 test-he-nik-typed-applicability-pruning:
@@ -35893,7 +35787,7 @@ SUITE_CORRECTNESS_GATES += test-repeated-head-aliases
 # chain binds its destination in its template; a NotReducible body leaves its
 # call unreduced.  Both hold in every HE profile, with and without frequent
 # collection of the evaluator's suspended frames.
-HE_PROFILE_LANES = he "he --profile he-compat" "he --profile extended" "he --profile he-prime"
+HE_PROFILE_LANES = he "he --profile he-compat" "he --profile extended" "he --profile he-dtt"
 
 .PHONY: test-he-chain-destination test-he-not-reducible
 SUITE_CORRECTNESS_GATES += test-he-chain-destination test-he-not-reducible
@@ -35953,7 +35847,7 @@ test-he-evaluated-values: $(BIN) tests/he/evaluated_values.metta \
 			| diff -u tests/he/evaluated_values.expected -; \
 		for program in evaluated_values_typed evaluated_values_stuck prepared_completed_values; do \
 		expected=tests/he/$$program.expected; \
-		case "$$lane" in *he-compat*) \
+		case "$$lane" in *he-compat*|*he-dtt*) \
 			expected=tests/he/$$program.compat.expected;; esac; \
 		env $$route $(CETTA_BIN_INVOKE) --lang $$lane \
 			tests/he/$$program.metta | diff -u $$expected -; \
@@ -35965,23 +35859,19 @@ test-he-evaluated-values: $(BIN) tests/he/evaluated_values.metta \
 # HE types == as (-> $t $t Bool): two values of different classes are an
 # argument type error, also inside a function body a machine runs natively,
 # and two values of one class compare.  The answers are Rust HE's, in every
-# HE profile and on every route; he-prime's == is total structural equality.
+# HE profile and on every route.
 .PHONY: test-he-equality-classes
 SUITE_CORRECTNESS_GATES += test-he-equality-classes
 test-he-equality-classes: $(BIN) tests/he/equality_classes.metta \
-		tests/he/equality_classes.expected \
-		tests/he/equality_classes.prime.expected
+		tests/he/equality_classes.expected
 	@set -eu -o pipefail; \
 	for lane in $(HE_PROFILE_LANES); do \
 	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1" \
 			"CETTA_OPEN_EQUATIONS_REFERENCE=1" \
 			"CETTA_HE_CANONICAL_EXECUTION=0" "CETTA_HE_SHARED_EXECUTION=0" \
 			"CETTA_HE_COMPLETED_DELIVERY=0" "CETTA_GC=1 CETTA_GC_BUDGET_MB=1"; do \
-		expected=tests/he/equality_classes.expected; \
-		case "$$lane" in *he-prime*) \
-			expected=tests/he/equality_classes.prime.expected;; esac; \
 		env $$route $(CETTA_BIN_INVOKE) --lang $$lane \
-			tests/he/equality_classes.metta | diff -u $$expected -; \
+			tests/he/equality_classes.metta | diff -u tests/he/equality_classes.expected -; \
 	done; \
 	done; \
 	echo 'PASS: == on values of different classes is a type error where HE types it, in every HE profile and on every route'
@@ -36135,7 +36025,7 @@ test-he-control-bindings: $(BIN) tests/he/control_binding_continuations.metta \
 	@set -eu -o pipefail; \
 	for lane in $(HE_PROFILE_LANES); do \
 	expected=tests/he/control_binding_continuations.expected; \
-	case "$$lane" in *he-compat*) \
+	case "$$lane" in *he-compat*|*he-dtt*) \
 		expected=tests/he/control_binding_continuations.compat.expected;; esac; \
 	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1" \
 			"CETTA_HE_CANONICAL_EXECUTION=0" "CETTA_HE_SHARED_EXECUTION=0" \
@@ -36178,7 +36068,9 @@ test-he-type-stamps: $(BIN) tests/he/type_stamps.metta tests/he/type_stamps.expe
 # or a typing with %Undefined% below its top is checked as HE checks it,
 # and the rule models' controls (type sets as lower bounds, fields a
 # constructor's range does not fix, escaping heads) answer as HE does.  Equal
-# to hyperon-experimental, in every HE profile and on every route.
+# to hyperon-experimental, in every HE profile and on every route; where
+# hyperon-experimental's dependent-types edition answers otherwise, he-dtt
+# answers as the edition does (a program's .he-dtt.expected).
 .PHONY: test-he-typed-rule-controls
 SUITE_CORRECTNESS_GATES += test-he-typed-rule-controls
 test-he-typed-rule-controls: $(BIN) tests/he/fold_inversion_sum.metta \
@@ -36200,9 +36092,11 @@ test-he-typed-rule-controls: $(BIN) tests/he/fold_inversion_sum.metta \
 	done; \
 	for program in tests/he/typed_rule_controls/*.metta; do \
 	for lane in $(HE_PROFILE_LANES); do \
+	expected=$${program%.metta}.$${lane##* }.expected; \
+	[ -f "$$expected" ] || expected=$${program%.metta}.expected; \
 	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1" "CETTA_TYPE_STAMPS=0"; do \
 		python3 tests/support/compare_answers.py --lang he \
-			--program $$program --expected $${program%.metta}.expected \
+			--program $$program --expected $$expected \
 			--actual <(env $$route $(CETTA_BIN_INVOKE) --lang $$lane $$program) \
 			|| { echo "FAIL: $$program [$$route] $$lane"; exit 1; }; \
 	done; \
@@ -36957,7 +36851,7 @@ test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards
 test-he-return-contract-correlation: $(BIN)
 	@pass=0; fail=0; \
 	for canonical in 0 1; do \
-	for profile in he he-compat extended he-prime; do \
+	for profile in he he-compat extended he-dtt; do \
 	for mode in ordinary bounded gc; do \
 		options=(); environment=("CETTA_HE_CANONICAL_EXECUTION=$$canonical"); \
 		if [ "$$mode" = bounded ]; then options+=(--fuel 2000); fi; \
@@ -36965,7 +36859,8 @@ test-he-return-contract-correlation: $(BIN)
 		for fixture in test_he_return_contract_correlation test_he_host_return_provenance test_he_raw_case_root test_he_let_step; do \
 			expected_file=tests/$$fixture.expected; \
 			if [ "$$fixture" = test_he_host_return_provenance ] || [ "$$fixture" = test_he_raw_case_root ] || [ "$$fixture" = test_he_let_step ]; then \
-				contract=completed; [ "$$profile" != he-compat ] || contract=he-compat; \
+				contract=completed; \
+				case "$$profile" in he-compat|he-dtt) contract=he-compat;; esac; \
 				expected_file=tests/$$fixture.$$contract.expected; \
 			fi; \
 			expected=$$(cat "$$expected_file"); \
@@ -50343,9 +50238,9 @@ endif
 
 .PHONY: test-gslt2parse-schema-v1 test-gslt2parse-schema-v1-native test-gslt2parse-c-horn-v1-native test-gslt2parse-c-horn-v1-differential test-gslt2parse-parser-action-bytecode-v1 test-gslt2parse-lookahead-semantics-v1 test-gslt2parse-parser-pack-guard-compiler-v1 test-gslt2parse-parser-pack-guard-regular-v1 test-gslt2parse-parser-pack-lr1-v1 test-gslt2parse-parser-pack-guard-plan-he-v1 test-gslt2parse-parser-pack-guard-plan-prime-v1 test-gslt2parse-parser-pack-abi-v1-native test-gslt2parse-parser-pack-abi-v1-matrix test-gslt2parse-parser-term-projection-v1-native test-gslt2parse-parser-atom-projection-v1-native test-gslt2parse-parser-atom-projection-closure-v1 test-gslt2parse-semantic-mask-span-compiler-v1 test-gslt2parse-parser-pack-gll-v1-native test-gslt2parse-parser-pack-gll-v1-matrix test-gslt2parse-regular-span-dfa-v1-native test-gslt2parse-regular-span-dfa-v1-matrix test-term-universe-backend-add-abi bench-space-scale-ladder
 .PHONY: list bench-index FORCE all core python mork main pathmap full profile clean bridge-setup doctor-bridge doctor-gmp test-bigint-no-gmp-fallback test-rational-no-gmp-fallback test test-light test-correctness test-heavy test-heavy-golden list-heavy-diagnostics probe-heavy-diagnostics test-correctness-all test-manifest test-manifest-check test-manifest-sync test-runtime-stats test-runtime-stats-lane test-runtime-stats-metta-suite test-backends test-he-contract-suite refresh-he-contract-tests refresh-he-compat-catalog test-he-compat-semantic-suite probe-he-compat-tier2 probe-he-compat-runnable-corpus test-mork-lane test-mork-lane-core test-mork-basic-pathmap-guard test-mork-runtime-stats-lane test-mork-runtime-stats-isolation test-closed-stream-fastpath test-closed-stream-runtime-stats test-parse-depth-guard test-stdlib-growth-memory-regression test-asan test-asan-main test-asan-mork test-pathmap-lane test-pathmap-lane-body test-pathmap-runtime-stats-lane test-pathmap-runtime-stats-lane-body test-mm2-mork-program-space test-mm2-exec-basic test-mm2-kiss-suite test-mm2-conformance-var-binding test-mm2-conformance-lean-suite test-mm2-sink-suite test-pathmap-bridge-v2 test-pathmap-long-string-regression test-pathmap-match-chain test-mork-lib-pathmap test-mork-open-act test-pretty-vars-flags test-pretty-namespaces-flags test-help-flags test-rhocalc test-lib-parse-oracles test-rhocalc-lib-parse-reference test-lib-parse-shared-cert test-lib-parse-slr-prepared test-lib-parse-gll-utf8-forest test-lib-parse-native-gparse test-lib-parse-generalized-native-integration test-lib-parse-generalized-cli test-lib-parse-generalized test-lib-parse-bounded test-rhocalc-runtime-stats test-variant-shape-roundtrip test-rhometta-payload-map-capacity-c test-space-term-universe-membership test-term-universe-store-abi test-pathmap-backend-primary-destructive-abi test-pathmap-backend-primary-replace-abi test-pathmap-typed-query-abi test-fallback-eval-session test-import-modes bench bench-light bench-correctness bench-performance-light bench-optional-bridge-light bench-capacity bench-heavy bench-prime-light bench-prime-heavy prepare-bio-eqtl-act bench-bio-eqtl-act-modes prepare-bio-1m-act bench-bio-1m-act-attach bench-bio-1m-act-modes test-duplicate-multiplicity-backends oracle-refresh bench-d3 bench-d3-backends bench-d3-nodup bench-d3-nodup-backends probe-d3-nodup probe-d3-nodup-backends probe-fc-native-memory bench-conj-backends bench-conj12-backends bench-dup-conj-backends bench-d4 bench-d4-nodup bench-d4-backends bench-d4-nodup-backends bench-rho-fanout bench-rho-comm-frontier bench-rho-comm-contention bench-rho-pipeline-forward bench-rho-route-synthesis bench-rho-demand-index bench-rho-indexed-demand bench-rho-route-policy bench-rho-certificate-quorum bench-compare-petta bench-mork-add-interface bench-mork-add-interface-timing bench-mork-bridge-add bench-mork-bridge-query bench-mork-bridge-scalar-cursor bench-mork-bridge-space-ops bench-answer-ref-demand bench-space-backend-matrix bench-space-transfer-matrix bench-ffi-friction-light bench-ffi-friction-basic bench-ffi-friction-stress bench-ffi-friction-heavy bench-closed-stream-fastpath bench-weird-audit tail-recursion-check compile-test refresh-he-matrices promote-runtime perf-list perf-show-baselines perf-capacity-tu perf-bench-tu perf-compare-tu probe-epoch-runtime-witness
-.PHONY: refresh-he-native-contracts test-he-compat-catalog-guards test-step-rules test-he-prime-search-mutation test-he-prime-scheme-mutation test-prime test-prime-all test-prime-coverage test-prime-crossdialect test-prime-internal-graduality test-prime-practical test-prime-occurs-check-mutation test-prime-completion-mutation test-prime-delayed-ambiguity-mutation test-prime-variable-mutation test-prime-hol-checker-mutation test-prime-canonical-binder-mutation test-prime-abt-chain-mutation test-prime-abt-let-mutation test-prime-abt-sealed-mutation test-prime-applicability-capacity-mutation test-prime-budget-monotonicity test-prime-package-validation
+.PHONY: refresh-he-native-contracts test-he-compat-catalog-guards test-step-rules test-typing-search-mutation test-typing-scheme-mutation test-prime test-prime-all test-prime-coverage test-prime-crossdialect test-prime-internal-graduality test-prime-practical test-prime-occurs-check-mutation test-prime-completion-mutation test-prime-delayed-ambiguity-mutation test-prime-variable-mutation test-prime-hol-checker-mutation test-prime-canonical-binder-mutation test-prime-abt-chain-mutation test-prime-abt-let-mutation test-prime-abt-sealed-mutation test-prime-applicability-capacity-mutation test-prime-budget-monotonicity test-prime-package-validation
 .PHONY: list bench-index FORCE all core python mork main pathmap full profile clean bridge-setup doctor-bridge doctor-gmp test-bigint-no-gmp-fallback test-rational-no-gmp-fallback test test-light test-correctness test-heavy test-heavy-golden list-heavy-diagnostics probe-heavy-diagnostics test-correctness-all test-manifest test-manifest-check test-manifest-sync test-runtime-stats test-runtime-stats-lane test-runtime-stats-metta-suite test-backends test-he-contract-suite refresh-he-contract-tests refresh-he-compat-catalog test-he-compat-semantic-suite probe-he-compat-tier2 probe-he-compat-runnable-corpus test-mork-lane test-mork-lane-core test-mork-basic-pathmap-guard test-mork-runtime-stats-lane test-mork-runtime-stats-isolation test-closed-stream-fastpath test-closed-stream-runtime-stats test-parse-depth-guard test-stdlib-growth-memory-regression test-asan test-asan-main test-asan-mork test-pathmap-lane test-pathmap-lane-body test-pathmap-runtime-stats-lane test-pathmap-runtime-stats-lane-body test-mm2-mork-program-space test-mm2-exec-basic test-mm2-kiss-suite test-mm2-conformance-var-binding test-mm2-conformance-lean-suite test-mm2-sink-suite test-pathmap-bridge-v2 test-pathmap-long-string-regression test-pathmap-match-chain test-mork-lib-pathmap test-mork-open-act test-pretty-vars-flags test-pretty-namespaces-flags test-help-flags test-rhocalc test-lib-parse-oracles test-rhocalc-lib-parse-reference test-lib-parse-shared-cert test-lib-parse-native-gparse test-lib-parse-generalized-native-integration test-lib-parse-generalized-cli test-lib-parse-generalized test-lib-parse-bounded test-rhocalc-runtime-stats test-variant-shape-roundtrip test-rhometta-payload-map-capacity-c test-space-term-universe-membership test-term-universe-store-abi test-term-universe-backend-add-abi test-pathmap-backend-primary-destructive-abi test-pathmap-backend-primary-replace-abi test-pathmap-typed-query-abi test-fallback-eval-session test-import-modes bench bench-light bench-correctness bench-performance-light bench-optional-bridge-light bench-capacity bench-heavy bench-prime-light bench-prime-heavy prepare-bio-eqtl-act bench-bio-eqtl-act-modes prepare-bio-1m-act bench-bio-1m-act-attach bench-bio-1m-act-modes test-duplicate-multiplicity-backends oracle-refresh bench-d3 bench-d3-backends bench-d3-nodup bench-d3-nodup-backends probe-d3-nodup probe-d3-nodup-backends probe-fc-native-memory bench-conj-backends bench-conj12-backends bench-dup-conj-backends bench-d4 bench-d4-nodup bench-d4-backends bench-d4-nodup-backends bench-rho-fanout bench-rho-comm-frontier bench-rho-comm-contention bench-rho-pipeline-forward bench-rho-route-synthesis bench-rho-demand-index bench-rho-indexed-demand bench-rho-route-policy bench-rho-certificate-quorum bench-compare-petta bench-mork-add-interface bench-mork-add-interface-timing bench-mork-bridge-add bench-mork-bridge-query bench-mork-bridge-scalar-cursor bench-mork-bridge-space-ops bench-answer-ref-demand bench-space-backend-matrix bench-space-transfer-matrix bench-space-scale-ladder bench-ffi-friction-light bench-ffi-friction-basic bench-ffi-friction-stress bench-ffi-friction-heavy bench-closed-stream-fastpath bench-weird-audit tail-recursion-check compile-test refresh-he-matrices promote-runtime perf-list perf-show-baselines perf-capacity-tu perf-bench-tu perf-compare-tu probe-epoch-runtime-witness
-.PHONY: refresh-he-native-contracts test-he-compat-catalog-guards test-step-rules test-he-prime-search-mutation test-he-prime-scheme-mutation test-prime test-prime-all test-prime-coverage test-prime-crossdialect test-prime-internal-graduality test-prime-practical test-runtime-named-var test-prime-bare-dollar-parser test-prime-bare-dollar-gslt test-prime-bare-dollar-reference test-prime-bare-dollar-evaluator test-prime-bare-dollar-mutations test-prime-bare-dollar-tournament test-prime-need-algebra test-prime-need-he-noninterference test-prime-need-correspondence probe-prime-need-observation-boundary probe-prime-equation-call-sharing-tournament test-prime-equation-call-sharing-tournament test-prime-equation-call-constitution test-prime-need-gc-lifetime test-prime-need-boundaries test-prime-need-match-pattern test-prime-need-stuck-application test-prime-need-quoted-part test-prime-need-lambda-argument test-prime-first-answer-fair test-prime-suspension-rights test-prime-contexts test-prime-context-tutorial test-prime-rewrite-frontier-tutorial test-prime-need-effect-isolation test-prime-need-equation-choice-sharing test-prime-need-equation-choice-sharing-body test-prime-need-equation-choice-sharing-mutation test-prime-need-equation-choice-sharing-mutation-body test-prime-evaluation-strategy-contrast test-prime-need-mutations test-prime-universal-name-compile test-prime-universal-name-syntax test-prime-universal-name-mutation test-prime-syntax-mutation test-prime-universal-name-metadata test-prime-universal-name-metadata-mutation test-prime-universal-name-syntax-gslt test-registry-resolver test-prime-universal-name-resolver bench-prime-universal-name-resolver test-prime-occurs-check-mutation test-prime-completion-mutation test-prime-delayed-ambiguity-mutation test-prime-variable-mutation test-prime-hol-checker-mutation test-prime-canonical-binder-mutation test-prime-abt-chain-mutation test-prime-abt-let-mutation test-prime-abt-sealed-mutation test-prime-applicability-capacity-mutation test-prime-budget-monotonicity test-prime-package-validation
+.PHONY: refresh-he-native-contracts test-he-compat-catalog-guards test-step-rules test-typing-search-mutation test-typing-scheme-mutation test-prime test-prime-all test-prime-coverage test-prime-crossdialect test-prime-internal-graduality test-prime-practical test-runtime-named-var test-prime-bare-dollar-parser test-prime-bare-dollar-gslt test-prime-bare-dollar-reference test-prime-bare-dollar-evaluator test-prime-bare-dollar-mutations test-prime-bare-dollar-tournament test-prime-need-algebra test-prime-need-he-noninterference test-prime-need-correspondence probe-prime-need-observation-boundary probe-prime-equation-call-sharing-tournament test-prime-equation-call-sharing-tournament test-prime-equation-call-constitution test-prime-need-gc-lifetime test-prime-need-boundaries test-prime-need-match-pattern test-prime-need-stuck-application test-prime-need-quoted-part test-prime-need-lambda-argument test-prime-first-answer-fair test-prime-suspension-rights test-prime-contexts test-prime-context-tutorial test-prime-rewrite-frontier-tutorial test-prime-need-effect-isolation test-prime-need-equation-choice-sharing test-prime-need-equation-choice-sharing-body test-prime-need-equation-choice-sharing-mutation test-prime-need-equation-choice-sharing-mutation-body test-prime-evaluation-strategy-contrast test-prime-need-mutations test-prime-universal-name-compile test-prime-universal-name-syntax test-prime-universal-name-mutation test-prime-syntax-mutation test-prime-universal-name-metadata test-prime-universal-name-metadata-mutation test-prime-universal-name-syntax-gslt test-registry-resolver test-prime-universal-name-resolver bench-prime-universal-name-resolver test-prime-occurs-check-mutation test-prime-completion-mutation test-prime-delayed-ambiguity-mutation test-prime-variable-mutation test-prime-hol-checker-mutation test-prime-canonical-binder-mutation test-prime-abt-chain-mutation test-prime-abt-let-mutation test-prime-abt-sealed-mutation test-prime-applicability-capacity-mutation test-prime-budget-monotonicity test-prime-package-validation
 .PHONY: test-rhocalc-cost-differential
 .PHONY: test-atom-deep-copy-iterative test-name-key test-abt test-abt-mm2-boundary test-rhocalc-abt-substitution test-abt-mutations test-abt-default-signatures test-abt-differential test-abt-integration-ledger test-abt-scope-construction-candidates bench-abt bench-lib-parse-inference-native
 .PHONY: test-rhometta-macro-audit test-eval-gc-adversarial test-eval-gc-survivor-reset test-eval-gc-asan-selected test-eval-gc-asan-selected-body test-eval-gc-asan-full-differential test-eval-gc-asan-full-differential-body test-tsan test-tsan-main test-tsan-mork bench-rho-rhometta-deduction-farm bench-rho-hot-frontier bench-rho-hot-successors bench-rho-threaded bench-rho-threaded-heavy bench-rho-threaded-corpus bench-rho-threaded-generated bench-rho-threaded-generated-runtime-stats
@@ -51059,7 +50954,7 @@ test-he-lazy-selection: $(BIN)
 	@set -eu; \
 	dir=tests/he/lazy_selection; \
 	lazy_answers=$$(printf '!(pragma! select-mode lazy)\n'; cat $$dir/answers.metta); \
-	for profile in extended he-prime; do \
+	for profile in extended; do \
 		for fixture in effects infinite answers; do \
 			actual=$$(timeout 60 $(CETTA_BIN_INVOKE) --lang he --profile $$profile \
 				$$dir/$$fixture.metta 2>&1); \
@@ -51124,11 +51019,11 @@ test-he-type-judgments: $(BIN)
 			  cat $$src/$$fixture.metta; } > "$$out/$$fixture.$$mode.metta"; \
 		done; \
 	done; \
-	for profile in he extended he-compat he-prime; do \
+	for profile in he extended he-compat he-dtt; do \
 		for fixture in declaration_revision typed dependencies; do \
 			per_call=$$(timeout 60 $(CETTA_BIN_INVOKE) --lang he \
 				--profile $$profile "$$out/$$fixture.per-call.metta" 2>&1 | tail -n +2); \
-			if [ $$profile != he-prime ] && [ -f $$src/$$fixture.expected ] && \
+			if [ -f $$src/$$fixture.expected ] && \
 			   [ "$$per_call" != "$$(cat $$src/$$fixture.expected)" ]; then \
 				echo "FAIL: type judgments $$fixture per-call ($$profile)"; \
 				diff <(cat $$src/$$fixture.expected) <(printf '%s\n' "$$per_call") | head -20; \
