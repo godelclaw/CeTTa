@@ -3875,7 +3875,10 @@ int main(int argc,char **argv) {
     }
     if (stopping) { fprintf(stderr,"space-service: stopped during start-up\n"); result=0; goto done; }
     listener=listen_socket(path,0600,(gid_t)-1);
-    if (listener<0) { fprintf(stderr,"space-service: socket unavailable\n"); goto done; }
+    if (listener<0) {
+        int failure=errno;
+        fprintf(stderr,"space-service: socket unavailable: %s (socket path of %zu bytes)\n",strerror(failure),strlen(path)); goto done;
+    }
     if (lstat(path,&socket_identity)) goto done;
     if (shared_path) {
         struct group entry,*found=NULL; char buffer[4096];
@@ -3884,7 +3887,8 @@ int main(int argc,char **argv) {
         }
         shared=listen_socket(shared_path,0660,found->gr_gid);
         if (shared<0 || lstat(shared_path,&shared_identity)) {
-            fprintf(stderr,"space-service: shared socket unavailable\n"); goto done;
+            int failure=errno;
+            fprintf(stderr,"space-service: shared socket unavailable: %s (socket path of %zu bytes)\n",strerror(failure),strlen(shared_path)); goto done;
         }
     }
     /* Check the stop flag with these signals blocked, then unblock them

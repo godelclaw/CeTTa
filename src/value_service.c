@@ -500,9 +500,16 @@ int cetta_value_service_run(CettaLibraryContext *context,Space *program,Registry
     char *lock_path=malloc(strlen(host.path)+6);if (!lock_path) goto done;
     sprintf(lock_path,"%s.lock",host.path);lock=open(lock_path,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);free(lock_path);
     struct stat lock_stat;
-    if (lock<0 || fstat(lock,&lock_stat) || !S_ISREG(lock_stat.st_mode) || flock(lock,LOCK_EX|LOCK_NB)) goto done;
+    if (lock<0 || fstat(lock,&lock_stat) || !S_ISREG(lock_stat.st_mode) || flock(lock,LOCK_EX|LOCK_NB)) {
+        int failure=lock>=0 && errno==EWOULDBLOCK ? EADDRINUSE : errno;
+        fprintf(stderr,"value service: socket lock unavailable: %s\n",strerror(failure));goto done;
+    }
     listener=cetta_ipc_listen(host.path,0600,(gid_t)-1,(int)host.client_count);
-    if (listener<0 || lstat(host.path,&bound)) { fputs("value service: listener unavailable\n",stderr);goto done; }
+    if (listener<0 || lstat(host.path,&bound)) {
+        int failure=errno;
+        fprintf(stderr,"value service: listener unavailable: %s (socket path of %zu bytes)\n",strerror(failure),strlen(host.path));
+        goto done;
+    }
     host.clients=calloc(host.client_count,sizeof(*host.clients));
     if (host.clients) for (size_t i=0;i<host.client_count;i++) host.clients[i].fd=-1;
     host.resources=calloc(host.resource_count,sizeof(*host.resources));

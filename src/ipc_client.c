@@ -28,15 +28,22 @@ bool cetta_ipc_csp_size(const unsigned char header[8],size_t maximum,size_t *byt
 int cetta_ipc_listen(const char *path,mode_t mode,gid_t group,int backlog) {
     struct sockaddr_un address={.sun_family=AF_UNIX};
     size_t n=path ? strlen(path) : 0;
-    if (!n || path[0]!='/' || n>=sizeof(address.sun_path)) return -1;
+    /* Every refusal leaves its reason in errno: a name that is not absolute
+     * (EINVAL) or too long for a socket address (ENAMETOOLONG), a file that
+     * is not a socket (EEXIST) or not ours (EPERM), a live listener
+     * (EADDRINUSE), or the failed call's own. */
+    if (!n || path[0]!='/') { errno=EINVAL;return -1; }
+    if (n>=sizeof(address.sun_path)) { errno=ENAMETOOLONG;return -1; }
     memcpy(address.sun_path,path,n+1);struct stat st;
     if (!lstat(path,&st)) {
-        if (!S_ISSOCK(st.st_mode) || st.st_uid!=geteuid()) return -1;
+        if (!S_ISSOCK(st.st_mode)) { errno=EEXIST;return -1; }
+        if (st.st_uid!=geteuid()) { errno=EPERM;return -1; }
         int probe=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
         if (probe<0) return -1;
         int result=connect(probe,(struct sockaddr *)&address,sizeof(address));
         int saved=errno;close(probe);
-        if (!result || (saved!=ECONNREFUSED && saved!=ENOENT)) return -1;
+        if (!result) { errno=EADDRINUSE;return -1; }
+        if (saved!=ECONNREFUSED && saved!=ENOENT) { errno=saved;return -1; }
         if (unlink(path)) return -1;
     } else if (errno!=ENOENT) return -1;
     /* The name is published only once the socket accepts, with its final
@@ -50,7 +57,9 @@ int cetta_ipc_listen(const char *path,mode_t mode,gid_t group,int backlog) {
         memcpy(staged.sun_path,path,n);memcpy(staged.sun_path+n,suffix,sizeof(suffix));
         /* A stage left by an interrupted start is ours to replace. */
         if (!lstat(staged.sun_path,&st)) {
-            if (!S_ISSOCK(st.st_mode) || st.st_uid!=geteuid() || unlink(staged.sun_path)) return -1;
+            if (!S_ISSOCK(st.st_mode)) { errno=EEXIST;return -1; }
+            if (st.st_uid!=geteuid()) { errno=EPERM;return -1; }
+            if (unlink(staged.sun_path)) return -1;
         } else if (errno!=ENOENT) return -1;
     }
     const struct sockaddr_un *bound=via_stage ? &staged : &address;

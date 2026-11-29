@@ -1,8 +1,8 @@
 /* A listener's name appears only once it accepts. Watched with inotify, the
  * name arrives by rename, never by creation; a connection made the moment it
  * appears is accepted; its mode is already final; no staged name is left. A
- * stale stage of ours is replaced, anything else there is refused, and a
- * path too long for the stage binds directly. */
+ * stale stage of ours is replaced, anything else there is refused, a path
+ * too long for the stage binds directly, and each refusal names its reason. */
 #define _GNU_SOURCE
 #include "ipc_client.h"
 #include <assert.h>
@@ -90,6 +90,23 @@ static void long_path_binds_directly(const char *dir) {
     assert(!connect_to(path));close(fd);assert(!unlink(path));
 }
 
+/* Each refusal says why: a relative name, a name too long for a socket
+ * address, a file that is not a socket, a listener that is alive. */
+static void refusals_say_why(const char *dir) {
+    errno=0;assert(cetta_ipc_listen("relative.sock",0600,(gid_t)-1,4)<0 && errno==EINVAL);
+    char path[160];size_t base=strlen(dir);assert(base+2<sizeof(path));
+    memcpy(path,dir,base);path[base]='/';memset(path+base+1,'q',sizeof(path)-base-2);path[sizeof(path)-1]=0;
+    errno=0;assert(cetta_ipc_listen(path,0600,(gid_t)-1,4)<0 && errno==ENAMETOOLONG);
+    char file[108];snprintf(file,sizeof(file),"%s/file.sock",dir);
+    int fd=open(file,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);assert(fd>=0);close(fd);
+    errno=0;assert(cetta_ipc_listen(file,0600,(gid_t)-1,4)<0 && errno==EEXIST);
+    assert(!unlink(file));
+    char live[108];snprintf(live,sizeof(live),"%s/live.sock",dir);
+    int listener=cetta_ipc_listen(live,0600,(gid_t)-1,4);assert(listener>=0);
+    errno=0;assert(cetta_ipc_listen(live,0600,(gid_t)-1,4)<0 && errno==EADDRINUSE);
+    close(listener);assert(!unlink(live));
+}
+
 int main(void) {
     const char *root=getenv("TMPDIR");char dir[64];
     snprintf(dir,sizeof(dir),"%s/ipc-publish-XXXXXX",root && *root && strlen(root)<24 ? root : "/tmp");
@@ -97,6 +114,7 @@ int main(void) {
     for (unsigned round=0;round<50;round++) published_when_accepting(dir,round);
     stale_stage_replaced_foreign_refused(dir);
     long_path_binds_directly(dir);
+    refusals_say_why(dir);
     assert(!rmdir(dir));
     puts("PASS: a listener's name appears only once it accepts");
     return 0;
