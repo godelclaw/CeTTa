@@ -718,6 +718,7 @@ static bool grounded_op_capabilities_apply(uint8_t capabilities) {
         return true;
     }
     return (capabilities & GROUNDED_OP_CACHE_DEPENDENT_TYPING) != 0u &&
+        language_id != CETTA_LANGUAGE_HE &&
         eval_current_profile_enables_dependent_telescope &&
         eval_current_profile_enables_dependent_telescope();
 }
@@ -3629,6 +3630,13 @@ Atom *grounded_dispatch(Arena *a, Atom *head, Atom **args, uint32_t nargs) {
     if (head->kind != ATOM_SYMBOL) return NULL;
     if (cetta_speculative_active() && !cetta_speculative_op_allowed(atom_symbol_current_id(head)))
         return is_grounded_op(atom_symbol_current_id(head)) ? cetta_effect_denied(a) : NULL;
+    /* A type's normalization stops at an operation it may not run. */
+    if (space_he_dtt_converting() &&
+        is_grounded_op(atom_symbol_current_id(head)) &&
+        !space_he_dtt_conversion_allows(atom_symbol_current_id(head))) {
+        space_he_dtt_conversion_block();
+        return atom_error(a, head, atom_symbol(a, "ConversionStopped"));
+    }
     if (!(symbol_flags(g_symbols, atom_symbol_current_id(head)) & CETTA_SYMBOL_FLAG_CORE_GROUNDED_OP) &&
         grounded_op_is_library_native(atom_symbol_current_id(head)) &&
         !cetta_dense_tensor_v1_owns_head(head))

@@ -87,14 +87,14 @@ static bool runtime_try_add_builtin_type_decls_direct(Space *space,
     return true;
 }
 
-/* he-prime typing ops: the declared types are what STAGE the term/type
+/* Prime's typing ops: the declared types are what STAGE the term/type
  * arguments (Atom = arrives unreduced), so argument evaluation cannot run a
  * computation before the checker has ruled on its admissibility.  Space and
  * fuel arguments evaluate normally. Verdicts are DATA too: their proof and
  * type fields must reach the consumer unchanged, not run as runtime calls.
  * The rows double as the ops' visible self-description; no declaration here
  * is marked as a chaining rule. */
-static void runtime_add_he_prime_typing_op_decls(Space *space, Arena *arena) {
+static void runtime_add_typing_op_decls(Space *space, Arena *arena) {
     /* u = %Undefined% (evaluated), A = Atom (staged), N = Number */
     static const struct { const char *name; const char *sig; } ops[] = {
         {"normalize-type", "uAN"},
@@ -381,10 +381,10 @@ static bool runtime_he_prepare_library(Space *space, Arena *arena,
 static void runtime_add_builtin_type_decls(Space *space, Arena *arena,
                                         CettaLanguageId language_id,
                                         const CettaProfile *profile) {
-    if ((language_id == CETTA_LANGUAGE_HE ||
-         language_id == CETTA_LANGUAGE_PRIME) &&
+    /* The typing operations are Prime's: HE's dependent typing has none. */
+    if (language_id == CETTA_LANGUAGE_PRIME &&
         profile && profile->enable_dependent_telescope)
-        runtime_add_he_prime_typing_op_decls(space, arena);
+        runtime_add_typing_op_decls(space, arena);
     if (language_id == CETTA_LANGUAGE_PRIME)
         runtime_add_prime_semantic_op_decls(space, arena);
     if (runtime_try_add_builtin_type_decls_direct(space, language_id, profile))

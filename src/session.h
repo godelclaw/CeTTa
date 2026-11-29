@@ -336,7 +336,7 @@ typedef struct {
 const CettaProfile *cetta_profile_he_formal(void);
 const CettaProfile *cetta_profile_he_compat(void);
 const CettaProfile *cetta_profile_he_extended(void);
-const CettaProfile *cetta_profile_he_prime(void);
+const CettaProfile *cetta_profile_he_dtt(void);
 const CettaProfile *cetta_profile_prime_default(void);
 const CettaProfile *cetta_profile_petta_extended(void);
 /* Experiments layer on a stable evaluator profile; they do not replace it. */
@@ -453,6 +453,5 @@ void cetta_eval_session_init(CettaEvalSession *session,
                              const CettaProfile *profile);
 void cetta_eval_session_init_he_compat(CettaEvalSession *session);
 void cetta_eval_session_init_he_extended(CettaEvalSession *session);
-void cetta_eval_session_init_he_prime(CettaEvalSession *session);
 
 #endif /* CETTA_SESSION_H */

@@ -1,0 +1,1984 @@
+/* ── HE's dependent typing: the he-dtt profile ─────────────────────────── */
+/*
+ * The he-dtt profile types HE programs as the Rust dependent-types edition
+ * of Hyperon Experimental does (its lib/src/metta/types.rs, specified by the
+ * Typing section of its docs/metta.md), rule by rule:
+ *
+ *  1. Declared types: a row (: subject type) types an atom only when the
+ *     atom is an instance of the subject; the atom's variables are held.
+ *  2. Variables: a variable has one type wherever it occurs, its variable
+ *     type; while the interpreter checks the values it passes and returns, a
+ *     free variable has no type.
+ *  3. Tuples: a tuple has the tuple of its parts' types, the parts agreeing
+ *     about their variables; a variable head is also read as an application.
+ *  4. Applications: a position (: $x T) binds $x to the argument as written.
+ *  5. Conversion: types are compared up to deterministic evaluation of the
+ *     space's equations and the pure built-ins, their variables held fixed.
+ *  6. Equations: an equation is checked with the pattern's variables and its
+ *     typing's type variables held fixed.
+ *  7. Let: let is the application of a function (-> (: $x A) T) to its value.
+ *  8. Gradual types: %Undefined% and Atom are gradual.
+ *
+ * The functions keep the Rust names, prefixed dtt_. Unification has one most
+ * general unifier, so where Rust carries a set of bindings this carries one.
+ */
+
+typedef enum { DTT_VALUE = 0, DTT_APPLICATION, DTT_ERROR } DttKind;
+
+/* One typing of an atom: its type, how it was found, and the types it gives
+ * the atom's variables, as bindings of their variable types. An error's
+ * type is the failing function's type, and `error` is its Error atom. */
+typedef struct {
+    Atom *type;
+    Atom *error;
+    Bindings vars;
+    DttKind kind;
+} DttTyping;
+
+typedef struct {
+    DttTyping *items;
+    uint32_t len, cap;
+} DttTypings;
+
+typedef struct {
+    Atom **items;
+    uint32_t len, cap;
+} DttAtoms;
+
+typedef struct {
+    Space *space;
+    Arena *arena;
+    CettaTypeInferenceBudget *budget;
+    /* A structural query's subject, which its own type rows do not type:
+     * HE's evaluation checks an application through its head alone. */
+    const Atom *rowless;
+} Dtt;
+
+/* The interpreter's checks of the values it passes and returns (Rust's
+ * ValueTyping), the typing of a pattern (PatternTyping), and a type's
+ * normalization, during which types compare as written (CONVERTING). */
+static _Thread_local bool g_dtt_values;
+static _Thread_local bool g_dtt_patterns;
+static _Thread_local bool g_dtt_converting;
+/* Held and rigid symbols are named by the depth of their scope, so a scope
+ * reuses its names after the scope ends and never meets an outer one's. */
+static _Thread_local uint32_t g_dtt_scope;
+/* The variable type of each variable typed by the current query. */
+typedef struct {
+    VarId var;
+    VarId type;
+} DttVarType;
+static _Thread_local DttVarType *g_dtt_var_types;
+static _Thread_local uint32_t g_dtt_var_types_len, g_dtt_var_types_cap;
+static _Thread_local uint32_t g_dtt_queries;
+
+static void dtt_atom_types(Dtt *d, Atom *atom, DttTypings *out,
+                           bool undefined_if_empty);
+static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
+                                 const Bindings *bindings, Bindings *out);
+static Atom *dtt_type_normal_form(Dtt *d, Atom *type);
+
+/* ── Small helpers ─────────────────────────────────────────────────────── */
+
+static bool dtt_atoms_push(DttAtoms *list, Atom *atom) {
+    if (list->len == list->cap) {
+        uint32_t cap = list->cap ? list->cap * 2u : 8u;
+        Atom **items = cetta_realloc(list->items, sizeof(*items) * cap);
+        if (!items) return false;
+        list->items = items;
+        list->cap = cap;
+    }
+    list->items[list->len++] = atom;
+    return true;
+}
+
+static bool dtt_atoms_has_var(const DttAtoms *list, const Atom *var) {
+    for (uint32_t i = 0u; i < list->len; i++)
+        if (var_id_eq(list->items[i]->var_id, var->var_id))
+            return true;
+    return false;
+}
+
+static void dtt_atoms_free(DttAtoms *list) {
+    free(list->items);
+    *list = (DttAtoms){0};
+}
+
+/* The distinct variables of `atom`, in order of first occurrence. */
+static void dtt_collect_vars(Atom *atom, DttAtoms *out) {
+    if (!atom || !atom_has_vars(atom)) return;
+    if (atom->kind == ATOM_VAR) {
+        if (!dtt_atoms_has_var(out, atom)) dtt_atoms_push(out, atom);
+        return;
+    }
+    if (atom->kind == ATOM_EXPR)
+        for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+            dtt_collect_vars(atom->expr.elems[i], out);
+}
+
+static bool dtt_is_func(const Atom *type) {
+    return type && type->kind == ATOM_EXPR && type->expr.len > 1u &&
+           atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow);
+}
+
+static bool dtt_is_reducible(const Atom *type) {
+    return type && type->kind == ATOM_EXPR && type->expr.len > 0u;
+}
+
+static bool dtt_is_undefined(Atom *type) {
+    return atom_is_symbol_id(type, g_builtin_syms.undefined_type);
+}
+
+static bool dtt_is_atom_type(Atom *type) {
+    return atom_is_symbol_id(type, g_builtin_syms.atom);
+}
+
+static bool dtt_is_meta_type(Atom *type) {
+    return atom_is_meta_type(type);
+}
+
+static Atom *dtt_meta_type(Arena *a, Atom *atom) {
+    switch (atom->kind) {
+    case ATOM_SYMBOL: return atom_symbol_id(a, g_builtin_syms.symbol);
+    case ATOM_VAR: return atom_symbol_id(a, g_builtin_syms.variable);
+    case ATOM_GROUNDED: return atom_symbol_id(a, g_builtin_syms.grounded);
+    default: return atom_symbol_id(a, g_builtin_syms.expression);
+    }
+}
+
+/* A meta-type asks for an atom's kind: Atom accepts any. */
+static bool dtt_check_meta_type(Arena *a, Atom *atom, Atom *type) {
+    return dtt_is_atom_type(type) || atom_eq(type, dtt_meta_type(a, atom));
+}
+
+static bool dtt_bindings_empty(const Bindings *b) {
+    BindingsIterator it = {.bindings = b};
+    Binding binding;
+    return b->eq_len == 0u && !bindings_iterator_next(&it, &binding);
+}
+
+static Atom *dtt_apply(Arena *a, const Bindings *b, Atom *atom) {
+    return bindings_apply_if_vars(b, a, atom);
+}
+
+static Atom *dtt_error(Arena *a, Atom *atom, Atom *reason) {
+    return atom_error(a, atom, reason);
+}
+
+static Atom *dtt_bad_arg_type(Arena *a, Atom *atom, int64_t index,
+                              Atom *expected, Atom *actual) {
+    Atom *elems[] = {atom_symbol(a, "BadArgType"), atom_int(a, index),
+                     expected, actual};
+    return dtt_error(a, atom, atom_expr(a, elems, 4u));
+}
+
+/* Replaces each variable of `values` by its value; the last pair for a
+ * variable wins. */
+static Atom *dtt_replace_vars(Arena *a, Atom *atom, Atom **vars, Atom **values,
+                              uint32_t count) {
+    if (!atom || count == 0u || !atom_has_vars(atom)) return atom;
+    if (atom->kind == ATOM_VAR) {
+        for (uint32_t i = count; i-- > 0u;)
+            if (var_id_eq(vars[i]->var_id, atom->var_id))
+                return values[i];
+        return atom;
+    }
+    if (atom->kind != ATOM_EXPR) return atom;
+    Atom **elems = NULL;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
+        Atom *part = atom->expr.elems[i];
+        Atom *next = dtt_replace_vars(a, part, vars, values, count);
+        if (next != part && !elems) {
+            elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
+            if (!elems) return atom;
+            memcpy(elems, atom->expr.elems, sizeof(Atom *) * i);
+        }
+        if (elems) elems[i] = next;
+    }
+    return elems ? atom_expr(a, elems, atom->expr.len) : atom;
+}
+
+/* Replaces each symbol of `symbols` by its variable. */
+static Atom *dtt_replace_symbols(Arena *a, Atom *atom, Atom **symbols,
+                                 Atom **vars, uint32_t count) {
+    if (!atom || count == 0u) return atom;
+    if (atom->kind == ATOM_SYMBOL) {
+        for (uint32_t i = 0u; i < count; i++)
+            if (atom_eq(atom, symbols[i])) return vars[i];
+        return atom;
+    }
+    if (atom->kind != ATOM_EXPR) return atom;
+    Atom **elems = NULL;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
+        Atom *part = atom->expr.elems[i];
+        Atom *next = dtt_replace_symbols(a, part, symbols, vars, count);
+        if (next != part && !elems) {
+            elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
+            if (!elems) return atom;
+            memcpy(elems, atom->expr.elems, sizeof(Atom *) * i);
+        }
+        if (elems) elems[i] = next;
+    }
+    return elems ? atom_expr(a, elems, atom->expr.len) : atom;
+}
+
+static bool dtt_mentions_symbol_prefix(Atom *atom, const char *prefix,
+                                       size_t len) {
+    if (!atom) return false;
+    if (atom->kind == ATOM_SYMBOL) {
+        const char *name = atom_symbol_bytes(atom);
+        return name && strncmp(name, prefix, len) == 0;
+    }
+    if (atom->kind == ATOM_EXPR)
+        for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+            if (dtt_mentions_symbol_prefix(atom->expr.elems[i], prefix, len))
+                return true;
+    return false;
+}
+
+/* ── Typings ───────────────────────────────────────────────────────────── */
+
+static void dtt_typings_free(DttTypings *list) {
+    for (uint32_t i = 0u; i < list->len; i++)
+        bindings_free(&list->items[i].vars);
+    free(list->items);
+    *list = (DttTypings){0};
+}
+
+static bool dtt_typings_push(DttTypings *list, Atom *type, DttKind kind,
+                             Atom *error, const Bindings *vars) {
+    if (!type) return false;
+    if (list->len == list->cap) {
+        uint32_t cap = list->cap ? list->cap * 2u : 4u;
+        DttTyping *items = cetta_realloc(list->items, sizeof(*items) * cap);
+        if (!items) return false;
+        list->items = items;
+        list->cap = cap;
+    }
+    DttTyping *typing = &list->items[list->len];
+    typing->type = type;
+    typing->kind = kind;
+    typing->error = error;
+    bindings_init(&typing->vars);
+    if (vars && !bindings_copy(&typing->vars, vars)) {
+        bindings_free(&typing->vars);
+        return false;
+    }
+    list->len++;
+    return true;
+}
+
+static bool dtt_valid(const DttTyping *typing) {
+    return typing->kind != DTT_ERROR;
+}
+
+/* Two typings are equal when they give the same type the same way. */
+static bool dtt_typing_same(const DttTyping *x, Atom *type, DttKind kind,
+                            Atom *error) {
+    return x->kind == kind && atom_eq(x->type, type) &&
+           (kind != DTT_ERROR || atom_eq(x->error, error));
+}
+
+/* ── Variables and binders ─────────────────────────────────────────────── */
+
+/* The type variable `$x:type` standing for the type of the term variable
+ * `$x`: every occurrence of `$x` in a typed atom has this one type. */
+static Atom *dtt_variable_type(Arena *a, Atom *var) {
+    VarId type = VAR_ID_NONE;
+    for (uint32_t i = 0u; i < g_dtt_var_types_len; i++)
+        if (var_id_eq(g_dtt_var_types[i].var, var->var_id)) {
+            type = g_dtt_var_types[i].type;
+            break;
+        }
+    if (var_id_is_none(type)) {
+        if (g_dtt_var_types_len == g_dtt_var_types_cap) {
+            uint32_t cap = g_dtt_var_types_cap ? g_dtt_var_types_cap * 2u : 16u;
+            DttVarType *items = cetta_realloc(g_dtt_var_types,
+                                              sizeof(*items) * cap);
+            if (!items) return NULL;
+            g_dtt_var_types = items;
+            g_dtt_var_types_cap = cap;
+        }
+        type = fresh_var_id();
+        g_dtt_var_types[g_dtt_var_types_len++] = (DttVarType){var->var_id, type};
+    }
+    const char *name = symbol_bytes(g_symbols, atom_symbol_current_id(var));
+    char spelling[256];
+    snprintf(spelling, sizeof spelling, "%s:type", name ? name : "v");
+    return atom_var_with_spelling(a, symbol_intern_cstr(g_symbols, spelling),
+                                  type);
+}
+
+/* A dependent position (: $x T) names its argument $x. */
+static Atom *dtt_binder(Atom *formal, Atom **type) {
+    if (formal && formal->kind == ATOM_EXPR && formal->expr.len == 3u &&
+        atom_is_symbol_id(formal->expr.elems[0], g_builtin_syms.colon) &&
+        formal->expr.elems[1]->kind == ATOM_VAR) {
+        if (type) *type = formal->expr.elems[2];
+        return formal->expr.elems[1];
+    }
+    if (type) *type = formal;
+    return NULL;
+}
+
+static bool dtt_contains_binder(Atom *atom) {
+    if (!atom || atom->kind != ATOM_EXPR) return false;
+    if (dtt_binder(atom, NULL)) return true;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (dtt_contains_binder(atom->expr.elems[i])) return true;
+    return false;
+}
+
+typedef struct {
+    Atom **names, **fresh;
+    uint32_t len, cap;
+} DttScope;
+
+static bool dtt_scope_push(DttScope *scope, Atom *name, Atom *fresh) {
+    if (scope->len == scope->cap) {
+        uint32_t cap = scope->cap ? scope->cap * 2u : 8u;
+        Atom **names = cetta_realloc(scope->names, sizeof(Atom *) * cap);
+        if (!names) return false;
+        scope->names = names;
+        Atom **fresh_items = cetta_realloc(scope->fresh, sizeof(Atom *) * cap);
+        if (!fresh_items) return false;
+        scope->fresh = fresh_items;
+        scope->cap = cap;
+    }
+    scope->names[scope->len] = name;
+    scope->fresh[scope->len] = fresh;
+    scope->len++;
+    return true;
+}
+
+/* A domain sees the outer scope and the earlier binders of its telescope;
+ * a name of a later binder there is an error. */
+static Atom *dtt_scope(Arena *a, Atom *atom, DttScope *bound,
+                       DttAtoms *pending, Atom **reason) {
+    if (!atom) return atom;
+    if (atom->kind == ATOM_VAR) {
+        for (uint32_t i = bound->len; i-- > 0u;)
+            if (var_id_eq(bound->names[i]->var_id, atom->var_id))
+                return bound->fresh[i];
+        if (dtt_atoms_has_var(pending, atom)) {
+            *reason = atom_expr2(a, atom_symbol(a, "InvalidDependentScope"),
+                                 atom);
+            return NULL;
+        }
+        return atom;
+    }
+    if (atom->kind != ATOM_EXPR) return atom;
+    CettaExprLen len = atom->expr.len;
+    Atom **elems = arena_alloc(a, sizeof(Atom *) * len);
+    if (!elems) return NULL;
+    if (dtt_is_func(atom)) {
+        uint32_t bound_start = bound->len, pending_start = pending->len;
+        for (CettaExprIndex i = 1u; i + 1u < len; i++) {
+            Atom *binder = dtt_binder(atom->expr.elems[i], NULL);
+            if (binder) dtt_atoms_push(pending, binder);
+        }
+        elems[0] = atom->expr.elems[0];
+        for (CettaExprIndex i = 1u; i + 1u < len; i++) {
+            Atom *domain = NULL;
+            Atom *binder = dtt_binder(atom->expr.elems[i], &domain);
+            Atom *scoped = dtt_scope(a, domain, bound, pending, reason);
+            if (!scoped) return NULL;
+            if (binder) {
+                Atom *fresh = atom_var_with_spelling(
+                    a, atom_symbol_current_id(binder), fresh_var_id());
+                if (!dtt_scope_push(bound, binder, fresh)) return NULL;
+                elems[i] = atom_expr3(a, atom->expr.elems[i]->expr.elems[0],
+                                      fresh, scoped);
+            } else {
+                elems[i] = scoped;
+            }
+        }
+        Atom *result = dtt_scope(a, atom->expr.elems[len - 1u], bound,
+                                 pending, reason);
+        if (!result) return NULL;
+        elems[len - 1u] = result;
+        bound->len = bound_start;
+        pending->len = pending_start;
+        return atom_expr(a, elems, len);
+    }
+    for (CettaExprIndex i = 0u; i < len; i++) {
+        elems[i] = dtt_scope(a, atom->expr.elems[i], bound, pending, reason);
+        if (!elems[i]) return NULL;
+    }
+    return atom_expr(a, elems, len);
+}
+
+/* Checks and freshens the binders of a type. NULL with *reason set when a
+ * binder is used outside its scope. */
+static Atom *dtt_scope_type(Arena *a, Atom *type, Atom **reason) {
+    *reason = NULL;
+    if (!dtt_contains_binder(type)) return type;
+    DttScope bound = {0};
+    DttAtoms pending = {0};
+    Atom *scoped = dtt_scope(a, type, &bound, &pending, reason);
+    free(bound.names);
+    free(bound.fresh);
+    dtt_atoms_free(&pending);
+    if (!scoped && !*reason)
+        *reason = atom_symbol(a, "InvalidDependentScope");
+    return scoped;
+}
+
+/* The error of a declaration (: atom type) whose type uses a binder outside
+ * its scope, or NULL. */
+static Atom *dtt_declaration_scope_error(Arena *a, Atom *atom) {
+    if (!atom || atom->kind != ATOM_EXPR || atom->expr.len != 3u ||
+        !atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.colon))
+        return NULL;
+    Atom *reason = NULL;
+    Atom *type = atom->expr.elems[2];
+    if (dtt_scope_type(a, type, &reason)) return NULL;
+    return dtt_error(a, type, reason);
+}
+
+/* A value typing, its binders checked and freshened. */
+static bool dtt_push_value(Dtt *d, DttTypings *out, Atom *type,
+                           const Bindings *vars) {
+    Atom *reason = NULL;
+    Atom *scoped = dtt_scope_type(d->arena, type, &reason);
+    if (!scoped)
+        return dtt_typings_push(out, type, DTT_ERROR,
+                                dtt_error(d->arena, type, reason), NULL);
+    return dtt_typings_push(out, scoped, DTT_VALUE, NULL, vars);
+}
+
+/* Variables of a type not bound by its own binders. */
+static void dtt_free_type_vars_visit(Atom *atom, DttAtoms *bound,
+                                     DttAtoms *free_vars) {
+    if (!atom || !atom_has_vars(atom)) return;
+    if (atom->kind == ATOM_VAR) {
+        if (!dtt_atoms_has_var(bound, atom) && !dtt_atoms_has_var(free_vars, atom))
+            dtt_atoms_push(free_vars, atom);
+        return;
+    }
+    if (atom->kind != ATOM_EXPR) return;
+    if (dtt_is_func(atom)) {
+        uint32_t start = bound->len;
+        CettaExprLen len = atom->expr.len;
+        for (CettaExprIndex i = 1u; i + 1u < len; i++) {
+            Atom *domain = NULL;
+            Atom *binder = dtt_binder(atom->expr.elems[i], &domain);
+            dtt_free_type_vars_visit(domain, bound, free_vars);
+            if (binder) dtt_atoms_push(bound, binder);
+        }
+        dtt_free_type_vars_visit(atom->expr.elems[len - 1u], bound, free_vars);
+        bound->len = start;
+        return;
+    }
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        dtt_free_type_vars_visit(atom->expr.elems[i], bound, free_vars);
+}
+
+static void dtt_free_type_vars(Atom *type, DttAtoms *out) {
+    if (!dtt_contains_binder(type)) {
+        dtt_collect_vars(type, out);
+        return;
+    }
+    DttAtoms bound = {0};
+    dtt_free_type_vars_visit(type, &bound, out);
+    dtt_atoms_free(&bound);
+}
+
+/* The context's bindings applied to a type's free variables only, so an
+ * arrow keeps its binders. */
+static Atom *dtt_instantiate_context_type(Arena *a, Atom *type,
+                                          const Bindings *b) {
+    if (!b || !atom_has_vars(type) || dtt_bindings_empty(b)) return type;
+    if (!dtt_contains_binder(type)) return dtt_apply(a, b, type);
+    DttAtoms free_vars = {0};
+    dtt_free_type_vars(type, &free_vars);
+    Atom **values = free_vars.len
+        ? cetta_malloc(sizeof(Atom *) * free_vars.len) : NULL;
+    uint32_t count = 0u;
+    Atom **vars = free_vars.items;
+    for (uint32_t i = 0u; i < free_vars.len; i++) {
+        Atom *value = dtt_apply(a, b, free_vars.items[i]);
+        if (value && !(value->kind == ATOM_VAR &&
+                       var_id_eq(value->var_id, free_vars.items[i]->var_id))) {
+            vars[count] = free_vars.items[i];
+            values[count++] = value;
+        }
+    }
+    Atom *result = dtt_replace_vars(a, type, vars, values, count);
+    free(values);
+    dtt_atoms_free(&free_vars);
+    return result;
+}
+
+/* ── Held variables ────────────────────────────────────────────────────── */
+
+/* Variables held fixed: each stands for one unknown atom, which matching
+ * and evaluation may not choose. A held variable is a fresh symbol. */
+typedef struct {
+    Atom **vars;
+    Atom **symbols;
+    uint32_t len;
+} DttHeld;
+
+static void dtt_held_init(Arena *a, DttHeld *held, const DttAtoms *vars) {
+    uint32_t depth = ++g_dtt_scope;
+    held->len = 0u;
+    held->vars = vars->len ? cetta_malloc(sizeof(Atom *) * vars->len) : NULL;
+    held->symbols = vars->len ? cetta_malloc(sizeof(Atom *) * vars->len) : NULL;
+    for (uint32_t i = 0u; i < vars->len; i++) {
+        bool seen = false;
+        for (uint32_t j = 0u; j < held->len && !seen; j++)
+            seen = var_id_eq(held->vars[j]->var_id, vars->items[i]->var_id);
+        if (seen) continue;
+        char name[48];
+        snprintf(name, sizeof name, "held:%u:%u", depth, held->len);
+        held->vars[held->len] = vars->items[i];
+        held->symbols[held->len] = atom_symbol(a, name);
+        held->len++;
+    }
+}
+
+static void dtt_held_all(Arena *a, DttHeld *held, Atom *atom) {
+    DttAtoms vars = {0};
+    dtt_collect_vars(atom, &vars);
+    dtt_held_init(a, held, &vars);
+    dtt_atoms_free(&vars);
+}
+
+static void dtt_held_free(DttHeld *held) {
+    free(held->vars);
+    free(held->symbols);
+    held->vars = held->symbols = NULL;
+    held->len = 0u;
+    g_dtt_scope--;
+}
+
+static Atom *dtt_hold(Arena *a, const DttHeld *held, Atom *atom) {
+    return dtt_replace_vars(a, atom, held->vars, held->symbols, held->len);
+}
+
+static Atom *dtt_release(Arena *a, const DttHeld *held, Atom *atom) {
+    return dtt_replace_symbols(a, atom, held->symbols, held->vars, held->len);
+}
+
+/* ── Matching types: conversion ────────────────────────────────────────── */
+
+static Atom *dtt_replace_undefined(Arena *a, Atom *atom) {
+    if (!atom) return atom;
+    if (atom->kind == ATOM_SYMBOL)
+        return dtt_is_undefined(atom)
+            ? atom_var_with_spelling(
+                  a, symbol_intern_cstr(g_symbols, "unknown-type"),
+                  fresh_var_id())
+            : atom;
+    if (atom->kind != ATOM_EXPR) return atom;
+    Atom **elems = NULL;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
+        Atom *part = atom->expr.elems[i];
+        Atom *next = dtt_replace_undefined(a, part);
+        if (next != part && !elems) {
+            elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
+            if (!elems) return atom;
+            memcpy(elems, atom->expr.elems, sizeof(Atom *) * i);
+        }
+        if (elems) elems[i] = next;
+    }
+    return elems ? atom_expr(a, elems, atom->expr.len) : atom;
+}
+
+static bool dtt_has_undefined(Atom *atom) {
+    if (!atom) return false;
+    if (atom->kind == ATOM_SYMBOL) return dtt_is_undefined(atom);
+    if (atom->kind == ATOM_EXPR)
+        for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+            if (dtt_has_undefined(atom->expr.elems[i])) return true;
+    return false;
+}
+
+/* Each %Undefined% inside a type is an unknown type: a fresh variable,
+ * which matches any type without binding the other side to a wildcard. A
+ * space's type (Space kind) is HE's SpaceType. The right side is matched
+ * first, so that a group of equal variables is named by a left one, as
+ * HE's matcher names it. */
+static bool dtt_match_type_terms(Arena *a, Atom *left, Atom *right,
+                                 Bindings *b) {
+    if (type_match_uses_space_class_bridge(left, right)) return true;
+    if (dtt_has_undefined(left) || dtt_has_undefined(right)) {
+        left = dtt_replace_undefined(a, left);
+        right = dtt_replace_undefined(a, right);
+    }
+    return match_atoms(right, left, b, a);
+}
+
+typedef struct {
+    Atom **vars, **values;
+    uint32_t len, cap;
+} DttValues;
+
+static bool dtt_values_push(DttValues *list, Atom *var, Atom *value) {
+    if (list->len == list->cap) {
+        uint32_t cap = list->cap ? list->cap * 2u : 8u;
+        Atom **vars = cetta_realloc(list->vars, sizeof(Atom *) * cap);
+        if (!vars) return false;
+        list->vars = vars;
+        Atom **values = cetta_realloc(list->values, sizeof(Atom *) * cap);
+        if (!values) return false;
+        list->values = values;
+        list->cap = cap;
+    }
+    list->vars[list->len] = var;
+    list->values[list->len] = value;
+    list->len++;
+    return true;
+}
+
+/* Opens corresponding arrow binders with one rigid index. An arrow matched
+ * as a whole by a variable keeps its binder syntax. */
+static void dtt_open_type_pair(Arena *a, Atom *left, Atom *right,
+                               DttValues *lv, DttValues *rv, uint32_t depth,
+                               uint32_t *indices, Atom **lo, Atom **ro) {
+    if (left && right && left->kind == ATOM_EXPR && right->kind == ATOM_EXPR &&
+        left->expr.len == right->expr.len) {
+        CettaExprLen len = left->expr.len;
+        Atom **le = arena_alloc(a, sizeof(Atom *) * len);
+        Atom **re = arena_alloc(a, sizeof(Atom *) * len);
+        if (le && re) {
+            if (dtt_is_func(left) && dtt_is_func(right)) {
+                uint32_t lstart = lv->len, rstart = rv->len;
+                le[0] = left->expr.elems[0];
+                re[0] = right->expr.elems[0];
+                for (CettaExprIndex i = 1u; i + 1u < len; i++) {
+                    Atom *ld = NULL, *rd = NULL;
+                    Atom *lb = dtt_binder(left->expr.elems[i], &ld);
+                    Atom *rb = dtt_binder(right->expr.elems[i], &rd);
+                    dtt_open_type_pair(a, ld, rd, lv, rv, depth, indices,
+                                       &le[i], &re[i]);
+                    if (lb || rb) {
+                        char name[48];
+                        snprintf(name, sizeof name, "rigid:%u:%u", depth,
+                                 (*indices)++);
+                        Atom *index = atom_symbol(a, name);
+                        if (lb) dtt_values_push(lv, lb, index);
+                        if (rb) dtt_values_push(rv, rb, index);
+                    }
+                }
+                dtt_open_type_pair(a, left->expr.elems[len - 1u],
+                                   right->expr.elems[len - 1u], lv, rv, depth,
+                                   indices, &le[len - 1u], &re[len - 1u]);
+                lv->len = lstart;
+                rv->len = rstart;
+            } else {
+                for (CettaExprIndex i = 0u; i < len; i++)
+                    dtt_open_type_pair(a, left->expr.elems[i],
+                                       right->expr.elems[i], lv, rv, depth,
+                                       indices, &le[i], &re[i]);
+            }
+            *lo = atom_expr(a, le, len);
+            *ro = atom_expr(a, re, len);
+            return;
+        }
+    }
+    *lo = dtt_replace_vars(a, left, lv->vars, lv->values, lv->len);
+    *ro = dtt_replace_vars(a, right, rv->vars, rv->values, rv->len);
+}
+
+/* Whether some variable of `atom` is bound to a term with a rigid index. */
+static bool dtt_binds_rigid(Arena *a, const Bindings *b, Atom *atom,
+                            const char *prefix, size_t len) {
+    DttAtoms vars = {0};
+    dtt_collect_vars(atom, &vars);
+    bool found = false;
+    for (uint32_t i = 0u; i < vars.len && !found; i++)
+        found = dtt_mentions_symbol_prefix(dtt_apply(a, b, vars.items[i]),
+                                           prefix, len);
+    dtt_atoms_free(&vars);
+    return found;
+}
+
+/* Rust's match_reducted_types: types unify, with corresponding binders
+ * opened at one rigid index, whose solution no implicit type variable may
+ * mention. `b` holds the current bindings and receives the result. */
+static bool dtt_match_reducted_types(Arena *a, Atom *left, Atom *right,
+                                     Bindings *b) {
+    if (left && right && left->kind == ATOM_EXPR && right->kind == ATOM_EXPR &&
+        (dtt_contains_binder(left) || dtt_contains_binder(right))) {
+        DttValues lv = {0}, rv = {0};
+        uint32_t depth = ++g_dtt_scope, indices = 0u;
+        Atom *lo = NULL, *ro = NULL;
+        dtt_open_type_pair(a, left, right, &lv, &rv, depth, &indices, &lo, &ro);
+        free(lv.vars); free(lv.values); free(rv.vars); free(rv.values);
+        bool ok = dtt_match_type_terms(a, lo, ro, b);
+        if (ok && indices) {
+            char prefix[32];
+            int n = snprintf(prefix, sizeof prefix, "rigid:%u:", depth);
+            Atom *both = atom_expr2(a, left, right);
+            ok = !dtt_binds_rigid(a, b, both, prefix, (size_t)n);
+        }
+        g_dtt_scope--;
+        return ok;
+    }
+    return dtt_match_type_terms(a, left, right, b);
+}
+
+static bool dtt_match_under(Arena *a, Atom *left, Atom *right,
+                            const Bindings *bindings, Bindings *out) {
+    bindings_init(out);
+    if (!bindings_copy(out, bindings) ||
+        !dtt_match_reducted_types(a, left, right, out) ||
+        bindings_has_loop(out)) {
+        bindings_free(out);
+        return false;
+    }
+    return true;
+}
+
+/* Matches two types up to evaluation: the conversion rule. The bindings
+ * reach the types' free variables only. Types which unify match as written;
+ * otherwise both are brought to normal form and matched again. While a type
+ * is normalized, types compare as written. On success *out holds the
+ * bindings extended by the match. */
+static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
+                                 const Bindings *bindings, Bindings *out) {
+    Arena *a = d->arena;
+    left = dtt_instantiate_context_type(a, left, bindings);
+    right = dtt_instantiate_context_type(a, right, bindings);
+    /* A value of type Atom is an atom of unknown type and kind: it matches
+     * any type, as in the interpreter, but not a narrower meta-type. */
+    if ((dtt_is_atom_type(left) && !dtt_is_meta_type(right)) ||
+        (dtt_is_atom_type(right) && !dtt_is_meta_type(left))) {
+        bindings_init(out);
+        if (!bindings_copy(out, bindings)) { bindings_free(out); return false; }
+        return true;
+    }
+    if (dtt_match_under(a, left, right, bindings, out))
+        return true;
+    if (g_dtt_converting ||
+        (!dtt_is_reducible(left) && !dtt_is_reducible(right)))
+        return false;
+    Atom *left_normal = dtt_type_normal_form(d, left);
+    Atom *right_normal = dtt_type_normal_form(d, right);
+    if (left_normal == left && right_normal == right)
+        return false;
+    return dtt_match_under(a, left_normal, right_normal, bindings, out);
+}
+
+/* The normal form of a type: its result when evaluated in the space, its
+ * variables held fixed. Only a deterministic evaluation gives a normal form:
+ * a type whose evaluation has no result, several results, only errors or
+ * exceeds the step budget is its own normal form. */
+static Atom *dtt_type_normal_form(Dtt *d, Atom *type) {
+    if (!dtt_is_reducible(type) || g_dtt_converting ||
+        !space_session_type_normal_form)
+        return type;
+    g_dtt_converting = true;
+    DttHeld held;
+    dtt_held_all(d->arena, &held, type);
+    Atom *normal = NULL;
+    bool ok = space_session_type_normal_form(
+        d->space, d->arena, dtt_hold(d->arena, &held, type), &normal);
+    Atom *result = ok && normal ? dtt_release(d->arena, &held, normal) : type;
+    dtt_held_free(&held);
+    g_dtt_converting = false;
+    return result;
+}
+
+/* ── Contexts ──────────────────────────────────────────────────────────── */
+
+/* A binding of `var` to `value` added to *b, its values compared up to
+ * conversion when they differ. */
+static bool dtt_add_conv(Dtt *d, Bindings *b, Atom *var, Atom *value) {
+    Arena *a = d->arena;
+    Atom *current = dtt_apply(a, b, var);
+    if (!current || (current->kind == ATOM_VAR &&
+                     var_id_eq(current->var_id, var->var_id)))
+        return bindings_add_var(b, var, value);
+    Bindings trial;
+    bindings_init(&trial);
+    if (bindings_copy(&trial, b) && bindings_add_var(&trial, var, value) &&
+        !bindings_has_loop(&trial)) {
+        bindings_free(b);
+        *b = trial;
+        return true;
+    }
+    bindings_free(&trial);
+    Bindings converted;
+    if (!dtt_match_types_conv(d, current, value, b, &converted))
+        return false;
+    bindings_free(b);
+    *b = converted;
+    return true;
+}
+
+/* Rust's merge_type_contexts: `right` merged into `left`, values that
+ * differ compared up to conversion. */
+/* On failure *out is left without anything to free. */
+static bool dtt_merge(Dtt *d, const Bindings *left, const Bindings *right,
+                      Bindings *out) {
+    bindings_init(out);
+    if (!bindings_copy(out, left)) { bindings_free(out); return false; }
+    if (dtt_bindings_empty(right)) return true;
+    Bindings fast;
+    bindings_init(&fast);
+    if (bindings_copy(&fast, out) && bindings_try_merge(&fast, right) &&
+        !bindings_has_loop(&fast)) {
+        bindings_free(out);
+        *out = fast;
+        return true;
+    }
+    bindings_free(&fast);
+    BindingsIterator it = {.bindings = right};
+    Binding binding;
+    while (bindings_iterator_next(&it, &binding)) {
+        Atom *var = atom_var_with_presentation(d->arena, binding.spelling,
+                                               binding.name_key, binding.var_id);
+        Atom *value = bindings_apply_value(right, d->arena, binding.value);
+        if (!value || !dtt_add_conv(d, out, var, value) ||
+            bindings_has_loop(out)) {
+            bindings_free(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The types the bindings give the typed variables, each resolved. A type
+ * equal only to other variables is recorded as one of them, a declaration's
+ * type variable when there is one, so that it stays linked to it. */
+static void dtt_resolved_variable_types(Arena *a, const Bindings *b,
+                                        const DttAtoms *typed,
+                                        Bindings *out) {
+    bindings_init(out);
+    for (uint32_t i = 0u; i < typed->len; i++) {
+        Atom *var = typed->items[i];
+        Atom *type = dtt_apply(a, b, var);
+        if (!type) continue;
+        if (type->kind == ATOM_VAR && var_id_eq(type->var_id, var->var_id)) {
+            Atom *best = NULL;
+            bool best_typed = true;
+            const char *best_name = NULL;
+            BindingsIterator it = {.bindings = b};
+            Binding binding;
+            while (bindings_iterator_next(&it, &binding)) {
+                if (var_id_eq(binding.var_id, var->var_id)) continue;
+                Atom *other = atom_var_with_presentation(
+                    a, binding.spelling, binding.name_key, binding.var_id);
+                Atom *resolved = dtt_apply(a, b, other);
+                if (!resolved || !atom_eq(resolved, type)) continue;
+                bool other_typed = dtt_atoms_has_var(typed, other);
+                const char *name = symbol_bytes(g_symbols, binding.spelling);
+                if (!best || (best_typed && !other_typed) ||
+                    (best_typed == other_typed && name && best_name &&
+                     strcmp(name, best_name) < 0)) {
+                    best = other;
+                    best_typed = other_typed;
+                    best_name = name;
+                }
+            }
+            if (!best) continue;
+            type = best;
+        }
+        Bindings next;
+        bindings_init(&next);
+        if (bindings_copy(&next, out) && bindings_add_var(&next, var, type)) {
+            bindings_free(out);
+            *out = next;
+        } else {
+            bindings_free(&next);
+        }
+    }
+}
+
+/* The variable types of the distinct variables of `atom`. */
+static void dtt_typed_vars(Arena *a, Atom *atom, DttAtoms *out) {
+    DttAtoms vars = {0};
+    dtt_collect_vars(atom, &vars);
+    for (uint32_t i = 0u; i < vars.len; i++) {
+        Atom *type = dtt_variable_type(a, vars.items[i]);
+        if (type && !dtt_atoms_has_var(out, type)) dtt_atoms_push(out, type);
+    }
+    dtt_atoms_free(&vars);
+}
+
+/* ── Declared types ────────────────────────────────────────────────────── */
+
+/* Rust's query_types_direct: the declared types of `atom`, from the rows
+ * (: subject type) of which it is an instance. Its variables are held, so
+ * a row does not type ($u $v) by choosing them. A grounded operation's
+ * name has its own types. */
+static void dtt_declared_types(Dtt *d, Atom *atom, DttAtoms *out) {
+    Arena *a = d->arena;
+    if (atom->kind == ATOM_SYMBOL) {
+        Atom *const *grounded = NULL;
+        uint32_t n = space_grounded_types(atom_symbol_current_id(atom), &grounded);
+        if (n) {
+            for (uint32_t i = 0u; i < n; i++)
+                dtt_atoms_push(out, atom_has_vars(grounded[i])
+                    ? cetta_instantiate_frame_syntax(a, grounded[i])
+                    : grounded[i]);
+            return;
+        }
+    }
+    DttHeld held;
+    dtt_held_all(a, &held, atom);
+    Atom *type = atom_var(a, "%he-dtt-type");
+    Atom *pattern = atom_expr3(a, atom_symbol_id(a, g_builtin_syms.colon),
+                               dtt_hold(a, &held, atom), type);
+    BindingSet found;
+    binding_set_init(&found);
+    space_query_conjunction(d->space, a, &pattern, 1u, NULL, &found);
+    for (CettaCount i = 0u; i < found.len; i++) {
+        Atom *value = dtt_apply(a, &found.items[i], type);
+        if (!value || (value->kind == ATOM_VAR &&
+                       var_id_eq(value->var_id, type->var_id)))
+            continue;
+        value = dtt_release(a, &held, value);
+        if (dtt_is_undefined(value)) continue;
+        dtt_atoms_push(out, atom_has_vars(value)
+            ? cetta_instantiate_frame_syntax(a, value) : value);
+    }
+    binding_set_free(&found);
+    dtt_held_free(&held);
+}
+
+/* Types followed by their supertypes, `types[from..]` closed. */
+static void dtt_close_supertypes(Dtt *d, DttAtoms *types, uint32_t from) {
+    if (types->len == from || !he_program_declares_subtypes(d->space))
+        return;
+    HeTypings list = {0};
+    for (uint32_t i = 0u; i < types->len; i++)
+        he_typings_push(&list, types->items[i], false, HE_TYPING_NO_PARENT, NULL);
+    he_close_supertypes(d->space, d->arena, &list, from, d->budget);
+    for (uint32_t i = types->len; i < list.len; i++)
+        dtt_atoms_push(types, list.items[i].type);
+    he_typings_free(&list);
+}
+
+/* ── Terms ─────────────────────────────────────────────────────────────── */
+
+/* The typings of a term in which a variable has its variable type. While
+ * the interpreter checks values, a variable has no type. */
+static void dtt_iter_term_types(Dtt *d, Atom *part, DttTypings *out) {
+    if (part->kind == ATOM_VAR && !g_dtt_values) {
+        Atom *type = dtt_variable_type(d->arena, part);
+        if (type) dtt_typings_push(out, type, DTT_VALUE, NULL, NULL);
+        return;
+    }
+    dtt_atom_types(d, part, out, false);
+}
+
+static void dtt_term_types(Dtt *d, Atom *term, DttTypings *out) {
+    if (term->kind == ATOM_VAR) {
+        dtt_iter_term_types(d, term, out);
+        return;
+    }
+    dtt_atom_types(d, term, out, true);
+}
+
+static void dtt_pattern_types(Dtt *d, Atom *pattern, DttTypings *out) {
+    bool patterns = g_dtt_patterns;
+    g_dtt_patterns = true;
+    dtt_term_types(d, pattern, out);
+    g_dtt_patterns = patterns;
+}
+
+/* A head's type, as a function type when it converts to one. Only a
+ * reducible type which is not an arrow as written is evaluated. */
+static void dtt_head_type(Dtt *d, DttTyping *typing) {
+    if (!dtt_valid(typing) || dtt_is_func(typing->type) ||
+        !dtt_is_reducible(typing->type))
+        return;
+    Atom *normal = dtt_type_normal_form(d, typing->type);
+    if (!dtt_is_func(normal)) return;
+    Atom *reason = NULL;
+    Atom *scoped = dtt_scope_type(d->arena, normal, &reason);
+    if (scoped) {
+        typing->type = scoped;
+    } else {
+        typing->kind = DTT_ERROR;
+        typing->error = dtt_error(d->arena, normal, reason);
+        typing->type = normal;
+    }
+}
+
+/* ── Applications ──────────────────────────────────────────────────────── */
+
+typedef struct {
+    Dtt *d;
+    Atom *atom;
+    Atom *fn_type;
+    Atom *ret;
+    Atom **args;
+    DttTypings *actual;
+    Atom **expected;
+    uint32_t count;
+    const DttAtoms *typed;
+    DttTypings *out;
+} DttCheck;
+
+static bool dtt_bindings_listed(Bindings *list, uint32_t len, Bindings *b) {
+    for (uint32_t i = 0u; i < len; i++)
+        if (bindings_eq(&list[i], b)) return true;
+    return false;
+}
+
+static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b);
+
+/* The bindings an unchecked argument passes on: the types its typings gave
+ * its variables, once for each distinct way, and the current bindings when
+ * a typing gave none or the argument has no valid typing. */
+static void dtt_check_unchecked(DttCheck *c, uint32_t index,
+                                const DttTypings *actual, const Bindings *b) {
+    Bindings *list = cetta_malloc(sizeof(Bindings) * (actual->len + 1u));
+    uint32_t len = 0u;
+    bool unconstrained = true;
+    for (uint32_t i = 0u; i < actual->len; i++)
+        if (dtt_valid(&actual->items[i])) unconstrained = false;
+    for (uint32_t i = 0u; i < actual->len; i++) {
+        const DttTyping *typ = &actual->items[i];
+        if (!dtt_valid(typ)) continue;
+        if (dtt_bindings_empty(&typ->vars)) {
+            unconstrained = true;
+            continue;
+        }
+        Bindings merged;
+        if (!dtt_merge(c->d, b, &typ->vars, &merged)) continue;
+        if (bindings_has_loop(&merged) ||
+            dtt_bindings_listed(list, len, &merged)) {
+            bindings_free(&merged);
+            continue;
+        }
+        list[len++] = merged;
+    }
+    if (unconstrained) {
+        bindings_init(&list[len]);
+        if (bindings_copy(&list[len], b) &&
+            !dtt_bindings_listed(list, len, &list[len]))
+            len++;
+        else
+            bindings_free(&list[len]);
+    }
+    for (uint32_t i = 0u; i < len; i++)
+        dtt_check_args(c, index + 1u, &list[i]);
+    for (uint32_t i = 0u; i < len; i++)
+        bindings_free(&list[i]);
+    free(list);
+}
+
+static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b) {
+    Dtt *d = c->d;
+    Arena *a = d->arena;
+    if (!type_inference_step(d->budget, 1)) return;
+    if (index == c->count) {
+        Bindings vars;
+        dtt_resolved_variable_types(a, b, c->typed, &vars);
+        dtt_typings_push(c->out, dtt_apply(a, b, c->ret), DTT_APPLICATION,
+                         NULL, &vars);
+        bindings_free(&vars);
+        return;
+    }
+    Atom *arg = c->args[index];
+    DttTypings *actual = &c->actual[index];
+    Atom *expected = NULL;
+    Atom *binder = dtt_binder(c->expected[index], &expected);
+    Bindings bound;
+    bindings_init(&bound);
+    if (!bindings_copy(&bound, b) ||
+        (binder && !bindings_add_var(&bound, binder, arg))) {
+        bindings_free(&bound);
+        return;
+    }
+    /* A meta-type asks for an atom's kind, which a variable has only once it
+     * is bound: it leaves a variable argument unchecked. */
+    bool meta_parameter = dtt_is_atom_type(expected) ||
+        atom_eq(expected, dtt_meta_type(a, arg)) ||
+        (arg->kind == ATOM_VAR && dtt_is_meta_type(expected));
+    bool undefined_or_meta = actual->len == 0u || dtt_is_undefined(expected) ||
+        meta_parameter;
+    if (!undefined_or_meta) {
+        bool all_errors = true;
+        for (uint32_t i = 0u; i < actual->len && all_errors; i++)
+            all_errors = !dtt_valid(&actual->items[i]);
+        if (all_errors) {
+            for (uint32_t i = 0u; i < actual->len; i++)
+                dtt_typings_push(c->out, actual->items[i].type, DTT_ERROR,
+                                 actual->items[i].error, NULL);
+            bindings_free(&bound);
+            return;
+        }
+    }
+    if (meta_parameter) {
+        dtt_check_args(c, index + 1u, &bound);
+        bindings_free(&bound);
+        return;
+    }
+    if (undefined_or_meta) {
+        dtt_check_unchecked(c, index, actual, &bound);
+        bindings_free(&bound);
+        return;
+    }
+    bool matched = false;
+    for (uint32_t i = 0u; i < actual->len; i++) {
+        const DttTyping *typ = &actual->items[i];
+        if (!dtt_valid(typ)) continue;
+        Bindings m;
+        if (!dtt_match_types_conv(d, typ->type, expected, &bound, &m))
+            continue;
+        Bindings merged;
+        bool ok = dtt_merge(d, &m, &typ->vars, &merged);
+        bindings_free(&m);
+        if (!ok) continue;
+        if (!bindings_has_loop(&merged)) {
+            matched = true;
+            dtt_check_args(c, index + 1u, &merged);
+        }
+        bindings_free(&merged);
+    }
+    if (!matched) {
+        for (uint32_t i = 0u; i < actual->len; i++) {
+            const DttTyping *typ = &actual->items[i];
+            if (!dtt_valid(typ)) continue;
+            Atom *error = dtt_bad_arg_type(a, c->atom, (int64_t)index + 1,
+                                           dtt_apply(a, &bound, expected),
+                                           dtt_apply(a, &bound, typ->type));
+            dtt_typings_push(c->out, c->fn_type, DTT_ERROR, error, NULL);
+        }
+    }
+    bindings_free(&bound);
+}
+
+static void dtt_check_arg_types(Dtt *d, Atom *atom, Atom *fn_type,
+                                Atom **expected, uint32_t nexpected, Atom *ret,
+                                DttTypings *actual, const DttAtoms *typed,
+                                const Bindings *b, DttTypings *out) {
+    uint32_t nargs = atom->expr.len - 1u;
+    if (nargs != nexpected) {
+        dtt_typings_push(out, fn_type, DTT_ERROR,
+                         dtt_error(d->arena, atom,
+                                   atom_symbol(d->arena, "IncorrectNumberOfArguments")),
+                         NULL);
+        return;
+    }
+    DttCheck c = {.d = d, .atom = atom, .fn_type = fn_type, .ret = ret,
+                  .args = atom->expr.elems + 1u, .actual = actual,
+                  .expected = expected, .count = nargs, .typed = typed,
+                  .out = out};
+    dtt_check_args(&c, 0u, b);
+}
+
+static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
+                               const DttTypings *equality, DttTypings *out);
+static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
+                          Atom *body, DttTypings *out);
+
+/* `(let* ((p1 v1) ...) body)` is `(let p1 v1 (let ... body))`. */
+static Atom *dtt_nested_lets(Arena *a, Atom *binds, Atom *body) {
+    Atom *inner = body;
+    for (CettaExprIndex i = binds->expr.len; i-- > 0u;) {
+        Atom *bind = binds->expr.elems[i];
+        if (bind->kind != ATOM_EXPR || bind->expr.len != 2u) continue;
+        Atom *elems[] = {atom_symbol_id(a, g_builtin_syms.let),
+                         bind->expr.elems[0], bind->expr.elems[1], inner};
+        inner = atom_expr(a, elems, 4u);
+    }
+    return inner;
+}
+
+static void dtt_application_types(Dtt *d, Atom *atom, DttTypings *op_funcs,
+                                  DttTypings *arg_types, DttTypings *out) {
+    Arena *a = d->arena;
+    Atom *op = atom->expr.elems[0];
+    CettaExprLen len = atom->expr.len;
+    if (len == 3u && atom_is_symbol_id(op, g_builtin_syms.equals)) {
+        dtt_equation_types(d, atom, atom->expr.elems[1], atom->expr.elems[2],
+                           op_funcs, out);
+        return;
+    }
+    if (len == 4u && atom_is_symbol_id(op, g_builtin_syms.let)) {
+        dtt_let_types(d, atom, atom->expr.elems[1], atom->expr.elems[2],
+                      atom->expr.elems[3], out);
+        return;
+    }
+    if (len == 3u && atom_is_symbol_id(op, g_builtin_syms.let_star) &&
+        atom->expr.elems[1]->kind == ATOM_EXPR) {
+        dtt_atom_types(d, dtt_nested_lets(a, atom->expr.elems[1],
+                                          atom->expr.elems[2]), out, true);
+        return;
+    }
+    DttAtoms typed = {0};
+    dtt_typed_vars(a, atom, &typed);
+    Bindings empty;
+    bindings_init(&empty);
+    for (uint32_t i = 0u; i < op_funcs->len; i++) {
+        DttTyping *fn = &op_funcs->items[i];
+        if (!dtt_valid(fn)) {
+            dtt_typings_push(out, fn->type, DTT_ERROR, fn->error, NULL);
+            continue;
+        }
+        Atom *type = fn->type;
+        dtt_check_arg_types(d, atom, type, type->expr.elems + 1u,
+                            type->expr.len - 2u, type->expr.elems[type->expr.len - 1u],
+                            arg_types, &typed, &empty, out);
+    }
+    /* A variable head may be bound to a function: ($f $x) is also the
+     * application of $f, whose type is then an arrow from the arguments'
+     * types to an unknown result. A pattern is matched rather than
+     * evaluated, so it has only the tuple reading. */
+    if (op->kind == ATOM_VAR && !g_dtt_patterns && !g_dtt_values) {
+        bool self_applied = false;
+        for (CettaExprIndex i = 1u; i < len && !self_applied; i++) {
+            DttAtoms vars = {0};
+            dtt_collect_vars(atom->expr.elems[i], &vars);
+            self_applied = dtt_atoms_has_var(&vars, op);
+            dtt_atoms_free(&vars);
+        }
+        if (self_applied) {
+            dtt_typings_push(out, atom_undefined_type(a), DTT_APPLICATION, NULL,
+                             NULL);
+        } else {
+            uint32_t nargs = len - 1u;
+            Atom **arrow = arena_alloc(a, sizeof(Atom *) * (nargs + 2u));
+            arrow[0] = atom_symbol_id(a, g_builtin_syms.arrow);
+            SymbolId arg_name = symbol_intern_cstr(g_symbols, "arg");
+            for (uint32_t i = 0u; i < nargs; i++)
+                arrow[i + 1u] = atom_var_with_spelling(a, arg_name, fresh_var_id());
+            Atom *ret = atom_var_with_spelling(
+                a, symbol_intern_cstr(g_symbols, "result"), fresh_var_id());
+            arrow[nargs + 1u] = ret;
+            Atom *fn_type = atom_expr(a, arrow, nargs + 2u);
+            Bindings b;
+            bindings_init(&b);
+            Atom *head_type = dtt_variable_type(a, op);
+            if (head_type && bindings_add_var(&b, head_type, fn_type))
+                dtt_check_arg_types(d, atom, fn_type, arrow + 1u, nargs, ret,
+                                    arg_types, &typed, &b, out);
+            bindings_free(&b);
+        }
+    }
+    bindings_free(&empty);
+    dtt_atoms_free(&typed);
+}
+
+/* The context satisfying every part of one tuple typing, or NULL with
+ * *failure set to the typing which stops it. */
+static bool dtt_tuple_context(Dtt *d, Atom *atom, DttTyping **parts,
+                              CettaExprLen len, Bindings *context,
+                              DttTyping *failure, bool *failed) {
+    bindings_init(context);
+    for (CettaExprIndex i = 0u; i < len; i++) {
+        DttTyping *part = parts[i];
+        if (!dtt_valid(part)) {
+            *failure = *part;
+            *failed = true;
+            bindings_free(context);
+            return false;
+        }
+        if (dtt_bindings_empty(&part->vars)) continue;
+        Bindings merged;
+        bool joined = dtt_merge(d, context, &part->vars, &merged);
+        if (joined && bindings_has_loop(&merged)) {
+            bindings_free(&merged);
+            joined = false;
+        }
+        if (!joined) {
+            failure->type = atom_undefined_type(d->arena);
+            failure->kind = DTT_ERROR;
+            failure->error = dtt_error(d->arena, atom,
+                atom_symbol(d->arena, "ConflictingVariableTypes"));
+            *failed = true;
+            bindings_free(context);
+            return false;
+        }
+        bindings_free(context);
+        *context = merged;
+    }
+    return true;
+}
+
+/* Rust's ExpressionTypes: tuple typings, then declared types and their
+ * supertypes, then the supertypes of the tuples, then applications. */
+static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
+                                 bool undefined_if_empty) {
+    Arena *a = d->arena;
+    CettaExprLen len = atom->expr.len;
+    uint32_t start = out->len;
+    DttTypings *parts = cetta_malloc(sizeof(DttTypings) * len);
+    memset(parts, 0, sizeof(DttTypings) * len);
+    DttTypings op_values = {0}, op_funcs = {0};
+    dtt_iter_term_types(d, atom->expr.elems[0], &parts[0]);
+    for (uint32_t i = 0u; i < parts[0].len; i++) {
+        DttTyping *t = &parts[0].items[i];
+        dtt_head_type(d, t);
+        dtt_typings_push(dtt_is_func(t->type) ? &op_funcs : &op_values,
+                         t->type, t->kind, t->error, &t->vars);
+    }
+    for (CettaExprIndex i = 1u; i < len; i++)
+        dtt_iter_term_types(d, atom->expr.elems[i], &parts[i]);
+    /* Tuples, in the order of their Cartesian product. */
+    DttAtoms prefix = {0};
+    DttTyping failure = {0};
+    bool failed = false;
+    bool complete = op_values.len != 0u;
+    for (CettaExprIndex i = 1u; i < len && complete; i++)
+        complete = parts[i].len != 0u;
+    if (complete) {
+        DttAtoms typed = {0};
+        dtt_typed_vars(a, atom, &typed);
+        uint32_t *index = cetta_malloc(sizeof(uint32_t) * len);
+        memset(index, 0, sizeof(uint32_t) * len);
+        DttTyping **row = cetta_malloc(sizeof(DttTyping *) * len);
+        for (;;) {
+            row[0] = &op_values.items[index[0]];
+            for (CettaExprIndex i = 1u; i < len; i++)
+                row[i] = &parts[i].items[index[i]];
+            Bindings context;
+            DttTyping stop = {0};
+            bool stopped = false;
+            if (dtt_tuple_context(d, atom, row, len, &context, &stop, &stopped)) {
+                Atom **elems = arena_alloc(a, sizeof(Atom *) * len);
+                for (CettaExprIndex i = 0u; i < len; i++)
+                    elems[i] = row[i]->type;
+                Atom *type = dtt_apply(a, &context, atom_expr(a, elems, len));
+                dtt_atoms_push(&prefix, type);
+                Bindings vars;
+                dtt_resolved_variable_types(a, &context, &typed, &vars);
+                dtt_push_value(d, out, type, &vars);
+                bindings_free(&vars);
+                bindings_free(&context);
+            } else if (stopped && !failed) {
+                failure = stop;
+                failed = true;
+            }
+            CettaExprIndex at = len;
+            bool done = true;
+            while (at-- > 0u) {
+                uint32_t limit = at == 0u ? op_values.len : parts[at].len;
+                if (++index[at] < limit) { done = false; break; }
+                index[at] = 0u;
+            }
+            if (done) break;
+        }
+        free(row);
+        free(index);
+        dtt_atoms_free(&typed);
+    }
+    /* Declared types and their supertypes. */
+    DttAtoms declared = {0};
+    if (atom != d->rowless) {
+        dtt_declared_types(d, atom, &declared);
+        dtt_close_supertypes(d, &declared, 0u);
+    }
+    for (uint32_t i = 0u; i < declared.len; i++)
+        dtt_push_value(d, out, declared.items[i], NULL);
+    /* The supertypes of the tuple typings, not seen before. */
+    if (prefix.len && he_program_declares_subtypes(d->space)) {
+        DttAtoms seeds = {0};
+        for (uint32_t i = 0u; i < prefix.len; i++)
+            dtt_atoms_push(&seeds, prefix.items[i]);
+        for (uint32_t i = 0u; i < declared.len; i++)
+            dtt_atoms_push(&seeds, declared.items[i]);
+        uint32_t seed_count = seeds.len;
+        dtt_close_supertypes(d, &seeds, seed_count - prefix.len - declared.len);
+        for (uint32_t i = seed_count; i < seeds.len; i++)
+            dtt_push_value(d, out, seeds.items[i], NULL);
+        dtt_atoms_free(&seeds);
+    }
+    dtt_atoms_free(&declared);
+    dtt_atoms_free(&prefix);
+    /* Applications. */
+    dtt_application_types(d, atom, &op_funcs, parts + 1u, out);
+    if (out->len == start) {
+        if (failed)
+            dtt_typings_push(out, failure.type, DTT_ERROR, failure.error, NULL);
+        else if (undefined_if_empty)
+            dtt_typings_push(out, atom_undefined_type(a), DTT_VALUE, NULL, NULL);
+    }
+    for (CettaExprIndex i = 0u; i < len; i++)
+        dtt_typings_free(&parts[i]);
+    free(parts);
+    dtt_typings_free(&op_values);
+    dtt_typings_free(&op_funcs);
+}
+
+/* Rust's iter_atom_types_internal and get_atom_types_internal. */
+static void dtt_atom_types(Dtt *d, Atom *atom, DttTypings *out,
+                           bool undefined_if_empty) {
+    Arena *a = d->arena;
+    uint32_t start = out->len;
+    if (!atom || !type_inference_step(d->budget, 1)) return;
+    Atom *native = get_native_handle_type(a, atom);
+    if (native && !dtt_is_undefined(native)) {
+        dtt_typings_push(out, native, DTT_VALUE, NULL, NULL);
+        return;
+    }
+    switch (atom->kind) {
+    case ATOM_VAR:
+        break;
+    case ATOM_GROUNDED: {
+        Atom *type = get_grounded_type(a, atom);
+        if (type && !dtt_is_undefined(type))
+            dtt_push_value(d, out, atom_has_vars(type)
+                ? cetta_instantiate_frame_syntax(a, type) : type, NULL);
+        break;
+    }
+    case ATOM_SYMBOL: {
+        DttAtoms declared = {0};
+        dtt_declared_types(d, atom, &declared);
+        dtt_close_supertypes(d, &declared, 0u);
+        for (uint32_t i = 0u; i < declared.len; i++)
+            dtt_push_value(d, out, declared.items[i], NULL);
+        dtt_atoms_free(&declared);
+        break;
+    }
+    case ATOM_EXPR:
+        if (atom->expr.len != 0u) {
+            dtt_expression_types(d, atom, out, undefined_if_empty);
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    if (out->len == start && undefined_if_empty)
+        dtt_typings_push(out, atom_undefined_type(a), DTT_VALUE, NULL, NULL);
+}
+
+/* ── Equations and let ─────────────────────────────────────────────────── */
+
+/* The types an equation's side gives its variables, each as a binding of
+ * the variable's type variable, omitting those it leaves unconstrained. */
+static void dtt_side_variable_types(Arena *a, const DttAtoms *vars,
+                                    const DttTyping *typing, DttValues *out) {
+    for (uint32_t i = 0u; i < vars->len; i++) {
+        Atom *type_var = dtt_variable_type(a, vars->items[i]);
+        if (!type_var) continue;
+        Atom *type = dtt_apply(a, &typing->vars, type_var);
+        if (!type || (type->kind == ATOM_VAR &&
+                      var_id_eq(type->var_id, type_var->var_id)))
+            continue;
+        dtt_values_push(out, type_var, type);
+    }
+}
+
+static bool dtt_bind_values(Arena *a, const DttValues *values,
+                            const DttHeld *held, Bindings *out) {
+    bindings_init(out);
+    for (uint32_t i = 0u; i < values->len; i++) {
+        Atom *value = held ? dtt_hold(a, held, values->values[i])
+                           : values->values[i];
+        if (!bindings_add_var(out, values->vars[i], value)) {
+            bindings_free(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void dtt_values_free(DttValues *values) {
+    free(values->vars);
+    free(values->values);
+    *values = (DttValues){0};
+}
+
+/* For a diagnostic: the first of `type_vars` which `left` and `right` both
+ * constrain to types which do not match, with those two types. */
+static bool dtt_conflicting_variable_type(Dtt *d, const DttAtoms *type_vars,
+                                          const Bindings *left,
+                                          const Bindings *right,
+                                          const Bindings *bindings,
+                                          const DttHeld *held,
+                                          Atom **in_left_out,
+                                          Atom **in_right_out) {
+    Arena *a = d->arena;
+    for (uint32_t i = 0u; i < type_vars->len; i++) {
+        Atom *unknown = type_vars->items[i];
+        Atom *in_left = dtt_apply(a, left, unknown);
+        Atom *in_right = dtt_apply(a, right, unknown);
+        if (atom_eq(in_left, unknown) || atom_eq(in_right, unknown)) continue;
+        Bindings m;
+        Atom *l = held ? dtt_hold(a, held, in_left) : in_left;
+        Atom *r = held ? dtt_hold(a, held, in_right) : in_right;
+        if (dtt_match_types_conv(d, l, r, bindings, &m)) {
+            bindings_free(&m);
+            continue;
+        }
+        *in_left_out = in_left;
+        *in_right_out = in_right;
+        return true;
+    }
+    return false;
+}
+
+/* An equation (= pattern body) is typed, with the result type of ='s
+ * declaration, when the body has the pattern's type. The pattern's
+ * variables and the type variables of the pattern's typing are held fixed
+ * while the body is checked: the body must work for every value of them. */
+static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
+                               const DttTypings *equality, DttTypings *out) {
+    Arena *a = d->arena;
+    DttTypings pattern_types = {0}, body_types = {0};
+    dtt_pattern_types(d, pattern, &pattern_types);
+    dtt_term_types(d, body, &body_types);
+    bool pattern_valid = false, body_valid = false;
+    for (uint32_t i = 0u; i < pattern_types.len; i++)
+        pattern_valid |= dtt_valid(&pattern_types.items[i]);
+    for (uint32_t i = 0u; i < body_types.len; i++)
+        body_valid |= dtt_valid(&body_types.items[i]);
+    if (!pattern_valid || !body_valid) {
+        for (uint32_t i = 0u; i < pattern_types.len; i++)
+            if (!dtt_valid(&pattern_types.items[i]))
+                dtt_typings_push(out, pattern_types.items[i].type, DTT_ERROR,
+                                 pattern_types.items[i].error, NULL);
+        for (uint32_t i = 0u; i < body_types.len; i++)
+            if (!dtt_valid(&body_types.items[i]))
+                dtt_typings_push(out, body_types.items[i].type, DTT_ERROR,
+                                 body_types.items[i].error, NULL);
+        goto done;
+    }
+    DttAtoms pattern_vars = {0}, body_vars = {0};
+    dtt_collect_vars(pattern, &pattern_vars);
+    dtt_collect_vars(body, &body_vars);
+    DttAtoms body_type_vars = {0}, pattern_type_vars = {0};
+    for (uint32_t i = 0u; i < body_vars.len; i++)
+        dtt_atoms_push(&body_type_vars, dtt_variable_type(a, body_vars.items[i]));
+    for (uint32_t i = 0u; i < pattern_vars.len; i++)
+        dtt_atoms_push(&pattern_type_vars,
+                       dtt_variable_type(a, pattern_vars.items[i]));
+    /* A pattern typed only as data says how data rewrites; with variables in
+     * it, it is not checked. */
+    bool data_pattern = pattern_vars.len != 0u;
+    bool refused = false;
+    for (uint32_t p = 0u; p < pattern_types.len && !refused; p++) {
+        DttTyping *pattern_type = &pattern_types.items[p];
+        if (!dtt_valid(pattern_type) ||
+            (data_pattern && pattern_type->kind != DTT_APPLICATION))
+            continue;
+        DttTypings mismatches = {0};
+        bool checked = false;
+        DttValues variable_types = {0};
+        dtt_side_variable_types(a, &pattern_vars, pattern_type, &variable_types);
+        DttAtoms unknowns = {0};
+        for (uint32_t i = 0u; i < pattern_vars.len; i++)
+            dtt_atoms_push(&unknowns, pattern_vars.items[i]);
+        {
+            DttAtoms free_vars = {0};
+            dtt_free_type_vars(pattern_type->type, &free_vars);
+            for (uint32_t i = 0u; i < variable_types.len; i++)
+                dtt_free_type_vars(variable_types.values[i], &free_vars);
+            for (uint32_t i = 0u; i < free_vars.len; i++)
+                if (!dtt_atoms_has_var(&pattern_type_vars, free_vars.items[i]) &&
+                    !dtt_atoms_has_var(&unknowns, free_vars.items[i]))
+                    dtt_atoms_push(&unknowns, free_vars.items[i]);
+            dtt_atoms_free(&free_vars);
+        }
+        DttHeld held;
+        dtt_held_init(a, &held, &unknowns);
+        Atom *expected = dtt_hold(a, &held, pattern_type->type);
+        Bindings fixed;
+        if (!dtt_bind_values(a, &variable_types, &held, &fixed)) {
+            dtt_held_free(&held);
+            dtt_atoms_free(&unknowns);
+            dtt_values_free(&variable_types);
+            dtt_typings_free(&mismatches);
+            continue;
+        }
+        /* A meta-typed result asks for the body's kind. */
+        if (dtt_is_meta_type(pattern_type->type) &&
+            dtt_check_meta_type(a, body, pattern_type->type))
+            checked = true;
+        for (uint32_t q = 0u; q < body_types.len && !checked; q++) {
+            DttTyping *body_type = &body_types.items[q];
+            if (!dtt_valid(body_type)) continue;
+            DttValues body_variable_types = {0};
+            dtt_side_variable_types(a, &body_vars, body_type, &body_variable_types);
+            Bindings body_context;
+            if (!dtt_bind_values(a, &body_variable_types, &held, &body_context)) {
+                dtt_values_free(&body_variable_types);
+                continue;
+            }
+            Atom *actual = dtt_hold(a, &held, body_type->type);
+            Bindings context;
+            bool merged = dtt_merge(d, &fixed, &body_context, &context);
+            if (merged) {
+                Bindings m;
+                if (dtt_match_types_conv(d, actual, expected, &context, &m)) {
+                    bindings_free(&m);
+                    checked = true;
+                }
+                bindings_free(&context);
+            }
+            if (!checked) {
+                /* Show a variable the body uses at another type than the
+                 * pattern gives it, or else the two sides' types. */
+                Atom *shown_expected = NULL, *shown = NULL;
+                bool conflict = false;
+                if (!merged) {
+                    Bindings in_pattern, in_body, none;
+                    bindings_init(&none);
+                    if (dtt_bind_values(a, &variable_types, NULL, &in_pattern)) {
+                        if (dtt_bind_values(a, &body_variable_types, NULL, &in_body)) {
+                            conflict = dtt_conflicting_variable_type(
+                                d, &body_type_vars, &in_pattern, &in_body,
+                                &none, &held, &shown_expected, &shown);
+                            bindings_free(&in_body);
+                        }
+                        bindings_free(&in_pattern);
+                    }
+                    bindings_free(&none);
+                }
+                if (!conflict) {
+                    shown_expected = dtt_apply(a, &pattern_type->vars,
+                                               pattern_type->type);
+                    shown = dtt_apply(a, &pattern_type->vars, body_type->type);
+                }
+                dtt_typings_push(&mismatches, atom_undefined_type(a), DTT_ERROR,
+                                 dtt_bad_arg_type(a, atom, 2, shown_expected, shown),
+                                 NULL);
+            }
+            bindings_free(&body_context);
+            dtt_values_free(&body_variable_types);
+        }
+        bindings_free(&fixed);
+        dtt_held_free(&held);
+        dtt_atoms_free(&unknowns);
+        dtt_values_free(&variable_types);
+        /* The equation is visible through every callable declaration of its
+         * head: one successful overload cannot justify a failing one. */
+        if (!checked) {
+            for (uint32_t i = 0u; i < mismatches.len; i++)
+                dtt_typings_push(out, mismatches.items[i].type, DTT_ERROR,
+                                 mismatches.items[i].error, NULL);
+            refused = true;
+        }
+        dtt_typings_free(&mismatches);
+    }
+    if (!refused) {
+        uint32_t results = 0u;
+        for (uint32_t i = 0u; i < equality->len; i++) {
+            Atom *type = equality->items[i].type;
+            if (!dtt_valid(&equality->items[i]) || !dtt_is_func(type)) continue;
+            dtt_typings_push(out, type->expr.elems[type->expr.len - 1u],
+                             DTT_APPLICATION, NULL, NULL);
+            results++;
+        }
+        if (!results)
+            dtt_typings_push(out, atom_undefined_type(a), DTT_APPLICATION, NULL,
+                             NULL);
+    }
+    dtt_atoms_free(&pattern_vars);
+    dtt_atoms_free(&body_vars);
+    dtt_atoms_free(&body_type_vars);
+    dtt_atoms_free(&pattern_type_vars);
+done:
+    dtt_typings_free(&pattern_types);
+    dtt_typings_free(&body_types);
+}
+
+/* (let pattern value body) is the application of a function
+ * (-> (: $x A) T) to the value: the pattern has the value's type A, and the
+ * let has the body's type T. A variable pattern stands for the value in T;
+ * the variables of another pattern stand for parts of the value's result,
+ * and are unknown in T. */
+static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
+                          Atom *body, DttTypings *out) {
+    Arena *a = d->arena;
+    DttAtoms typed = {0};
+    dtt_typed_vars(a, atom, &typed);
+    DttValues pattern_values = {0};
+    if (pattern->kind == ATOM_VAR) {
+        dtt_values_push(&pattern_values, pattern, value);
+    } else {
+        DttAtoms vars = {0};
+        dtt_collect_vars(pattern, &vars);
+        for (uint32_t i = 0u; i < vars.len; i++)
+            dtt_values_push(&pattern_values, vars.items[i], atom_undefined_type(a));
+        dtt_atoms_free(&vars);
+    }
+    DttAtoms pattern_type_vars = {0};
+    {
+        DttAtoms vars = {0};
+        dtt_collect_vars(pattern, &vars);
+        for (uint32_t i = 0u; i < vars.len; i++)
+            dtt_atoms_push(&pattern_type_vars, dtt_variable_type(a, vars.items[i]));
+        dtt_atoms_free(&vars);
+    }
+    DttTypings value_types = {0}, pattern_types = {0}, body_types = {0};
+    dtt_term_types(d, value, &value_types);
+    dtt_pattern_types(d, pattern, &pattern_types);
+    dtt_term_types(d, body, &body_types);
+    uint32_t start = out->len;
+    int64_t mismatch_index = 0;
+    Atom *mismatch_expected = NULL, *mismatch_actual = NULL;
+    for (uint32_t v = 0u; v < value_types.len; v++) {
+        DttTyping *value_type = &value_types.items[v];
+        if (!dtt_valid(value_type)) continue;
+        for (uint32_t p = 0u; p < pattern_types.len; p++) {
+            DttTyping *pattern_type = &pattern_types.items[p];
+            if (!dtt_valid(pattern_type)) continue;
+            Bindings joined, bound;
+            bool ok = dtt_merge(d, &value_type->vars, &pattern_type->vars, &joined);
+            if (ok) {
+                ok = dtt_match_types_conv(d, pattern_type->type, value_type->type,
+                                          &joined, &bound);
+                bindings_free(&joined);
+            }
+            if (!ok) {
+                if (!mismatch_index) {
+                    mismatch_index = 1;
+                    mismatch_expected = pattern_type->type;
+                    mismatch_actual = value_type->type;
+                }
+                continue;
+            }
+            for (uint32_t q = 0u; q < body_types.len; q++) {
+                DttTyping *body_type = &body_types.items[q];
+                if (!dtt_valid(body_type)) continue;
+                Bindings merged;
+                bool joined_body = dtt_merge(d, &bound, &body_type->vars, &merged);
+                if (joined_body && bindings_has_loop(&merged)) {
+                    bindings_free(&merged);
+                    joined_body = false;
+                }
+                if (!joined_body) {
+                    if (!mismatch_index) {
+                        Atom *from_value = NULL, *in_body = NULL;
+                        if (dtt_conflicting_variable_type(
+                                d, &pattern_type_vars, &bound, &body_type->vars,
+                                &bound, NULL, &from_value, &in_body)) {
+                            mismatch_index = 3;
+                            mismatch_expected = from_value;
+                            mismatch_actual = in_body;
+                        }
+                    }
+                    continue;
+                }
+                Atom *type = dtt_replace_vars(a, dtt_apply(a, &merged, body_type->type),
+                                              pattern_values.vars,
+                                              pattern_values.values,
+                                              pattern_values.len);
+                Bindings vars;
+                dtt_resolved_variable_types(a, &merged, &typed, &vars);
+                bool seen = false;
+                for (uint32_t i = start; i < out->len && !seen; i++)
+                    seen = dtt_typing_same(&out->items[i], type, DTT_APPLICATION,
+                                           NULL);
+                if (!seen)
+                    dtt_typings_push(out, type, DTT_APPLICATION, NULL, &vars);
+                bindings_free(&vars);
+                bindings_free(&merged);
+            }
+            bindings_free(&bound);
+        }
+    }
+    if (out->len == start) {
+        bool errors = false;
+        DttTypings *lists[] = {&value_types, &pattern_types, &body_types};
+        for (int l = 0; l < 3; l++)
+            for (uint32_t i = 0u; i < lists[l]->len; i++)
+                errors |= !dtt_valid(&lists[l]->items[i]);
+        if (mismatch_index && !errors) {
+            dtt_typings_push(out, atom_undefined_type(a), DTT_ERROR,
+                             dtt_bad_arg_type(a, atom, mismatch_index,
+                                              mismatch_expected, mismatch_actual),
+                             NULL);
+        } else {
+            for (int l = 0; l < 3; l++)
+                for (uint32_t i = 0u; i < lists[l]->len; i++)
+                    if (!dtt_valid(&lists[l]->items[i]))
+                        dtt_typings_push(out, lists[l]->items[i].type, DTT_ERROR,
+                                         lists[l]->items[i].error, NULL);
+        }
+    }
+    dtt_typings_free(&value_types);
+    dtt_typings_free(&pattern_types);
+    dtt_typings_free(&body_types);
+    dtt_values_free(&pattern_values);
+    dtt_atoms_free(&pattern_type_vars);
+    dtt_atoms_free(&typed);
+}
+
+/* ── Entry points ──────────────────────────────────────────────────────── */
+
+static void dtt_query_begin(void) { g_dtt_queries++; }
+
+static void dtt_query_end(void) {
+    if (g_dtt_queries && --g_dtt_queries == 0u)
+        g_dtt_var_types_len = 0u;
+}
+
+/* Rust's get_atom_types: every typing, %Undefined% when there is none. */
+static void dtt_get_atom_types(Space *s, Arena *a, Atom *atom,
+                               CettaTypeInferenceBudget *budget,
+                               const Atom *rowless, DttTypings *out) {
+    Dtt d = {.space = s, .arena = a, .budget = budget, .rowless = rowless};
+    dtt_atom_types(&d, atom, out, true);
+}
+
+bool space_he_dtt_active(void) {
+    return space_session_he_dtt && space_session_he_dtt();
+}
+
+/* The interpreter's view of an atom's types: the distinct types of its
+ * valid typings, %Undefined% when it has no typing, none when every typing
+ * is an error. A type two typings give is one type to check a value at.
+ * Without `own_rows`, the atom's own type rows do not type it. */
+uint32_t space_he_dtt_valid_types(Space *s, Arena *a, Atom *atom,
+                                  Atom ***out_types, bool own_rows,
+                                  CettaTypeInferenceBudget *budget) {
+    *out_types = NULL;
+    dtt_query_begin();
+    DttTypings typings = {0};
+    dtt_get_atom_types(s, a, atom, budget, own_rows ? NULL : atom, &typings);
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < typings.len; i++) {
+        if (!dtt_valid(&typings.items[i])) continue;
+        bool seen = false;
+        for (uint32_t j = 0u; j < count && !seen; j++)
+            seen = atom_eq((*out_types)[j], typings.items[i].type);
+        if (seen) continue;
+        if (!*out_types)
+            *out_types = cetta_malloc(sizeof(Atom *) * typings.len);
+        (*out_types)[count++] = typings.items[i].type;
+    }
+    dtt_typings_free(&typings);
+    dtt_query_end();
+    return count;
+}
+
+/* get-type's answers: none when every typing is an error, else each valid
+ * type in normal form. */
+uint32_t space_he_dtt_get_types(Space *s, Arena *a, Atom *atom,
+                                Atom ***out_types) {
+    *out_types = NULL;
+    dtt_query_begin();
+    Dtt d = {.space = s, .arena = a, .budget = NULL};
+    DttTypings typings = {0};
+    dtt_atom_types(&d, atom, &typings, true);
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < typings.len; i++) {
+        if (!dtt_valid(&typings.items[i])) continue;
+        if (!*out_types)
+            *out_types = cetta_malloc(sizeof(Atom *) * typings.len);
+        (*out_types)[count++] = dtt_type_normal_form(&d, typings.items[i].type);
+    }
+    dtt_typings_free(&typings);
+    dtt_query_end();
+    return count;
+}
+
+/* The errors of an atom added under automatic type checking, none when it
+ * is typed: a declaration's type must scope its binders, and some typing of
+ * the atom must be valid. */
+uint32_t space_he_dtt_check_added(Space *s, Arena *a, Atom *atom,
+                                  Atom ***errors) {
+    *errors = NULL;
+    Atom *scope = dtt_declaration_scope_error(a, atom);
+    if (scope) {
+        *errors = cetta_malloc(sizeof(Atom *));
+        (*errors)[0] = scope;
+        return 1u;
+    }
+    dtt_query_begin();
+    DttTypings typings = {0};
+    dtt_get_atom_types(s, a, atom, NULL, NULL, &typings);
+    bool valid = false;
+    for (uint32_t i = 0u; i < typings.len && !valid; i++)
+        valid = dtt_valid(&typings.items[i]);
+    uint32_t count = 0u;
+    if (!valid && typings.len) {
+        *errors = cetta_malloc(sizeof(Atom *) * typings.len);
+        for (uint32_t i = 0u; i < typings.len; i++)
+            (*errors)[count++] = typings.items[i].error;
+    }
+    dtt_typings_free(&typings);
+    dtt_query_end();
+    return count;
+}
+
+/* Types matched up to conversion, for the interpreter: *b is extended. */
+bool space_he_dtt_match_types(Space *s, Arena *a, Atom *left, Atom *right,
+                              Bindings *b) {
+    dtt_query_begin();
+    Dtt d = {.space = s, .arena = a, .budget = NULL};
+    Bindings out;
+    bool ok = dtt_match_types_conv(&d, left, right, b, &out);
+    if (ok) {
+        bindings_free(b);
+        *b = out;
+    }
+    dtt_query_end();
+    return ok;
+}
+
+/* A head's type as a function type when it converts to one. */
+Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type) {
+    dtt_query_begin();
+    Dtt d = {.space = s, .arena = a, .budget = NULL};
+    DttTyping typing = {.type = type, .kind = DTT_VALUE};
+    bindings_init(&typing.vars);
+    dtt_head_type(&d, &typing);
+    bindings_free(&typing.vars);
+    dtt_query_end();
+    return typing.kind == DTT_ERROR ? type : typing.type;
+}
+
+/* The interpreter's checks of values: while on, a free variable has no
+ * type. Returns the previous state. */
+bool space_he_dtt_value_typing(bool on) {
+    bool previous = g_dtt_values;
+    g_dtt_values = on;
+    return previous;
+}
+
+/* Whether a type's normalization is under way: grounded operations other
+ * than the pure built-ins stop it. */
+bool space_he_dtt_converting(void) {
+    return g_dtt_converting;
+}
+
+/* Conversion runs the space's equations and the pure built-ins: the
+ * grounded operations HE's conversion admits, its minimal instructions, and
+ * the library functions it defines by equations over those alone. Any
+ * other operation stops the normalization, whose type is then its own
+ * normal form. */
+static _Thread_local bool g_dtt_conversion_blocked;
+
+bool space_he_dtt_conversion_allows(SymbolId id) {
+    static const char *const allowed[] = {
+        "if-equal", "==", "+", "-", "*", "/", "%", "<", ">", "<=", ">=",
+        "and", "or", "xor", "not",
+        "eval", "evalc", "chain", "unify", "cons-atom", "decons-atom",
+        "function", "return", "collapse-bind", "superpose-bind", "metta",
+        "context-space",
+        "atom-subst", "car-atom", "cdr-atom", "case", "collapse", "empty",
+        "filter-atom", "first-from-pair", "foldl-atom", "for-each-in-atom",
+        "id", "if", "if-decons-expr", "if-error", "let", "let*", "map-atom",
+        "match-type-or", "match-types", "noeval", "nop", "noreduce-eq",
+        "quote", "return-on-error", "switch", "switch-internal",
+        "switch-minimal", "undefined-doc-function-type",
+        "undefined-to-variables", "unquote",
+        /* Type syntax, which HE's evaluator leaves as written. */
+        "->", ":", ":<",
+    };
+    const char *name = symbol_bytes(g_symbols, id);
+    if (!name) return false;
+    for (size_t i = 0u; i < sizeof allowed / sizeof allowed[0]; i++)
+        if (strcmp(name, allowed[i]) == 0) return true;
+    return false;
+}
+
+void space_he_dtt_conversion_block(void) { g_dtt_conversion_blocked = true; }
+
+bool space_he_dtt_conversion_take_blocked(void) {
+    bool blocked = g_dtt_conversion_blocked;
+    g_dtt_conversion_blocked = false;
+    return blocked;
+}
+
+/* A type's normal form, for the interpreter's checks. */
+Atom *space_he_dtt_normal_form(Space *s, Arena *a, Atom *type) {
+    dtt_query_begin();
+    Dtt d = {.space = s, .arena = a, .budget = NULL};
+    Atom *normal = dtt_type_normal_form(&d, type);
+    dtt_query_end();
+    return normal;
+}

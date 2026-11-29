@@ -589,8 +589,8 @@
     {
       "source": "stdlib.metta",
       "output": "stdlib.metta",
-      "source_sha256": "296e961379d2a98262f60c8e6d0627470ac40e9ea1ed9902fc8c87d316f82198",
-      "output_sha256": "9211eb0064d81df26ce07a34f2dfe0cdd747afd3106cea05956416f88125c2d5",
+      "source_sha256": "7a8e17f4f7f8d5b7fd832849e4d150490af5847c8c371089157e7c4684c46eb6",
+      "output_sha256": "305c5da01c0725b3c7650540b1ab016a0f6dcf2a74384bbfe36b83599dce71d2",
       "edits": 63,
       "code_diagnostics": 2
     },

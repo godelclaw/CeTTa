@@ -551,6 +551,33 @@ uint32_t space_session_grounded_symbol_types(SymbolId symbol,
 /* Whether the active session reads function types curried (HE's
  * curried-arrows setting).  Weak, as above: without the evaluator, no. */
 bool space_session_curried_arrows(void) __attribute__((weak));
+/* Whether the active session types HE by its dependent rules (the he-dtt
+ * profile), and the deterministic evaluation that gives a type's normal
+ * form: false when the type has no unique result. Weak: without the
+ * evaluator, HE is not dependently typed. */
+bool space_session_he_dtt(void) __attribute__((weak));
+bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
+                                    Atom **normal) __attribute__((weak));
+
+/* HE's dependent typing (space_he_dtt.inc). */
+struct CettaTypeInferenceBudget;
+bool space_he_dtt_active(void);
+uint32_t space_he_dtt_valid_types(Space *s, Arena *a, Atom *atom,
+                                  Atom ***out_types, bool own_rows,
+                                  struct CettaTypeInferenceBudget *budget);
+uint32_t space_he_dtt_get_types(Space *s, Arena *a, Atom *atom,
+                                Atom ***out_types);
+uint32_t space_he_dtt_check_added(Space *s, Arena *a, Atom *atom,
+                                  Atom ***errors);
+bool space_he_dtt_match_types(Space *s, Arena *a, Atom *left, Atom *right,
+                              Bindings *b);
+Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type);
+Atom *space_he_dtt_normal_form(Space *s, Arena *a, Atom *type);
+bool space_he_dtt_value_typing(bool on);
+bool space_he_dtt_converting(void);
+bool space_he_dtt_conversion_allows(SymbolId id);
+void space_he_dtt_conversion_block(void);
+bool space_he_dtt_conversion_take_blocked(void);
 /* The function type `type` read curried at `given` arguments: its domains,
  * with those of a result arrow after them, the first `given` the call's and
  * the rest the result's.  NULL when it has fewer than `given` in all. */

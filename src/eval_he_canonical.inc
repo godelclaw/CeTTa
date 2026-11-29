@@ -2631,9 +2631,7 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             he_canonical_pop();
             return;
         }
-        bool total_structural_eq = atom_is_symbol_id(op, g_builtin_syms.op_eq) &&
-            nargs == 2u && active_profile_uses_total_structural_eq();
-        frame->type_count = eval_get_atom_types_profiled(frame->space, a, op, &frame->types);
+        frame->type_count = eval_he_call_head_types(frame->space, a, op, &frame->types);
         /* Curried arrows: an over-application `(f a1 .. ak)` is the call
          * `((f a1 .. an) an+1 .. ak)`, n the largest arity whose result
          * arrow takes the rest; a partial application reads its types
@@ -2713,7 +2711,7 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                 applicability_errors_push(&all_errors, errors.items[j]);
             applicability_errors_free(&errors);
         }
-        if (!frame->selected && frame->has_functions && !total_structural_eq) {
+        if (!frame->selected && frame->has_functions) {
             if (!frame->has_non_functions || eval_type_check_auto_enabled())
                 for (uint32_t i = 0u; i < all_errors.len; i++)
                     ai_publish_error(a, frame->target,

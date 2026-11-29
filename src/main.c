@@ -1974,7 +1974,7 @@ static void print_usage(FILE *out) {
     fputs("       cetta -e '<expr>' [-e '<expr>' ...]  # inline expressions (multiple -e concatenate)\n", out);
     fputs("       cetta --repl [--lang petta --profile extended] # multiline source; :cancel / :quit\n", out);
     fputs("       cetta --translate --lang A [--syntax S] --lang B [--syntax T] <file>\n", out);
-    fputs("       cetta [--lang he[@0.2.10] --profile <he|he-compat|extended|he-prime|ai>] <file.metta>\n", out);
+    fputs("       cetta [--lang he[@0.2.10] --profile <he|he-compat|extended|he-dtt|ai>] <file.metta>\n", out);
     fputs("       note: HE is CeTTa's fork of Hyperon Experimental 0.2.10; he-compat keeps Rust's behavior where he differs\n", out);
     fputs("       cetta --lang prime [--profile <prime-default|identity-j|identity-scoped|identity-uip|identity-univalence>] <file.metta>\n", out);
     fputs("       cetta --lang prime@0.0.1 <file.metta> # Prime runtime\n", out);
@@ -4887,6 +4887,40 @@ petta_next_slice:
         bool planned =
             runtime.libraries.prime_relational_plan_enabled ||
             (lang->id == CETTA_LANGUAGE_HE && runtime.libraries.petta_program);
+        /* HE's dependent typing checks each form as it is added, after the
+         * forms before it, and reports a refused form in its place. */
+        if (lang->id == CETTA_LANGUAGE_HE && profile &&
+            profile->id == CETTA_PROFILE_HE_DTT &&
+            runtime.libraries.session.options.type_check_auto) {
+            bool refused_form = false;
+            for (int form = i; form < block_end && !refused_form; form++) {
+                Atom *atom = term_universe_get_pinned_atom(
+                    cetta_library_context_universe(&runtime.libraries),
+                    atom_ids[form]);
+                ResultSet errors;
+                result_set_init(&errors);
+                if (eval_he_dtt_added_errors(&runtime.space, &eval_arena, atom,
+                                             &errors)) {
+                    write_results(output_spool, &errors, lang->id, profile);
+                    refused_form = true;
+                } else if (!(planned
+                        ? main_load_planned_declaration_block(
+                              runtime.libraries.petta_program, &runtime.space,
+                              cetta_library_context_universe(&runtime.libraries),
+                              atom_ids + form, 1)
+                        : space_add_atom_ids_batch(&runtime.space,
+                                                   atom_ids + form, 1))) {
+                    fprintf(stderr, "error: could not load declaration block\n");
+                    result_set_free(&errors);
+                    rc = 1;
+                    goto cleanup;
+                }
+                result_set_free(&errors);
+            }
+            if (refused_form) break;
+            i = block_end;
+            continue;
+        }
         bool loaded = planned
             ? main_load_planned_declaration_block(
                   runtime.libraries.petta_program, &runtime.space,

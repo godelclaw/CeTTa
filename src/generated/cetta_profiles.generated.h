@@ -11,7 +11,7 @@ typedef enum {
     CETTA_PROFILE_HE_FORMAL = 0,
     CETTA_PROFILE_HE_COMPAT = 1,
     CETTA_PROFILE_HE_EXTENDED = 2,
-    CETTA_PROFILE_HE_PRIME = 3,
+    CETTA_PROFILE_HE_DTT = 3,
     CETTA_PROFILE_PRIME_DEFAULT = 6,
     CETTA_PROFILE_PRIME_IDENTITY_J = 15,
     CETTA_PROFILE_PRIME_IDENTITY_SCOPED = 16,
@@ -73,7 +73,7 @@ typedef enum {
     cesta_table_apply_0(CETTA_PROFILE_HE_FORMAL_VALUE, CETTA_PROFILE_HE_FORMAL, CETTA_LANGUAGE_HE, "he", "Hyperon Experimental 0.2.10 with CeTTa's deliberate differences; the default.", 1, 0, 0, 0, CETTA_LANGUAGE_VERSION_HE_0_2_10, CETTA_IDENTITY_POLICY_J, CETTA_CONTEXT_SELF_PROGRAM, 0) \
     cesta_table_apply_0(CETTA_PROFILE_HE_COMPAT_VALUE, CETTA_PROFILE_HE_COMPAT, CETTA_LANGUAGE_HE, "he-compat", "Rust Hyperon Experimental 0.2.10's behavior, also where he differs.", 1, 0, 0, 1, CETTA_LANGUAGE_VERSION_HE_0_2_10, CETTA_IDENTITY_POLICY_J, CETTA_CONTEXT_SELF_PROGRAM, 0) \
     cesta_table_apply_0(CETTA_PROFILE_HE_EXTENDED_VALUE, CETTA_PROFILE_HE_EXTENDED, CETTA_LANGUAGE_HE, "extended", "HE-compatible syntax plus labeled CeTTa extensions.", 1, 1, 0, 0, CETTA_LANGUAGE_VERSION_HE_0_2_10, CETTA_IDENTITY_POLICY_J, CETTA_CONTEXT_SELF_PROGRAM, 0) \
-    cesta_table_apply_0(CETTA_PROFILE_HE_PRIME_VALUE, CETTA_PROFILE_HE_PRIME, CETTA_LANGUAGE_HE, "he-prime", "HE typing with explicit dependent binders, checked type-level computation, and typed inhabitation search.", 0, 1, 1, 0, CETTA_LANGUAGE_VERSION_HE_0_2_10, CETTA_IDENTITY_POLICY_J, CETTA_CONTEXT_SELF_PROGRAM, 0) \
+    cesta_table_apply_0(CETTA_PROFILE_HE_DTT_VALUE, CETTA_PROFILE_HE_DTT, CETTA_LANGUAGE_HE, "he-dtt", "Rust Hyperon Experimental's dependent-types edition: he-compat's behavior with dependent typing.", 1, 0, 1, 1, CETTA_LANGUAGE_VERSION_HE_0_2_10, CETTA_IDENTITY_POLICY_J, CETTA_CONTEXT_SELF_PROGRAM, 0) \
     cesta_table_apply_0(CETTA_PROFILE_PRIME_DEFAULT_VALUE, CETTA_PROFILE_PRIME_DEFAULT, CETTA_LANGUAGE_PRIME, "prime-default", "Built-in policy for the MeTTa-Prime semantic package.", 0, 1, 1, 0, CETTA_LANGUAGE_VERSION_PRIME_0_0_1, CETTA_IDENTITY_POLICY_J, CETTA_CONTEXT_SELF_PROGRAM, 0) \
     cesta_table_apply_0(CETTA_PROFILE_PRIME_IDENTITY_J_VALUE, CETTA_PROFILE_PRIME_IDENTITY_J, CETTA_LANGUAGE_PRIME, "identity-j", "Identity elimination with one iota rule; every route retained.", 0, 1, 1, 0, CETTA_LANGUAGE_VERSION_NONE, CETTA_IDENTITY_POLICY_J, CETTA_CONTEXT_SELF_PROGRAM, 0) \
     cesta_table_apply_0(CETTA_PROFILE_PRIME_IDENTITY_SCOPED_VALUE, CETTA_PROFILE_PRIME_IDENTITY_SCOPED, CETTA_LANGUAGE_PRIME, "identity-scoped", "Identity elimination plus uniqueness of routes inside declared regions.", 0, 1, 1, 0, CETTA_LANGUAGE_VERSION_NONE, CETTA_IDENTITY_POLICY_SCOPED, CETTA_CONTEXT_SELF_PROGRAM, 0) \

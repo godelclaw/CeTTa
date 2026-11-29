@@ -19072,7 +19072,7 @@ static bool type_stamps_enabled(void) {
         const char *setting = getenv("CETTA_TYPE_STAMPS");
         enabled = !setting || strcmp(setting, "0") != 0;
     }
-    return enabled != 0;
+    return enabled != 0 && !space_he_dtt_active();
 }
 
 static void type_stamps_clear(void) {
@@ -20206,6 +20206,9 @@ static uint32_t get_atom_types_mode(Space *s, Arena *a, Atom *atom,
                                     Atom ***out_types,
                                     bool include_direct_annotations,
                                     CettaTypeInferenceBudget *budget) {
+    if (space_he_dtt_active())
+        return space_he_dtt_valid_types(s, a, atom, out_types,
+                                        include_direct_annotations, budget);
     TypeInferenceMemoQuestion question = include_direct_annotations
         ? TYPE_INFERENCE_MEMO_TYPES_DECLARED
         : TYPE_INFERENCE_MEMO_TYPES_INFERRED;
@@ -20954,11 +20957,15 @@ static uint32_t he_close_type_array(Space *s, Arena *a, Atom ***types_io,
     return count;
 }
 
+#include "space_he_dtt.inc"
+
 uint32_t space_he_type_answers(Space *s, Arena *a, Atom *atom,
                                Atom ***out_types) {
     *out_types = NULL;
     if (!s || !a || !atom)
         return 0u;
+    if (space_he_dtt_active())
+        return space_he_dtt_get_types(s, a, atom, out_types);
     HeTypings typings = {0};
     he_atom_typings(s, a, atom, &typings, NULL);
     uint32_t count = 0u;

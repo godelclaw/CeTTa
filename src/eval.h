@@ -807,6 +807,10 @@ bool eval_native_weight_head(SymbolId head);
 void metta_eval(Space *s, Arena *a, Atom *type, Atom *atom, int fuel, ResultSet *rs);
 /* Evaluate through the same engine as metta_eval while also reporting whether
    the returned frontier is complete for the supplied resource bound. */
+/* he-dtt under automatic type checking: the errors of a form added to the
+ * program, none when it is typed (or the profile does not check forms). */
+uint32_t eval_he_dtt_added_errors(Space *s, Arena *a, Atom *form,
+                                  ResultSet *errors);
 void metta_eval_outcome(Space *s, Arena *a, Atom *type, Atom *atom, int fuel,
                         EvalOutcome *outcome);
 

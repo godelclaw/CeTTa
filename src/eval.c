@@ -4123,6 +4123,55 @@ bool space_session_curried_arrows(void) {
     return he_curried_arrows_enabled();
 }
 
+/* he-dtt under automatic type checking: the errors of a form added to the
+ * program, which HE's runner reports in its place, none when it is typed. */
+uint32_t eval_he_dtt_added_errors(Space *s, Arena *a, Atom *form,
+                                  ResultSet *errors) {
+    if (!space_session_he_dtt() || !eval_type_check_auto_enabled() || !form)
+        return 0u;
+    Atom **found = NULL;
+    uint32_t count = space_he_dtt_check_added(s, a, form, &found);
+    for (uint32_t i = 0u; i < count; i++)
+        result_set_add(errors, found[i]);
+    free(found);
+    return count;
+}
+
+bool space_session_he_dtt(void) {
+    const CettaEvalSession *session = active_eval_session();
+    return session && session->language_id == CETTA_LANGUAGE_HE &&
+        g_active_base_profile &&
+        g_active_base_profile->id == CETTA_PROFILE_HE_DTT;
+}
+
+/* The interpreter steps a type may take to reach its normal form. */
+#define HE_DTT_CONVERSION_FUEL 100000
+
+/* A type's normal form under he-dtt: its unique result, when it has one
+ * that is neither Empty nor an error and its evaluation ran no operation
+ * conversion stops at. */
+bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
+                                    Atom **normal) {
+    *normal = NULL;
+    (void)space_he_dtt_conversion_take_blocked();
+    EvalOutcome outcome;
+    eval_outcome_init(&outcome);
+    metta_eval_outcome(s, a, NULL, type, HE_DTT_CONVERSION_FUEL, &outcome);
+    bool blocked = space_he_dtt_conversion_take_blocked();
+    Atom *unique = NULL;
+    bool single = outcome.results.len == 1u;
+    if (single) {
+        Atom *form = outcome.results.items[0];
+        if (form && !atom_is_empty(form) && !atom_is_error(form))
+            unique = form;
+    }
+    bool complete = outcome.completion == CETTA_EVAL_COMPLETE;
+    eval_outcome_free(&outcome);
+    if (blocked || !complete || !unique) return false;
+    *normal = unique;
+    return true;
+}
+
 static bool mork_space_sugar_option_allows(const CettaEvalOptionEntry *option) {
     if (!option) return false;
     if (option->kind == CETTA_EVAL_OPTION_VALUE_INT) {
@@ -6547,6 +6596,8 @@ static Atom *outcome_preview_atom(const Outcome *out) {
     return record ? record->result : NULL;
 }
 
+static bool he_dtt_conversion_stops(SymbolId head_id);
+
 static bool dispatch_native_invocation(Space *s, Arena *a,
                                        const CettaInvocation *invocation,
                                        CettaCallOutcome *outcome);
@@ -6699,6 +6750,7 @@ static bool grounded_dispatch_accepts_data_arg(Atom *head, uint32_t arg_index) {
     /* the typing module owns its ops' argument policy; the weak-symbol guard
        covers binaries that link eval.c without he_typing.c */
     if (name && he_typing_op_data_arg &&
+        eval_current_language_id() != CETTA_LANGUAGE_HE &&
         eval_current_profile_enables_dependent_telescope())
         return he_typing_op_data_arg(name, arg_index);
     return false;
@@ -9182,14 +9234,8 @@ static const CettaProfile *active_profile(void) {
     return g_active_base_profile;
 }
 
-static bool active_profile_uses_total_structural_eq(void) {
-    const CettaProfile *profile = active_profile();
-    return profile && profile->id == CETTA_PROFILE_HE_PRIME;
-}
-
 static bool active_composition_uses_total_structural_eq(void) {
-    return active_profile_uses_total_structural_eq() ||
-           eval_current_language_id() == CETTA_LANGUAGE_PETTA;
+    return eval_current_language_id() == CETTA_LANGUAGE_PETTA;
 }
 
 static bool active_profile_is_petta_extended(void) {
@@ -12284,6 +12330,12 @@ static bool dispatch_native_invocation(Space *s, Arena *a,
         !cetta_speculative_op_allowed(atom_symbol_current_id(head)) &&
         is_grounded_op(atom_symbol_current_id(head))) {
         *outcome = cetta_call_value(cetta_effect_denied(a));
+        return true;
+    }
+    if (head && head->kind == ATOM_SYMBOL &&
+        he_dtt_conversion_stops(atom_symbol_current_id(head))) {
+        *outcome = cetta_call_value(
+            atom_error(a, head, atom_symbol(a, "ConversionStopped")));
         return true;
     }
     __attribute__((cleanup(cetta_shared_transition_guard_leave)))
@@ -17107,8 +17159,7 @@ static bool he_match_decision_enabled(CettaMatchDecisionMode *mode) {
     const CettaProfile *profile = active_profile();
     if (!session || session->language_id != CETTA_LANGUAGE_HE ||
         !profile ||
-        (profile->id != CETTA_PROFILE_HE_EXTENDED &&
-         profile->id != CETTA_PROFILE_HE_PRIME)) {
+        profile->id != CETTA_PROFILE_HE_EXTENDED) {
         return false;
     }
     const char *setting = getenv("CETTA_HE_MATCH_DECISION");
@@ -19352,8 +19403,7 @@ static uint64_t he_lazy_selection_limit(CettaObservationDemand demand) {
     if (eval_current_language_id() != CETTA_LANGUAGE_HE)
         return 0u;
     const CettaProfile *profile = active_profile();
-    if (!profile || (profile->id != CETTA_PROFILE_HE_EXTENDED &&
-                     profile->id != CETTA_PROFILE_HE_PRIME))
+    if (!profile || profile->id != CETTA_PROFILE_HE_EXTENDED)
         return 0u;
     const CettaEvalOptionEntry *mode = active_eval_option("select-mode");
     if (!mode || strcmp(mode->repr, "lazy") != 0)
@@ -29002,6 +29052,15 @@ static bool eval_dependent_telescope_enabled(void) {
                                                       active_eval_session()->profile);
 }
 
+/* The profiled inference's own dependent steps: filtering well-formed types,
+ * normalizing every type it answers, and the dependent reading of an
+ * application nothing else types. HE's dependent typing has none of them;
+ * its rules are those of its type checker (space_he_dtt.inc). */
+static bool eval_profiled_telescopes_enabled(void) {
+    return eval_dependent_telescope_enabled() &&
+        active_eval_session()->language_id != CETTA_LANGUAGE_HE;
+}
+
 static bool split_dependent_domain(Atom *domain, Atom **binder_out, Atom **type_out) {
     if (eval_dependent_telescope_enabled() &&
         domain &&
@@ -29012,13 +29071,16 @@ static bool split_dependent_domain(Atom *domain, Atom **binder_out, Atom **type_
         domain->expr.elems[2]) {
         Atom *binder = NULL;
         Atom *type = NULL;
-        /* Prefix `(: binder type)` and infix `(binder : type)`. */
+        /* Prefix `(: binder type)` and infix `(binder : type)`. HE's
+         * dependent typing has only the prefix form, with a variable. */
+        bool he = active_eval_session()->language_id == CETTA_LANGUAGE_HE;
         if (atom_is_symbol_id(domain->expr.elems[0], g_builtin_syms.colon) &&
             (domain->expr.elems[1]->kind == ATOM_VAR ||
-             domain->expr.elems[1]->kind == ATOM_SYMBOL)) {
+             (!he && domain->expr.elems[1]->kind == ATOM_SYMBOL))) {
             binder = domain->expr.elems[1];
             type = domain->expr.elems[2];
-        } else if (atom_is_symbol_id(domain->expr.elems[1], g_builtin_syms.colon) &&
+        } else if (!he &&
+                   atom_is_symbol_id(domain->expr.elems[1], g_builtin_syms.colon) &&
                    (domain->expr.elems[0]->kind == ATOM_VAR ||
                     domain->expr.elems[0]->kind == ATOM_SYMBOL)) {
             binder = domain->expr.elems[0];
@@ -29743,7 +29805,7 @@ static bool type_expr_is_well_formed_profiled(Space *s, Arena *a, Atom *ty) {
 static uint32_t filter_well_formed_profiled_types(Space *s, Arena *a,
                                                   Atom ***types_inout,
                                                   uint32_t count) {
-    if (!eval_dependent_telescope_enabled() || count == 0 || !types_inout ||
+    if (!eval_profiled_telescopes_enabled() || count == 0 || !types_inout ||
         !*types_inout) {
         return count;
     }
@@ -29991,7 +30053,7 @@ static __thread bool g_profiled_type_normalization_active = false;
 
 static void normalize_profiled_type_results(Space *s, Arena *a,
                                             Atom **types, uint32_t count) {
-    if (!eval_dependent_telescope_enabled() ||
+    if (!eval_profiled_telescopes_enabled() ||
         !he_typing_normalize_shared_type ||
         g_profiled_type_normalization_active) {
         return;
@@ -30181,11 +30243,11 @@ static uint32_t eval_get_atom_types_profiled_uncached_mode(
     }
     count = filter_profile_visible_declared_types(atom, out_types, count);
     count = filter_well_formed_profiled_types(s, a, out_types, count);
-    if (eval_dependent_telescope_enabled() && atom->kind == ATOM_EXPR &&
+    if (eval_profiled_telescopes_enabled() && atom->kind == ATOM_EXPR &&
         count == 0 &&
         (!g_profiled_type_budget || g_profiled_type_budget->complete))
         count = infer_dependent_application_types(s, a, atom, out_types);
-    if (eval_dependent_telescope_enabled()) {
+    if (eval_profiled_telescopes_enabled()) {
         for (uint32_t i = 0u; i < count; i++)
             (*out_types)[i] = expand_grouped_binders(a, (*out_types)[i]);
     }
@@ -30194,10 +30256,7 @@ static uint32_t eval_get_atom_types_profiled_uncached_mode(
 }
 
 /* HE's get-type: its type checker's derivations (space_he_type_answers),
- * then the profile's own steps, as the profiled inference applies them: the
- * declarations the profile shows, well-formed types, and in a profile with
- * dependent telescopes the dependent reading of an application that nothing
- * else types. */
+ * of which the profile shows its declarations. */
 static uint32_t eval_he_get_type_answers(Space *s, Arena *a, Atom *atom,
                                          Atom ***out_types) {
     /* Curried arrows, an opt-in reading of HE's arrows, are read by the
@@ -30206,16 +30265,7 @@ static uint32_t eval_he_get_type_answers(Space *s, Arena *a, Atom *atom,
         return eval_get_atom_types_profiled(s, a, atom, out_types);
     eval_prime_judgment_note_he_engine();
     uint32_t count = space_he_type_answers(s, a, atom, out_types);
-    count = filter_profile_visible_declared_types(atom, out_types, count);
-    count = filter_well_formed_profiled_types(s, a, out_types, count);
-    if (eval_dependent_telescope_enabled() && atom->kind == ATOM_EXPR &&
-        count == 0) {
-        free(*out_types);
-        *out_types = NULL;
-        count = infer_dependent_application_types(s, a, atom, out_types);
-    }
-    normalize_profiled_type_results(s, a, *out_types, count);
-    return count;
+    return filter_profile_visible_declared_types(atom, out_types, count);
 }
 
 static uint32_t eval_get_atom_types_profiled_uncached(Space *s, Arena *a,
@@ -30654,7 +30704,7 @@ static void eval_prime_ensure_he_signature_heads(void) {
 
 /* The LF kernel of the proof-kernel curriculum decides the dependent route
  * of HE-style declarations (prime_he_fragments.inc), the binders
- * `(: $x A)` of `he-prime`.  Like the HOL Light checker it owns its storage
+ * `(: $x A)` of HE's dependent typing.  Like the HOL Light checker it owns its storage
  * and its own Prime library context, and it runs without the program's
  * fuel.  Each host owns its selected checker. */
 static const char *const PRIME_LF_GUEST_MODULES[] = {"kernel_signature_lf_v0", NULL};
@@ -30953,43 +31003,6 @@ static bool prime_get_type_intrinsic_answers(
     return true;
 }
 
-/* he-prime's `get-type` of one atom through the contract: HE's typing
- * with the Prime draft's.  The HOL contract, with the dependent route for
- * its binders `(: $x A)`, answers HE-style declarations wherever its
- * fragments reach: the types the checker accepts, one per derivation, or no
- * type when it refutes every way of typing the atom.  HE reserves no name,
- * so the program's own declarations answer.  Each type is reduced as HE
- * reduces the result of `get-type`: type-pure grounded operations in it
- * compute.  False when the fragments do not reach the atom (a meta-type it
- * returns or takes by shape, a gradual argument, an atom no declaration
- * types): HE's own typing answers it. */
-static bool he_prime_contract_types(Space *s, Arena *a, Atom *target, int fuel,
-                                    Atom ***out_types, uint32_t *count_out) {
-    if (target->kind != ATOM_SYMBOL && target->kind != ATOM_EXPR)
-        return false;
-    Atom **checked = NULL;
-    uint32_t checked_count = 0u;
-    eval_prime_judgment_enter();
-    CettaPrimeHeTypeAnswer answer = cetta_prime_he_declaration_types(
-        s, a, target, &checked, &checked_count);
-    eval_prime_judgment_leave();
-    if (answer == CETTA_PRIME_HE_TYPE_NONE) {
-        *out_types = NULL;
-        *count_out = 0u;
-        return true;
-    }
-    if ((answer != CETTA_PRIME_HE_TYPE_CHECKED &&
-         answer != CETTA_PRIME_HE_TYPE_GRADUAL) || checked_count == 0u)
-        return false;
-    Atom **types = cetta_malloc(sizeof(*types) * checked_count);
-    for (uint32_t i = 0u; i < checked_count; i++)
-        types[i] = normalize_type_expr_profiled(
-            a, prime_get_type_normalize(s, a, checked[i], fuel));
-    *out_types = types;
-    *count_out = checked_count;
-    return true;
-}
-
 /* Intrinsic answer half of the public `get-type` relation.  Keeping this
  * operation separate from dispatch lets an abstract machine consume the
  * same language-owned type service without round-tripping through a nested
@@ -31027,17 +31040,11 @@ static bool eval_get_type_intrinsic_answers(
             s, a, target, fuel, out_types, count_out,
             completion_out);
     }
-    bool he_prime = eval_current_language_id() == CETTA_LANGUAGE_HE &&
-        active_profile() && active_profile()->id == CETTA_PROFILE_HE_PRIME;
     Atom **types = NULL;
-    uint32_t count = 0u;
-    /* HE's get-type enumerates its type checker's derivations, where the
-     * he-prime contract does not answer. */
-    if (!he_prime ||
-        !he_prime_contract_types(s, a, target, fuel, &types, &count))
-        count = eval_current_language_id() == CETTA_LANGUAGE_HE
-            ? eval_he_get_type_answers(s, a, target, &types)
-            : eval_get_atom_types_profiled(s, a, target, &types);
+    /* HE's get-type enumerates its type checker's derivations. */
+    uint32_t count = eval_current_language_id() == CETTA_LANGUAGE_HE
+        ? eval_he_get_type_answers(s, a, target, &types)
+        : eval_get_atom_types_profiled(s, a, target, &types);
     /* The legacy evaluator gives an otherwise-untyped expression one final
      * evaluation opportunity.  Machine callers normally arrive with a
      * ready subject, but retaining the rule here makes this service exactly
@@ -31054,11 +31061,8 @@ static bool eval_get_type_intrinsic_answers(
         result_set_init(&evaluated);
         metta_eval(s, a, NULL, target, fuel, &evaluated);
         if (evaluated.len > 0u) {
-            if (!he_prime ||
-                !he_prime_contract_types(s, a, evaluated.items[0], fuel,
-                                         &types, &count))
-                count = eval_get_atom_types_profiled(
-                    s, a, evaluated.items[0], &types);
+            count = eval_get_atom_types_profiled(
+                s, a, evaluated.items[0], &types);
         } else {
             types = cetta_malloc(sizeof(*types));
             types[0] = atom_undefined_type(a);
@@ -31287,6 +31291,50 @@ static uint32_t prime_runtime_classify(
     return count;
 }
 
+/* he-dtt: a type's normalization stops at an operation it may not run: a
+ * grounded operation or a native built-in, other than a constructor. */
+static bool he_dtt_conversion_stops(SymbolId head_id) {
+    if (!space_he_dtt_converting()) return false;
+    uint32_t flags = symbol_flags(g_symbols, head_id);
+    bool native = is_grounded_op(head_id) ||
+        ((flags & CETTA_SYMBOL_FLAG_BUILTIN) &&
+         !(flags & CETTA_SYMBOL_FLAG_BUILTIN_CONSTRUCTOR));
+    if (!native || space_he_dtt_conversion_allows(head_id))
+        return false;
+    space_he_dtt_conversion_block();
+    return true;
+}
+
+/* he-dtt: a call's head types, found with free variables untyped, each a
+ * function type when it converts to one. */
+static uint32_t he_dtt_head_types(Space *s, Arena *a, Atom *op,
+                                  Atom ***types) {
+    bool values = space_he_dtt_value_typing(true);
+    uint32_t count = eval_get_atom_types_profiled(s, a, op, types);
+    space_he_dtt_value_typing(values);
+    for (uint32_t i = 0u; i < count; i++)
+        (*types)[i] = space_he_dtt_head_type(s, a, (*types)[i]);
+    return count;
+}
+
+static uint32_t eval_he_call_head_types(Space *s, Arena *a, Atom *op,
+                                        Atom ***types) {
+    return space_session_he_dtt() ? he_dtt_head_types(s, a, op, types)
+        : eval_get_atom_types_profiled(s, a, op, types);
+}
+
+/* he-dtt's type cast: %Undefined% and Atom accept any type, other types
+ * match up to conversion. */
+static bool he_dtt_type_cast_match(Space *s, Arena *a, Atom *actual,
+                                   Atom *expected, Bindings *b) {
+    if (atom_is_symbol_id(actual, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(actual, g_builtin_syms.atom) ||
+        atom_is_symbol_id(expected, g_builtin_syms.atom))
+        return true;
+    return space_he_dtt_match_types(s, a, expected, actual, b);
+}
+
 /* False means there was no inferred type: an inert shortcut must defer
  * to interpretation rather than certify an unchanged result. */
 static bool type_cast_outcomes(Space *s, Arena *a, Atom *atom,
@@ -31297,10 +31345,15 @@ static bool type_cast_outcomes(Space *s, Arena *a, Atom *atom,
     eval_gc_root_frame_enter_type_cast_continuation(
         &type_cast_root, &atom, &expectedType);
     Atom **types;
+    /* HE's dependent typing checks a value with its free variables untyped,
+     * and compares its types up to conversion. */
+    bool dtt = space_session_he_dtt();
+    bool values = dtt ? space_he_dtt_value_typing(true) : false;
     uint32_t ntypes = atom_is_meta_type(expectedType) ||
         atom_is_symbol_id(expectedType, g_builtin_syms.undefined_type)
         ? eval_get_atom_types_profiled(s, a, atom, &types)
         : prime_runtime_classify(s, a, atom, &types);
+    if (dtt) space_he_dtt_value_typing(values);
     /* Try each type — return on FIRST match (early return per spec) */
     for (uint32_t i = 0; i < ntypes; i++) {
         Bindings mb;
@@ -31311,7 +31364,8 @@ static bool type_cast_outcomes(Space *s, Arena *a, Atom *atom,
             eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
             return true;
         }
-        if (eval_type_refine(types[i], expectedType, &mb, a) ||
+        if ((dtt ? he_dtt_type_cast_match(s, a, types[i], expectedType, &mb)
+                 : eval_type_refine(types[i], expectedType, &mb, a)) ||
             (eval_current_language_id() == CETTA_LANGUAGE_PRIME &&
              prime_runtime_type_fits(s, a, types[i], expectedType))) {
             outcome_set_add(outcomes, atom, &mb);
@@ -32365,6 +32419,29 @@ static bool he_type_eval_accepted(void *context, Atom *codomain,
     return !eval_unwinding();
 }
 
+/* he-dtt's refinement: types which do not unify as written are compared in
+ * normal form, their bindings so far applied. */
+static _Thread_local Space *g_he_dtt_refine_space;
+
+static bool he_dtt_refine(Atom *actual, Atom *expected, BindingsBuilder *bb,
+                          Arena *a) {
+    uint32_t mark = bindings_builder_save(bb);
+    if (he_type_refine_builder(actual, expected, bb, a)) return true;
+    bindings_builder_rollback(bb, mark);
+    Space *s = g_he_dtt_refine_space;
+    if (!s || space_he_dtt_converting()) return false;
+    const Bindings *b = bindings_builder_bindings(bb);
+    Atom *left = bindings_apply_if_vars(b, a, actual);
+    Atom *right = bindings_apply_if_vars(b, a, expected);
+    Atom *left_normal = space_he_dtt_normal_form(s, a, left);
+    Atom *right_normal = space_he_dtt_normal_form(s, a, right);
+    if (left_normal == left && right_normal == right) return false;
+    mark = bindings_builder_save(bb);
+    if (he_type_refine_builder(left_normal, right_normal, bb, a)) return true;
+    bindings_builder_rollback(bb, mark);
+    return false;
+}
+
 static bool check_function_applicable(
     Atom *expr, Atom *funcType, Atom *expectedType,
     Space *s, Arena *a, int fuel, bool allow_native_refutation,
@@ -32398,7 +32475,8 @@ static bool check_function_applicable(
             ? he_type_eval_source_argument : NULL,
         .refuted = allow_native_refutation ? he_type_eval_refuted : NULL,
         .refine = language == CETTA_LANGUAGE_HE
-            ? (he_curried_arrows_enabled() ? he_curried_refine : NULL)
+            ? (he_curried_arrows_enabled() ? he_curried_refine
+               : space_session_he_dtt() ? he_dtt_refine : NULL)
             : match_types_builder,
         .domain = dependent ? dependent_type_eval_domain : NULL,
         .instantiate = dependent ? dependent_type_eval_instantiate : NULL,
@@ -32421,9 +32499,22 @@ static bool check_function_applicable(
         eval_gc_external_owner_enter();
     uint32_t errors_before = errors->len;
     uint32_t returns_before = applicable_returns ? applicable_returns->len : 0u;
+    /* HE's dependent typing checks a call's values with their free
+     * variables untyped. */
+    bool dtt = language == CETTA_LANGUAGE_HE && space_session_he_dtt();
+    Space *refine_space = g_he_dtt_refine_space;
+    bool values = false;
+    if (dtt) {
+        g_he_dtt_refine_space = s;
+        values = space_he_dtt_value_typing(true);
+    }
     HeTypeApplicability result = he_type_call_applicable(
         a, expr, funcType, expectedType, dependent,
         &services, errors, applicable_returns);
+    if (dtt) {
+        space_he_dtt_value_typing(values);
+        g_he_dtt_refine_space = refine_space;
+    }
     if (dependent)
         eval_gc_external_owner_leave();
     if (result == HE_TYPE_INAPPLICABLE &&
@@ -51869,10 +51960,7 @@ handle_dispatch(Space *s, Arena *a, Atom *atom, Atom *etype, int fuel,
         profile_disabled_whole_call_syntax &&
                 eval_current_language_id() != CETTA_LANGUAGE_HE
             ? 0
-            : eval_get_atom_types_profiled(s, a, op, &op_types);
-    bool total_structural_eq =
-        head_id == g_builtin_syms.op_eq && nargs == 2 &&
-        active_profile_uses_total_structural_eq();
+            : eval_he_call_head_types(s, a, op, &op_types);
     bool only_function_types = (n_op_types > 0);
     for (uint32_t ti = 0; ti < n_op_types; ti++) {
         if (!is_function_type(op_types[ti])) {
@@ -52421,14 +52509,14 @@ query_done:
         return true;
 
     if (eval_current_language_id() != CETTA_LANGUAGE_PETTA &&
-        has_func_type && func_errors.len > 0 && !total_structural_eq &&
+        has_func_type && func_errors.len > 0 &&
         (!has_non_func_type || eval_type_check_auto_enabled())) {
         for (uint32_t i = 0; i < func_errors.len; i++)
             ai_publish_error(a, os, ai_type_diagnostic(a, func_errors.items[i]), &_empty);
         if (!has_non_func_type) return true;
     }
 
-    if (has_func_type && !has_non_func_type && !total_structural_eq) {
+    if (has_func_type && !has_non_func_type) {
         return true;
     }
 
@@ -77859,9 +77947,7 @@ static bool he_machine_grounded_values(void *context, Space *space, Arena *arena
     }
     free(types);
     bool handled;
-    if (applicable || (head && head->kind == ATOM_SYMBOL &&
-            atom_symbol_current_id(head) == g_builtin_syms.op_eq &&
-            active_profile_uses_total_structural_eq())) {
+    if (applicable) {
         handled = grounded_call(arena, head, arguments, count, outcome);
     } else if (errors.len) {
         *outcome = eval_failure_values()
@@ -92766,6 +92852,7 @@ static bool prime_native_region_primitive(SymbolId head);
 static bool prime_need_typing_read_service(SymbolId head) {
     CettaHeTypingService service;
     return he_typing_op_service_id && eval_current_profile_enables_dependent_telescope() &&
+        eval_current_language_id() != CETTA_LANGUAGE_HE &&
         he_typing_op_service_id(head, &service) && service.access != CETTA_HE_TYPING_SPACE_WRITE;
 }
 /* Whether a call this production admits may change the world outside it
@@ -106228,6 +106315,11 @@ tail_call: ;
         outcome_set_add(os, cetta_effect_denied(a), &_empty);
         return;
     }
+    if (head->kind == ATOM_SYMBOL && he_dtt_conversion_stops(head_id)) {
+        outcome_set_add(os, atom_error(a, head, atom_symbol(a, "ConversionStopped")),
+                        &_empty);
+        return;
+    }
     if (he_pattern_control_try(s, a, atom, etype, fuel,
             CURRENT_ENV, preserve_bindings, os))
         return;
@@ -110788,10 +110880,7 @@ static void he_one_step_application(Space *s, Arena *a, Atom *atom,
         }
     }
     free(types);
-    bool total_structural_eq =
-        atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.op_eq) &&
-        atom->expr.len == 3u && active_profile_uses_total_structural_eq();
-    if (has_functions && !total_structural_eq) {
+    if (has_functions) {
         if (!has_non_functions || eval_type_check_auto_enabled())
             for (uint32_t i = 0u; i < all_errors.len; i++)
                 result_set_add(rs, all_errors.items[i]);
