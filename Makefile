@@ -26610,7 +26610,13 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		diff <(cat tests/profile_he_binders_outside_dtt.expected) <(echo "$$result") | head -10; \
 		fail=$$((fail + 1)); \
 	fi; \
-	for case in dependent_binders:"dependent binder telescope" typed_corpus:"typed seed corpus" tutorial_ladder:"tutorial ladder"; do \
+	for case in dependent_binders:"dependent binder telescope" typed_corpus:"typed seed corpus" tutorial_ladder:"tutorial ladder" \
+		retained_groups:"a retained group keeps its value" \
+		arithmetic:"checked integer arithmetic" \
+		superpose_bind:"a malformed superpose-bind list" \
+		module_names:"an illegal module name" \
+		bound_expected:"a bound expected type" \
+		equation_message:"an equation error shows the computed type"; do \
 		fixture=tests/profile_he_dtt_$${case%%:*}; name=$${case#*:}; \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-dtt --lang he "$$fixture.metta" 2>&1); \
 		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \

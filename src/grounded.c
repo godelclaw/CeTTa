@@ -1543,14 +1543,16 @@ static bool numeric_arg_is_integral(const NumArg *arg) {
 
 /* ── Number order ─────────────────────────────────────────────────────── */
 
-/* HE outside he-compat orders integers and floats exactly.  PeTTa's
- * arithmetic ordering promotes mixed numbers to floats, as SWI does;
- * its separate value equality remains exact. */
+/* HE orders integers and floats exactly, except he-compat, which keeps
+ * Hyperon 0.2.10's rounding; he-dtt follows HE-fixed's exact order.
+ * PeTTa's arithmetic ordering promotes mixed numbers to floats, as SWI
+ * does; its separate value equality remains exact. */
 static bool grounded_compares_numbers_exactly(void) {
     CettaLanguageId language = eval_current_language_id
         ? eval_current_language_id() : CETTA_LANGUAGE_HE;
     return language == CETTA_LANGUAGE_HE &&
-        !eval_current_uses_rust_he_compat_semantics();
+        (!eval_current_uses_rust_he_compat_semantics() ||
+         (space_session_he_dtt && space_session_he_dtt()));
 }
 
 /* The exact order of an integer and a float.  False for a NaN, which is

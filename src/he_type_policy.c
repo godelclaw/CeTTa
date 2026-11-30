@@ -111,6 +111,15 @@ static const char *const HE_LIBRARY_EQUATIONS[] = {
     "(= (switch-minimal $atom $cases) (function (chain (decons-atom $cases) $list (chain (eval (switch-internal $atom $list)) $res (chain (eval (if-equal $res NotReducible Empty $res)) $x (return $x))))))",
 };
 
+/* HE-fixed's library rows that he-dtt takes in place of upstream's: an
+ * unknown part of a type matches any type in match-types too, as in the
+ * type checker. */
+static const char *const HE_DTT_LIBRARY_ATOMS[] = {
+    "(= (match-types $type1 $type2 $then $else) (function (eval (if-equal $type1 %Undefined% (return $then) (eval (if-equal $type2 %Undefined% (return $then) (eval (if-equal $type1 Atom (return $then) (eval (if-equal $type2 Atom (return $then) (chain (eval (undefined-to-variables $type1)) $known1 (chain (eval (undefined-to-variables $type2)) $known2 (unify $known1 $known2 (return $then) (return $else))))))))))))))",
+    "(@doc undefined-to-variables (@desc \"Replaces each %Undefined% inside a type by a fresh variable, so that an unknown part of a type matches any type\") (@params ((@param \"Type\"))) (@return \"Type with each %Undefined% replaced by a fresh variable\"))",
+    "(= (undefined-to-variables $type) (function (eval (if-equal $type %Undefined% (return $unknown) (chain (eval (get-metatype $type)) $meta (eval (if-equal $meta Expression (chain (eval (map-atom $type $part (eval (undefined-to-variables $part)))) $mapped (return $mapped)) (return $type))))))))",
+};
+
 /* Names upstream's library defines or uses without declaring a type for
  * them.  A declaration CeTTa's library carries for such a name would retype
  * upstream's own calls, so HE profiles leave it out. */
@@ -250,16 +259,19 @@ typedef struct {
     (sizeof HE_LIBRARY_DECLARATIONS / sizeof HE_LIBRARY_DECLARATIONS[0])
 #define HE_LIBRARY_EQUATION_COUNT \
     (sizeof HE_LIBRARY_EQUATIONS / sizeof HE_LIBRARY_EQUATIONS[0])
+#define HE_DTT_LIBRARY_ATOM_COUNT \
+    (sizeof HE_DTT_LIBRARY_ATOMS / sizeof HE_DTT_LIBRARY_ATOMS[0])
 
 struct CettaHeTypeTables {
     HeGroundedTypeSlot slots[HE_GROUNDED_TYPE_SLOTS];
     Arena arena;
     Atom *declarations[HE_LIBRARY_DECLARATION_COUNT];
     Atom *equations[HE_LIBRARY_EQUATION_COUNT];
+    Atom *dtt_atoms[HE_DTT_LIBRARY_ATOM_COUNT];
     SymbolId undeclared[sizeof HE_LIBRARY_UNDECLARED_NAMES / sizeof HE_LIBRARY_UNDECLARED_NAMES[0]];
     SymbolId module_space_no_deps;
     uint64_t symbol_instance;
-    bool initialized, loaded;
+    bool initialized, loaded, dtt_loaded;
 };
 static _Thread_local CettaHeTypeTables *g_he_active_tables;
 static _Thread_local CettaHeTypeTables *g_he_fallback_tables;
@@ -387,6 +399,50 @@ size_t he_library_equation_count(void) {
 Atom *he_library_equation_at(size_t index) {
     return he_library_tables_init() && index < HE_LIBRARY_EQUATION_COUNT
         ? g_he_library_equations[index] : NULL;
+}
+
+/* he-dtt's library rows, read when he-dtt first asks for them: no other
+ * profile reads them. */
+static bool he_dtt_library_rows(void) {
+    if (!he_library_tables_init())
+        return false;
+    CettaHeTypeTables *tables = he_type_tables_current();
+    if (tables->dtt_loaded)
+        return true;
+    for (size_t i = 0u; i < HE_DTT_LIBRARY_ATOM_COUNT; i++) {
+        Atom *row = he_parse_catalog_atom(HE_DTT_LIBRARY_ATOMS[i]);
+        if (!row || row->kind != ATOM_EXPR || row->expr.len < 2u)
+            return false;
+        tables->dtt_atoms[i] = row;
+    }
+    tables->dtt_loaded = true;
+    return true;
+}
+
+size_t he_dtt_library_atom_count(void) {
+    return he_dtt_library_rows() ? HE_DTT_LIBRARY_ATOM_COUNT : 0u;
+}
+
+Atom *he_dtt_library_atom_at(size_t index) {
+    return he_dtt_library_rows() && index < HE_DTT_LIBRARY_ATOM_COUNT
+        ? he_type_tables_current()->dtt_atoms[index] : NULL;
+}
+
+/* Whether he-dtt's library rows define `head`, so that CeTTa's own
+ * definition of it gives way to them. */
+bool he_dtt_library_redefines(const Atom *head) {
+    if (!head || head->kind != ATOM_SYMBOL || !he_dtt_library_rows())
+        return false;
+    for (size_t i = 0u; i < HE_DTT_LIBRARY_ATOM_COUNT; i++) {
+        Atom *row = he_type_tables_current()->dtt_atoms[i];
+        if (!atom_is_symbol_id(row->expr.elems[0], g_builtin_syms.equals))
+            continue;
+        Atom *pattern = row->expr.elems[1];
+        if (pattern->kind == ATOM_EXPR && pattern->expr.len &&
+            atom_eq(pattern->expr.elems[0], (Atom *)head))
+            return true;
+    }
+    return false;
 }
 
 bool he_library_names_subject(const Atom *subject) {

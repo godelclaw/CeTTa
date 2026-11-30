@@ -27596,6 +27596,31 @@ static Space *resolve_single_space_arg(Space *s, Arena *a, Atom *space_expr, int
 static void eval_direct_outcomes(Space *s, Arena *a, Atom *type, Atom *atom, int fuel,
                                  OutcomeSet *os);
 static Atom *call_signature_error(Arena *a, Atom *call, const char *expected);
+
+/* A superpose-bind alternative as collapse-bind writes it: an atom and its
+ * bindings, whose merge may still fail later. */
+static bool he_superpose_bind_pair_shape(const Atom *pair) {
+    if (!pair || pair->kind != ATOM_EXPR || pair->expr.len != 2u)
+        return false;
+    const Atom *b = pair->expr.elems[1];
+    return (b->kind == ATOM_GROUNDED && b->ground.gkind == GV_BINDINGS) ||
+        (b->kind == ATOM_EXPR && b->expr.len == 3u &&
+         atom_is_symbol_id(b->expr.elems[0], g_builtin_syms.bindings));
+}
+
+/* he-dtt follows HE-fixed, which refuses a superpose-bind whose list holds
+ * anything but such pairs (upstream panics, and CeTTa skips them). */
+static Atom *he_dtt_superpose_bind_refusal(Arena *a, Atom *call,
+                                           const Atom *list) {
+    if (!space_session_he_dtt() || !list || list->kind != ATOM_EXPR)
+        return NULL;
+    for (CettaExprIndex i = 0; i < list->expr.len; i++)
+        if (!he_superpose_bind_pair_shape(list->expr.elems[i]))
+            return call_signature_error(a, call,
+                "(superpose-bind (: <collapsed> Expression)), where "
+                "<collapsed> is a list of (<atom> <bindings>) pairs");
+    return NULL;
+}
 static bool prime_eval_stack_schedule_context(Space *, Space *, Arena *, Atom *,
     int, const Bindings *, OutcomeSet *);
 
@@ -99931,6 +99956,29 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
         if (non_module_name_spec) {
             error = atom_symbol(a, "import! expects a module name");
         }
+        /* Hyperon refuses a module whose name, the last ':' component of
+         * the path, has a character other than an ASCII letter or digit,
+         * '-' or '_', before looking it up; the profiles keeping its
+         * semantics do too.  (library NAME) and a file path (one with a
+         * '/') are CeTTa's own imports, which every HE profile keeps. */
+        if (!error && spec && !structured_library && !library_file &&
+            !strchr(spec, '/') && language_id == CETTA_LANGUAGE_HE &&
+            active_profile_uses_rust_he_compat_semantics()) {
+            const char *name = strrchr(spec, ':');
+            name = name ? name + 1 : spec;
+            bool legal = true;
+            for (const char *c = name; *c && legal; c++)
+                legal = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+                    (*c >= '0' && *c <= '9') || *c == '-' || *c == '_';
+            if (!legal) {
+                size_t size = strlen(name) + sizeof "Illegal module name: ";
+                char *text = arena_alloc(a, size);
+                if (text) {
+                    snprintf(text, size, "Illegal module name: %s", name);
+                    error = atom_string(a, text);
+                }
+            }
+        }
         bool imported = false;
         uint32_t import_result_count = 0u;
         /* The reference resolves a library to its first candidate that
@@ -109881,6 +109929,11 @@ petta_lowered_to_shared_form:
             ai_publish_error(a, os,
                 bad_arg_type_error(s, a, atom, 1, atom_expression_type(a), list),
                 &_empty);
+            return;
+        }
+        Atom *refusal = he_dtt_superpose_bind_refusal(a, atom, list);
+        if (refusal) {
+            ai_publish_error(a, os, refusal, &_empty);
             return;
         }
         if (list->kind == ATOM_EXPR) {

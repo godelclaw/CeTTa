@@ -303,6 +303,7 @@ static bool runtime_he_prepare_library(Space *space, Arena *arena,
                                     const CettaProfile *profile) {
     bool extensions = !cetta_language_uses_rust_he_compat_semantics(
         CETTA_LANGUAGE_HE, profile);
+    bool dtt = profile && profile == cetta_profile_he_dtt();
     CettaCount len = space_length64(space);
     uint8_t *mask = calloc(len ? (size_t)len : 1u, 1u);
     AtomId *kept = calloc(len ? (size_t)len : 1u, sizeof(*kept));
@@ -325,7 +326,8 @@ static bool runtime_he_prepare_library(Space *space, Arena *arena,
                     CETTA_LANGUAGE_HE, profile, atom_name_cstr(head)) ||
                  (!extensions && pattern->kind == ATOM_EXPR &&
                   he_library_declares(head) &&
-                  !he_library_declares_arity(head, pattern->expr.len - 1u))))
+                  !he_library_declares_arity(head, pattern->expr.len - 1u)) ||
+                 (dtt && he_dtt_library_redefines(head))))
                 mask[i] = 1u;
             continue;
         }
@@ -370,6 +372,16 @@ static bool runtime_he_prepare_library(Space *space, Arena *arena,
         }
         if (!space_admit_atom(space, arena, equation))
             space_add(space, equation);
+    }
+    /* he-dtt takes HE-fixed's rows where they differ from upstream's. */
+    for (size_t i = 0u; ok && dtt && i < he_dtt_library_atom_count(); i++) {
+        Atom *row = he_dtt_library_atom_at(i);
+        if (!row) {
+            ok = false;
+            break;
+        }
+        if (!space_admit_atom(space, arena, row))
+            space_add(space, row);
     }
     for (CettaCount i = 0u; ok && i < kept_len; i++)
         space_add_atom_id(space, kept[i]);

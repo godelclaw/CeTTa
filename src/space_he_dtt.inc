@@ -1739,9 +1739,21 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
                     bindings_free(&none);
                 }
                 if (!conflict) {
-                    shown_expected = dtt_apply(a, &pattern_type->vars,
-                                               pattern_type->type);
-                    shown = dtt_apply(a, &pattern_type->vars, body_type->type);
+                    const Bindings *shown_context = &pattern_type->vars;
+                    Bindings in_body, joined;
+                    bool have_joined = false;
+                    if (dtt_bind_values(a, &body_variable_types, NULL, &in_body)) {
+                        if (dtt_merge(d, &pattern_type->vars, &in_body, &joined)) {
+                            have_joined = true;
+                            if (!bindings_has_loop(&joined))
+                                shown_context = &joined;
+                        }
+                        bindings_free(&in_body);
+                    }
+                    shown_expected = dtt_apply(a, shown_context, pattern_type->type);
+                    shown = dtt_apply(a, shown_context, body_type->type);
+                    if (have_joined)
+                        bindings_free(&joined);
                 }
                 dtt_typings_push(&mismatches, atom_undefined_type(a), DTT_ERROR,
                                  dtt_bad_arg_type(a, atom, 2, shown_expected, shown),

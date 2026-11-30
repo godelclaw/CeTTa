@@ -7985,13 +7985,22 @@ bool atom_graph_any_checked(const Atom *root, AtomTreePredicate predicate,
 CettaLanguageId eval_current_language_id(void) CETTA_ATOM_OPTIONAL_IMPORT;
 bool eval_current_uses_rust_he_compat_semantics(void) CETTA_ATOM_OPTIONAL_IMPORT;
 struct Space *eval_resolve_space_read(struct Space *space) CETTA_ATOM_OPTIONAL_IMPORT;
+bool space_session_he_dtt(void) CETTA_ATOM_OPTIONAL_IMPORT;
 
-/* The HE lane outside he-compat, where numbers compare by exact value. */
+/* Hyperon 0.2.10 rounds an integer to a float before comparing it with
+ * one, and he-compat keeps that.  he-dtt follows HE-fixed, whose numeric
+ * equality and indexed matching are exact, as everywhere else in HE. */
+static bool atom_he_rounds_mixed_numbers(void) {
+    return eval_current_uses_rust_he_compat_semantics &&
+           eval_current_uses_rust_he_compat_semantics() &&
+           !(space_session_he_dtt && space_session_he_dtt());
+}
+
+/* The HE lane where numbers compare by exact value. */
 static bool atom_he_exact_semantics(void) {
     return eval_current_language_id &&
            eval_current_language_id() == CETTA_LANGUAGE_HE &&
-           !(eval_current_uses_rust_he_compat_semantics &&
-             eval_current_uses_rust_he_compat_semantics());
+           !atom_he_rounds_mixed_numbers();
 }
 
 static bool cetta_number_kind_as_float(int kind, int64_t ival, double fval,
@@ -8030,8 +8039,7 @@ bool cetta_he_promoted_kind_equal(int left_kind, int64_t left_int,
     /* Hyperon compares the integer rounded to a float, so it finds
      * 9007199254740993 equal to 9007199254740992.0; he-compat keeps that.
      * Otherwise an integer equals only the float of exactly its value. */
-    if (eval_current_uses_rust_he_compat_semantics &&
-        eval_current_uses_rust_he_compat_semantics())
+    if (atom_he_rounds_mixed_numbers())
         return left == right;
     return left_kind == GV_INT
         ? float_is_int64(right_float, left_int)

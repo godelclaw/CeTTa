@@ -83,6 +83,9 @@ Atom *he_library_declaration_at(size_t index);
  * profile installs them beside the declarations; other profiles do not. */
 size_t he_library_equation_count(void);
 Atom *he_library_equation_at(size_t index);
+size_t he_dtt_library_atom_count(void);
+Atom *he_dtt_library_atom_at(size_t index);
+bool he_dtt_library_redefines(const Atom *head);
 /* Whether a CeTTa library declaration with this subject concerns a name of
  * upstream's library: one upstream declares, or one it defines or uses
  * without declaring. */

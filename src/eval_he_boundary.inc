@@ -293,6 +293,24 @@ static bool he_query_representative_collect(Arena *arena, const Bindings *bindin
             he_var_id_listed(eligible_ids, eligible_count, binding.var_id);
         reps[slot].ambiguous = false;
     }
+    /* A class whose chain reaches a value has no private name to publish:
+     * the caller's variable keeps the value, as HE-fixed's projection
+     * keeps a group's value. Only an unbound class is renamed. */
+    for (uint32_t i = 0u; i < count; i++) {
+        VarId at = reps[i].terminal_id;
+        for (uint32_t steps = 0u; !var_id_is_none(at) && steps <= count; steps++) {
+            uint32_t k = 0u;
+            while (k < count && !var_id_eq(reps[k].query_id, at))
+                k++;
+            if (k == count)
+                break;
+            if (reps[k].value->kind != ATOM_VAR) {
+                reps[i].terminal_id = VAR_ID_NONE;
+                break;
+            }
+            at = reps[k].value->var_id;
+        }
+    }
     for (uint32_t i = 0u; i < count; i++) {
         if (var_id_is_none(reps[i].terminal_id) || !reps[i].eligible)
             continue;
@@ -1606,7 +1624,10 @@ static void he_instruction_resume(CettaOwnedFrameStack *stack) {
         }
     } else if (head == g_builtin_syms.superpose_bind && nargs == 1u) {
         Atom *list = expr_arg(atom, 0);
-        if (list->kind == ATOM_EXPR) {
+        Atom *refusal = he_dtt_superpose_bind_refusal(a, atom, list);
+        if (refusal) {
+            ai_publish_error(a, os, refusal, &frame->env);
+        } else if (list->kind == ATOM_EXPR) {
             for (CettaExprIndex i = 0u; i < list->expr.len; i++) {
                 Atom *pair = list->expr.elems[i];
                 if (pair->kind != ATOM_EXPR || pair->expr.len != 2u) continue;
