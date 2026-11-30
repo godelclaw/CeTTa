@@ -26611,6 +26611,7 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		fail=$$((fail + 1)); \
 	fi; \
 	for case in dependent_binders:"dependent binder telescope" typed_corpus:"typed seed corpus" tutorial_ladder:"tutorial ladder" \
+		unicode_digits:"digits of any script" \
 		retained_groups:"a retained group keeps its value" \
 		arithmetic:"checked integer arithmetic" \
 		superpose_bind:"a malformed superpose-bind list" \
@@ -26623,6 +26624,16 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			echo "PASS: he-dtt $$name"; pass=$$((pass + 1)); \
 		else \
 			echo "FAIL: he-dtt $$name"; \
+			diff <(cat "$$fixture.expected") <(echo "$$result") | head -10; \
+			fail=$$((fail + 1)); \
+		fi; \
+	done; \
+	for fixture in tests/profile_he_compat_number_tokens; do \
+		result=$$($(CETTA_BIN_INVOKE) --profile he-compat --lang he "$$fixture.metta" 2>&1); \
+		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \
+			echo "PASS: he-compat $$(basename $$fixture)"; pass=$$((pass + 1)); \
+		else \
+			echo "FAIL: he-compat $$(basename $$fixture)"; \
 			diff <(cat "$$fixture.expected") <(echo "$$result") | head -10; \
 			fail=$$((fail + 1)); \
 		fi; \

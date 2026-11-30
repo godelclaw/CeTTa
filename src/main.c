@@ -2197,6 +2197,10 @@ typedef struct {
     CettaEvalGc *previous_collector;
     bool parser_rational_literals_set;
     bool parser_rational_literals_old;
+    bool parser_unicode_digits_set;
+    bool parser_unicode_digits_old;
+    bool parser_he_numbers_set;
+    bool parser_he_numbers_old;
     bool parser_universal_names_set;
     bool parser_universal_names_old;
     bool parser_list_syntax_set;
@@ -2268,6 +2272,14 @@ static bool cetta_main_cleanup(CettaMainCleanup *cleanup) {
     if (cleanup->parser_rational_literals_set) {
         parser_set_rational_literals_enabled(cleanup->parser_rational_literals_old);
         cleanup->parser_rational_literals_set = false;
+    }
+    if (cleanup->parser_unicode_digits_set) {
+        parser_set_unicode_decimal_digits(cleanup->parser_unicode_digits_old);
+        cleanup->parser_unicode_digits_set = false;
+    }
+    if (cleanup->parser_he_numbers_set) {
+        parser_set_he_number_grammar(cleanup->parser_he_numbers_old);
+        cleanup->parser_he_numbers_set = false;
     }
     if (cleanup->parser_universal_names_set) {
         parser_set_universal_name_syntax_enabled(
@@ -3849,6 +3861,14 @@ static int cetta_main(int argc, char **argv) {
         parser_set_rational_literals_enabled(
             !cetta_language_uses_rust_he_compat_semantics(lang->id, profile));
     cleanup.parser_rational_literals_set = true;
+    /* he-dtt reads number tokens as HE-fixed does, digits of any script. */
+    cleanup.parser_unicode_digits_old = parser_set_unicode_decimal_digits(
+        lang->id == CETTA_LANGUAGE_HE && profile == cetta_profile_he_dtt());
+    cleanup.parser_unicode_digits_set = true;
+    /* HE's profiles that follow Rust HE read numbers by its grammar. */
+    cleanup.parser_he_numbers_old = parser_set_he_number_grammar(
+        cetta_language_uses_rust_he_compat_semantics(lang->id, profile));
+    cleanup.parser_he_numbers_set = true;
     cleanup.parser_universal_names_old =
         parser_set_universal_name_syntax_enabled(
             lang->id == CETTA_LANGUAGE_PRIME);

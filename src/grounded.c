@@ -2814,12 +2814,18 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
 
     bool old_rational_literals = parser_set_rational_literals_enabled(
         !eval_current_uses_rust_he_compat_semantics());
+    bool old_unicode_digits = parser_set_unicode_decimal_digits(
+        space_session_he_dtt && space_session_he_dtt());
+    bool old_he_numbers = parser_set_he_number_grammar(
+        eval_current_uses_rust_he_compat_semantics());
 
     if (require_all_input && eval_current_language_id &&
         eval_current_language_id() == CETTA_LANGUAGE_PRIME) {
         Atom *parsed = parser_read_source_form_n(a, args[0]->ground.sval,
                                                  args[0]->ground.slen);
         parser_set_rational_literals_enabled(old_rational_literals);
+        parser_set_unicode_decimal_digits(old_unicode_digits);
+        parser_set_he_number_grammar(old_he_numbers);
         if (!parsed)
             return grounded_raise(a, head, args, nargs,
                                   atom_symbol(a, "ParseFailed"));
@@ -2841,6 +2847,8 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
     if (require_all_input &&
         !parser_text_well_formed_n(args[0]->ground.sval, args[0]->ground.slen)) {
         parser_set_rational_literals_enabled(old_rational_literals);
+        parser_set_unicode_decimal_digits(old_unicode_digits);
+        parser_set_he_number_grammar(old_he_numbers);
         return grounded_raise(a, head, args, nargs,
                               atom_symbol(a, "ParseFailed"));
     }
@@ -2849,6 +2857,8 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
     Atom *parsed = parse_data_sexpr_n(a, args[0]->ground.sval, args[0]->ground.slen,
                                  &pos);
     parser_set_rational_literals_enabled(old_rational_literals);
+    parser_set_unicode_decimal_digits(old_unicode_digits);
+    parser_set_he_number_grammar(old_he_numbers);
     if (!parsed)
         return grounded_raise(a, head, args, nargs,
                               atom_symbol(a, "ParseFailed"));
