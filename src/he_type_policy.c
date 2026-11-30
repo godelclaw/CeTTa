@@ -214,6 +214,19 @@ static const struct {
     {"xor", "(-> Bool Bool Bool)"},
 };
 
+/* Upstream's grounded tokens whose grounded type is %Undefined%, absent
+ * from the rows above: their atoms are grounded operations all the same. */
+static const char *const HE_GROUNDED_UNTYPED_NAMES[] = {"nop", "pragma!"};
+
+/* The dependent-types edition gives one grounded operation another type:
+ * get-type answers atoms, which are kept as they are. */
+static const struct {
+    const char *name;
+    const char *type;
+} HE_DTT_GROUNDED_TYPES[] = {
+    {"get-type", "(-> Atom Atom)"},
+};
+
 /* CeTTa's extensions of grounded operations, outside the profile that keeps
  * upstream's exact semantics. */
 static const struct {
@@ -248,11 +261,15 @@ static const struct {
 #define HE_GROUNDED_TYPES_PER_NAME 3u
 #define HE_GROUNDED_TIERS 3u
 
-/* A name's types in tier order; counts[t] is how many tier t has. */
+/* A name's types in tier order; counts[t] is how many tier t has.
+ * `operation` marks one of upstream's grounded tokens, typed or not;
+ * `dtt_type` is the dependent-types edition's type, where it differs. */
 typedef struct {
     SymbolId symbol;
     uint32_t counts[HE_GROUNDED_TIERS];
     Atom *types[HE_GROUNDED_TYPES_PER_NAME];
+    Atom *dtt_type;
+    bool operation;
 } HeGroundedTypeSlot;
 
 #define HE_LIBRARY_DECLARATION_COUNT \
@@ -355,6 +372,19 @@ static bool he_grounded_add_type(const char *name, Atom *type,
     slot->types[held] = type;
     for (uint32_t later = tier; later < HE_GROUNDED_TIERS; later++)
         slot->counts[later] = held + 1u;
+    return true;
+}
+
+/* Marks one of upstream's grounded tokens; a type given is the
+ * dependent-types edition's. */
+static bool he_grounded_mark(const char *name, Atom *dtt_type) {
+    SymbolId symbol = symbol_try_intern_cstr(g_symbols, name);
+    HeGroundedTypeSlot *slot = symbol == SYMBOL_ID_NONE ? NULL
+        : he_grounded_slot(symbol, true);
+    if (!slot) return false;
+    slot->symbol = symbol;
+    slot->operation = true;
+    if (dtt_type) slot->dtt_type = dtt_type;
     return true;
 }
 
@@ -514,7 +544,19 @@ static bool he_library_tables_build(void) {
     for (size_t i = 0u; i < sizeof HE_GROUNDED_TYPES / sizeof HE_GROUNDED_TYPES[0]; i++) {
         if (!he_grounded_add(HE_GROUNDED_TYPES[i].name,
                              HE_GROUNDED_TYPES[i].type,
-                             HE_GROUNDED_TIER_UPSTREAM))
+                             HE_GROUNDED_TIER_UPSTREAM) ||
+            !he_grounded_mark(HE_GROUNDED_TYPES[i].name, NULL))
+            return false;
+    }
+    for (size_t i = 0u; i < sizeof HE_GROUNDED_UNTYPED_NAMES /
+                            sizeof HE_GROUNDED_UNTYPED_NAMES[0]; i++) {
+        if (!he_grounded_mark(HE_GROUNDED_UNTYPED_NAMES[i], NULL))
+            return false;
+    }
+    for (size_t i = 0u; i < sizeof HE_DTT_GROUNDED_TYPES /
+                            sizeof HE_DTT_GROUNDED_TYPES[0]; i++) {
+        if (!he_grounded_mark(HE_DTT_GROUNDED_TYPES[i].name,
+                              he_parse_catalog_atom(HE_DTT_GROUNDED_TYPES[i].type)))
             return false;
     }
     for (size_t i = 0u; i < sizeof HE_GROUNDED_EXTENSION_TYPES /
@@ -576,6 +618,27 @@ uint32_t he_grounded_symbol_types(SymbolId symbol, HeGroundedTier tier,
     if (count != 0u && types)
         *types = slot->types;
     return count;
+}
+
+bool he_grounded_operation(SymbolId symbol) {
+    if (symbol == SYMBOL_ID_NONE || !he_library_tables_init())
+        return false;
+    HeGroundedTypeSlot *slot = he_grounded_slot(symbol, false);
+    return slot && slot->operation;
+}
+
+uint32_t he_dtt_grounded_symbol_types(SymbolId symbol, Atom *const **types) {
+    if (types)
+        *types = NULL;
+    if (symbol == SYMBOL_ID_NONE || !he_library_tables_init())
+        return 0u;
+    HeGroundedTypeSlot *slot = he_grounded_slot(symbol, false);
+    if (slot && slot->dtt_type) {
+        if (types)
+            *types = &slot->dtt_type;
+        return 1u;
+    }
+    return he_grounded_symbol_types(symbol, HE_GROUNDED_TIER_UPSTREAM, types);
 }
 
 static HeTypeDemand he_type_demand_after_atom(

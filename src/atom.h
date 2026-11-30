@@ -1988,6 +1988,9 @@ Atom *atom_expression_type(Arena *a);  /* Symbol "Expression" */
 Atom *atom_grounded_type(Arena *a);    /* Symbol "Grounded" */
 Atom *atom_list_type(Arena *a);        /* Symbol "List": metatype and type of a list */
 /* Metatype identity in the current symbol context, without constructing an atom. */
+/* A word Hyperon's standard library reads as a grounded operation, while
+ * HE is the active language. */
+bool atom_he_grounded_token(const Atom *atom);
 SymbolId atom_meta_type_id(const Atom *atom);
 Atom *get_meta_type(Arena *a, Atom *atom);  /* Meta-type of atom */
 bool atom_is_meta_type(Atom *type);

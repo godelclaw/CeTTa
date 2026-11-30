@@ -73,6 +73,12 @@ typedef enum {
 
 uint32_t he_grounded_symbol_types(SymbolId symbol, HeGroundedTier tier,
                                   Atom *const **types);
+/* One of upstream's grounded tokens, typed or not: Hyperon's reader builds a
+ * grounded atom for it, so its metatype is Grounded. */
+bool he_grounded_operation(SymbolId symbol);
+/* The types he-dtt gives a grounded operation's name: upstream's, but for
+ * the one the dependent-types edition changes. */
+uint32_t he_dtt_grounded_symbol_types(SymbolId symbol, Atom *const **types);
 
 /* The declarations of HE's standard library, in upstream's order, parsed by
  * he_library_tables_init.  In HE profiles they are the declarations of the

@@ -128,11 +128,13 @@ CASES = [{'name': 'one',
  {'name': 'native-registry-late-type-error',
   'source': '!(== 1 &self)\n',
   'petta': 'false\n',
-  'he': '[(Error (== 1 ModuleSpace(GroundingSpace-top)) (BadArgType 2 Number (Space atom)))]\n'},
+  'he': '[(Error (== 1 ModuleSpace(GroundingSpace-top)) (BadArgType 2 Number (Space atom)))]\n',
+  'he-compat': '[(Error (== 1 ModuleSpace(GroundingSpace-top)) (BadArgType 2 Number SpaceType))]\n'},
  {'name': 'native-registry-early-type-error',
   'source': '!(== &self 1)\n',
   'petta': 'false\n',
-  'he': '[(Error (== ModuleSpace(GroundingSpace-top) 1) (BadArgType 2 (Space atom) Number))]\n'},
+  'he': '[(Error (== ModuleSpace(GroundingSpace-top) 1) (BadArgType 2 (Space atom) Number))]\n',
+  'he-compat': '[(Error (== ModuleSpace(GroundingSpace-top) 1) (BadArgType 2 SpaceType Number))]\n'},
  {'name': 'signature-effects',
   'source': '(: f (-> Number Number))\n'
             '(: f (-> $t Number))\n'
@@ -157,7 +159,7 @@ def main():
     profiles = [(['--lang', 'petta'], 'petta'),
                 (['--lang', 'petta', '--profile', 'extended'], 'petta'),
                 (['--lang', 'he'], 'he'),
-                (['--lang', 'he', '--profile', 'he-compat'], 'he'),
+                (['--lang', 'he', '--profile', 'he-compat'], 'he-compat'),
                 (['--lang', 'he', '--profile', 'extended'], 'he')]
     observations = []
     for case in CASES:
@@ -170,7 +172,7 @@ def main():
                         CETTA_PETTA_SEARCH_MACHINE=machine,
                         CETTA_OPEN_EQUATIONS_REFERENCE=reference),
                     text=True, capture_output=True, timeout=30)
-                expected = (0, normalize(case[dialect]), '')
+                expected = (0, normalize(case.get(dialect, case[dialect.split('-')[0]])), '')
                 actual = (run.returncode, normalize(run.stdout), run.stderr)
                 observations.append(dict(case=case['name'], options=options,
                     machine=machine, reference=reference, correct=actual == expected,

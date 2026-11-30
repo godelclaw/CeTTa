@@ -160,7 +160,9 @@ static bool dtt_is_meta_type(Atom *type) {
 
 static Atom *dtt_meta_type(Arena *a, Atom *atom) {
     switch (atom->kind) {
-    case ATOM_SYMBOL: return atom_symbol_id(a, g_builtin_syms.symbol);
+    case ATOM_SYMBOL:
+        return atom_symbol_id(a, atom_he_grounded_token(atom) ? g_builtin_syms.grounded
+                                                               : g_builtin_syms.symbol);
     case ATOM_VAR: return atom_symbol_id(a, g_builtin_syms.variable);
     case ATOM_GROUNDED: return atom_symbol_id(a, g_builtin_syms.grounded);
     default: return atom_symbol_id(a, g_builtin_syms.expression);

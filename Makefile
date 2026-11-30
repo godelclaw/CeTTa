@@ -26627,7 +26627,8 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		superpose_bind:"a malformed superpose-bind list" \
 		module_names:"an illegal module name" \
 		bound_expected:"a bound expected type" \
-		equation_message:"an equation error shows the computed type"; do \
+		equation_message:"an equation error shows the computed type" \
+		grounded_numbers:"grounded arithmetic as HE-fixed answers it"; do \
 		fixture=tests/profile_he_dtt_$${case%%:*}; name=$${case#*:}; \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-dtt --lang he "$$fixture.metta" 2>&1); \
 		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \
@@ -26639,13 +26640,23 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		fi; \
 	done; \
 	for fixture in tests/profile_he_dtt_argument_errors tests/profile_he_dtt_argument_errors_first \
-		tests/profile_he_compat_number_tokens; do \
+		tests/profile_he_compat_number_tokens tests/profile_he_compat_grounded_numbers; do \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-compat --lang he "$$fixture.metta" 2>&1); \
 		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \
 			echo "PASS: he-compat $$(basename $$fixture)"; pass=$$((pass + 1)); \
 		else \
 			echo "FAIL: he-compat $$(basename $$fixture)"; \
 			diff <(cat "$$fixture.expected") <(echo "$$result") | head -10; \
+			fail=$$((fail + 1)); \
+		fi; \
+	done; \
+	for profile in he he-compat extended he-dtt; do \
+		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_grounded_metatypes.metta 2>&1); \
+		if [ "$$result" = "$$(cat tests/profile_he_grounded_metatypes.expected)" ]; then \
+			echo "PASS: $$profile reads grounded tokens as Grounded"; pass=$$((pass + 1)); \
+		else \
+			echo "FAIL: $$profile reads grounded tokens as Grounded"; \
+			diff <(cat tests/profile_he_grounded_metatypes.expected) <(echo "$$result") | head -10; \
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \

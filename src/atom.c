@@ -7671,9 +7671,25 @@ Atom *atom_expression_type(Arena *a){ return atom_symbol_id(a, g_builtin_syms.ex
 Atom *atom_grounded_type(Arena *a)  { return atom_symbol_id(a, g_builtin_syms.grounded); }
 Atom *atom_list_type(Arena *a)      { return atom_symbol_id(a, g_builtin_syms.list_type); }
 
+CettaLanguageId eval_current_language_id(void) CETTA_ATOM_OPTIONAL_IMPORT;
+
+bool he_grounded_operation(SymbolId symbol) CETTA_ATOM_OPTIONAL_IMPORT;
+
+/* In HE a word Hyperon's reader builds a grounded atom for is Grounded, not
+ * Symbol: the HE tables know upstream's grounded tokens. A word the library
+ * defines by equations, such as `if` or `let`, stays a Symbol. */
+bool atom_he_grounded_token(const Atom *atom) {
+    return atom && atom->kind == ATOM_SYMBOL && he_grounded_operation &&
+           eval_current_language_id &&
+           eval_current_language_id() == CETTA_LANGUAGE_HE &&
+           he_grounded_operation(atom_symbol_current_id(atom));
+}
+
 SymbolId atom_meta_type_id(const Atom *atom) {
     switch (atom->kind) {
-    case ATOM_SYMBOL:   return g_builtin_syms.symbol;
+    case ATOM_SYMBOL:
+        return atom_he_grounded_token(atom) ? g_builtin_syms.grounded
+                                            : g_builtin_syms.symbol;
     case ATOM_VAR:      return g_builtin_syms.variable;
     case ATOM_GROUNDED: return g_builtin_syms.grounded;
     case ATOM_EXPR:
@@ -7685,7 +7701,9 @@ SymbolId atom_meta_type_id(const Atom *atom) {
 
 Atom *get_meta_type(Arena *a, Atom *atom) {
     switch (atom->kind) {
-    case ATOM_SYMBOL:   return atom_symbol_type(a);
+    case ATOM_SYMBOL:
+        return atom_he_grounded_token(atom) ? atom_grounded_type(a)
+                                            : atom_symbol_type(a);
     case ATOM_VAR:      return atom_variable_type(a);
     case ATOM_GROUNDED: return atom_grounded_type(a);
     case ATOM_EXPR:
@@ -11322,7 +11340,12 @@ Atom *atom_deep_copy_shared(Arena *dst, Atom *src) {
 
 static _Thread_local bool g_host_display;
 
+static int cetta_format_float_he(char *buf, size_t size, double value);
+
 int cetta_format_float(char *buf, size_t size, double value) {
+    if (!g_host_display && eval_current_language_id &&
+        eval_current_language_id() == CETTA_LANGUAGE_HE)
+        return cetta_format_float_he(buf, size, value);
     if (isnan(value)) {
         return snprintf(buf, size, "NaN");
     } else if (isinf(value)) {
@@ -11588,6 +11611,73 @@ static bool petta_float_same_bits(double left, double right) {
     memcpy(&left_bits, &left, sizeof(left_bits));
     memcpy(&right_bits, &right, sizeof(right_bits));
     return left_bits == right_bits;
+}
+
+/* Hyperon prints a float as Rust's `{:?}` does: the shortest digits that
+ * read back to the same bits, in exponent form below 1e-4 and from 1e16 up
+ * (`1e16`, `9e-5`, `1.5e20`), and otherwise in decimal form with at least one
+ * fractional digit (`100.0`, `0.30000000000000004`). */
+static int cetta_format_float_he(char *buf, size_t size, double value) {
+    if (isnan(value))
+        return snprintf(buf, size, "NaN");
+    if (isinf(value))
+        return snprintf(buf, size, "%s", signbit(value) ? "-inf" : "inf");
+    if (value == 0.0)
+        return snprintf(buf, size, "%s", signbit(value) ? "-0.0" : "0.0");
+    pthread_once(&petta_output_locale_once, petta_output_locale_init);
+    locale_t previous = petta_output_locale ? uselocale(petta_output_locale) : (locale_t)0;
+    char scientific[48];
+    int length = -1;
+    for (int fractional = 0; fractional <= 16; fractional++) {
+        length = snprintf(scientific, sizeof(scientific), "%.*e", fractional, value);
+        if (length > 0 && (size_t)length < sizeof(scientific) &&
+            petta_float_same_bits(strtod(scientific, NULL), value))
+            break;
+    }
+    if (previous)
+        (void)uselocale(previous);
+    const char *exponent_text = strchr(scientific, 'e');
+    if (length <= 0 || !exponent_text)
+        return snprintf(buf, size, "%.17g", value);
+    char digits[24];
+    size_t count = 0u;
+    for (const char *cursor = scientific; cursor < exponent_text; cursor++)
+        if (*cursor >= '0' && *cursor <= '9' && count + 1u < sizeof(digits))
+            digits[count++] = *cursor;
+    while (count > 1u && digits[count - 1u] == '0')
+        count--;
+    digits[count] = '\0';
+    long exponent = strtol(exponent_text + 1, NULL, 10);
+    const char *sign = value < 0.0 ? "-" : "";
+    double magnitude = fabs(value);
+    if (magnitude < 1e-4 || magnitude >= 1e16) {
+        return count > 1u
+            ? snprintf(buf, size, "%s%c.%se%ld", sign, digits[0], digits + 1, exponent)
+            : snprintf(buf, size, "%s%ce%ld", sign, digits[0], exponent);
+    }
+    char text[64];
+    size_t at = 0u;
+    if (exponent < 0) {
+        text[at++] = '0';
+        text[at++] = '.';
+        for (long zeros = -exponent - 1; zeros > 0; zeros--)
+            text[at++] = '0';
+        for (size_t i = 0u; i < count; i++)
+            text[at++] = digits[i];
+    } else {
+        size_t whole = (size_t)exponent + 1u;
+        for (size_t i = 0u; i < whole; i++)
+            text[at++] = i < count ? digits[i] : '0';
+        text[at++] = '.';
+        if (count > whole) {
+            for (size_t i = whole; i < count; i++)
+                text[at++] = digits[i];
+        } else {
+            text[at++] = '0';
+        }
+    }
+    text[at] = '\0';
+    return snprintf(buf, size, "%s%s", sign, text);
 }
 
 int cetta_petta_number_format_float(

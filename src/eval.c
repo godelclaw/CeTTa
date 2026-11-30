@@ -10760,9 +10760,11 @@ uint32_t space_session_grounded_symbol_types(SymbolId symbol,
     if (grounded_op_is_term_order(symbol) &&
         !eval_current_builtin_allowed(symbol_bytes(g_symbols, symbol)))
         return 0u;
-    return active_language_id() == CETTA_LANGUAGE_HE
-        ? he_grounded_symbol_types(symbol, g_active_he_grounded_tier, types)
-        : 0u;
+    if (active_language_id() != CETTA_LANGUAGE_HE)
+        return 0u;
+    return eval_he_dtt_active()
+        ? he_dtt_grounded_symbol_types(symbol, types)
+        : he_grounded_symbol_types(symbol, g_active_he_grounded_tier, types);
 }
 
 static bool active_profile_uses_rust_he_compat_semantics(void) {

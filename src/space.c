@@ -17755,6 +17755,10 @@ Atom *get_grounded_type(Arena *a, Atom *atom) {
     case GV_BOOL:   return atom_symbol_literal(a, "Bool");
     case GV_STRING: return atom_symbol_literal(a, "String");
     case GV_SPACE: {
+        /* Hyperon types every space SpaceType. */
+        if (eval_current_uses_rust_he_compat_semantics &&
+            eval_current_uses_rust_he_compat_semantics())
+            return atom_symbol_literal(a, "SpaceType");
         const Space *space = (const Space *)atom->ground.ptr;
         const char *space_type = "atom";
         if (space) {
