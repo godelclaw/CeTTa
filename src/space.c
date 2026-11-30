@@ -20610,13 +20610,17 @@ static bool he_type_is_function(const Atom *type) {
         atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow);
 }
 
+typedef bool (*HeSupertypeGuard)(void *context, const HeTypings *types,
+                                 uint32_t premise, const Bindings *bindings);
+
 /* The types T of the rows (:< type T). */
-static uint32_t he_direct_supertypes(Space *s, Arena *a, Atom *type,
-                                     Atom ***out) {
+static uint32_t he_direct_supertypes(Space *s, Arena *a, const HeTypings *types,
+                                     uint32_t premise, Atom ***out,
+                                     HeSupertypeGuard guard, void *context) {
     *out = NULL;
     Atom *super = atom_var(a, "%he-supertype");
     Atom *pattern = atom_expr3(a, atom_symbol_id(a, g_builtin_syms.subtype),
-                               type, super);
+                               types->items[premise].type, super);
     BindingSet found;
     binding_set_init(&found);
     space_query_conjunction(s, a, &pattern, 1u, NULL, &found);
@@ -20624,6 +20628,8 @@ static uint32_t he_direct_supertypes(Space *s, Arena *a, Atom *type,
     if (found.len) {
         *out = cetta_malloc(sizeof(Atom *) * found.len);
         for (CettaCount i = 0u; i < found.len; i++) {
+            if (guard && !guard(context, types, premise, &found.items[i]))
+                continue;
             Atom *value = bindings_apply_if_vars(&found.items[i], a, super);
             if (value && !(value->kind == ATOM_VAR &&
                            var_id_eq(value->var_id, super->var_id)))
@@ -20666,8 +20672,9 @@ static bool he_repeats_ancestor(const HeTypings *list, uint32_t index,
 /* HE's supertype closure from `from` on, in rounds: a round adds each
  * supertype of the previous round's types unless it was known before the
  * round, or repeats one of its own ancestors up to renaming. */
-static void he_close_supertypes(Space *s, Arena *a, HeTypings *list,
-                                uint32_t from, CettaTypeInferenceBudget *budget) {
+static void he_close_supertypes_guarded(Space *s, Arena *a, HeTypings *list,
+                                        uint32_t from, CettaTypeInferenceBudget *budget,
+                                        HeSupertypeGuard guard, void *context) {
     if (list->len == from || !he_program_declares_subtypes(s))
         return;
     uint32_t round_start = from;
@@ -20680,7 +20687,7 @@ static void he_close_supertypes(Space *s, Arena *a, HeTypings *list,
             if (list->items[i].error || !type_inference_step(budget, 1))
                 continue;
             Atom **supers = NULL;
-            uint32_t n = he_direct_supertypes(s, a, list->items[i].type, &supers);
+            uint32_t n = he_direct_supertypes(s, a, list, i, &supers, guard, context);
             for (uint32_t j = 0u; j < n; j++) {
                 bool seen = false;
                 for (uint32_t k = 0u; k < known && !seen; k++)
@@ -20706,6 +20713,11 @@ static void he_close_supertypes(Space *s, Arena *a, HeTypings *list,
         if (!found_len || list->len == round_start)
             return;
     }
+}
+
+static void he_close_supertypes(Space *s, Arena *a, HeTypings *list,
+                                uint32_t from, CettaTypeInferenceBudget *budget) {
+    he_close_supertypes_guarded(s, a, list, from, budget, NULL, NULL);
 }
 
 /* The declared types of `atom` other than %Undefined%, then their

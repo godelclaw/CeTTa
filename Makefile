@@ -36080,11 +36080,13 @@ test-he-typed-rule-controls: $(BIN) tests/he/fold_inversion_sum.metta \
 	for program in fold_inversion_sum fold_inversion_product undefined_nested_formal \
 			poly_build_instances; do \
 	for lane in $(HE_PROFILE_LANES); do \
+	expected=tests/he/$$program.$${lane##* }.expected; \
+	[ -f "$$expected" ] || expected=tests/he/$$program.expected; \
 	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1" \
 			"CETTA_HE_SHARED_EXECUTION=0" "CETTA_TYPE_STAMPS=0"; do \
 		python3 tests/support/compare_answers.py --lang he \
 			--program tests/he/$$program.metta \
-			--expected tests/he/$$program.expected \
+			--expected $$expected \
 			--actual <(env $$route $(CETTA_BIN_INVOKE) --lang $$lane \
 				tests/he/$$program.metta); \
 	done; \
@@ -36103,6 +36105,19 @@ test-he-typed-rule-controls: $(BIN) tests/he/fold_inversion_sum.metta \
 	done; \
 	done; \
 	echo 'PASS: typed folds, open formals, nested %Undefined% and the rule models'"'"' controls answer as HE does, in every HE profile and on every route'
+
+.PHONY: test-he-dtt-higher-order
+SUITE_CORRECTNESS_GATES += test-he-dtt-higher-order
+test-he-dtt-higher-order: $(BIN) tests/profile_he_dtt_higher_order.metta \
+		tests/profile_he_dtt_higher_order.expected
+	@set -eu -o pipefail; \
+	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1" "CETTA_HE_CANONICAL_EXECUTION=0" \
+			"CETTA_HE_SHARED_EXECUTION=0" "CETTA_TYPE_STAMPS=0"; do \
+		env $$route $(CETTA_BIN_INVOKE) --lang he --profile he-dtt \
+			tests/profile_he_dtt_higher_order.metta | sed -E 's/#[0-9]+//g' | \
+			diff -u tests/profile_he_dtt_higher_order.expected -; \
+	done; \
+	echo 'PASS: he-dtt higher-order typing on every route'
 
 .PHONY: test-he-untyped-inference
 SUITE_CORRECTNESS_GATES += test-he-untyped-inference

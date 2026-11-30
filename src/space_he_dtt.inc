@@ -10,7 +10,7 @@
  *     type; while the interpreter checks the values it passes and returns, a
  *     free variable has no type.
  *  3. Tuples: a tuple has the tuple of its parts' types, the parts agreeing
- *     about their variables; a variable head is also read as an application.
+ *     about their variables. A tuple reading requires a non-callable head.
  *  4. Applications: a position (: $x T) binds $x to the argument as written.
  *  5. Conversion: types are compared up to deterministic evaluation of the
  *     space's equations and the pure built-ins, their variables held fixed.
@@ -25,6 +25,12 @@
 
 typedef enum { DTT_VALUE = 0, DTT_APPLICATION, DTT_ERROR } DttKind;
 
+typedef struct {
+    Bindings vars;
+    /* An arena-owned vector of types required to remain non-callable. */
+    Atom *tuple_heads;
+} DttContext;
+
 /* One typing of an atom: its type, how it was found, and the types it gives
  * the atom's variables, as bindings of their variable types. An error's
  * type is the failing function's type, and `error` is its Error atom. */
@@ -32,6 +38,7 @@ typedef struct {
     Atom *type;
     Atom *error;
     Bindings vars;
+    Atom *tuple_heads;
     DttKind kind;
 } DttTyping;
 
@@ -245,8 +252,9 @@ static void dtt_typings_free(DttTypings *list) {
     *list = (DttTypings){0};
 }
 
-static bool dtt_typings_push(DttTypings *list, Atom *type, DttKind kind,
-                             Atom *error, const Bindings *vars) {
+static bool dtt_typings_push_context(DttTypings *list, Atom *type, DttKind kind,
+                                     Atom *error, const Bindings *vars,
+                                     Atom *tuple_heads) {
     if (!type) return false;
     if (list->len == list->cap) {
         uint32_t cap = list->cap ? list->cap * 2u : 4u;
@@ -259,6 +267,7 @@ static bool dtt_typings_push(DttTypings *list, Atom *type, DttKind kind,
     typing->type = type;
     typing->kind = kind;
     typing->error = error;
+    typing->tuple_heads = tuple_heads;
     bindings_init(&typing->vars);
     if (vars && !bindings_copy(&typing->vars, vars)) {
         bindings_free(&typing->vars);
@@ -266,6 +275,11 @@ static bool dtt_typings_push(DttTypings *list, Atom *type, DttKind kind,
     }
     list->len++;
     return true;
+}
+
+static bool dtt_typings_push(DttTypings *list, Atom *type, DttKind kind,
+                             Atom *error, const Bindings *vars) {
+    return dtt_typings_push_context(list, type, kind, error, vars, NULL);
 }
 
 static bool dtt_valid(const DttTyping *typing) {
@@ -784,6 +798,48 @@ static Atom *dtt_type_normal_form(Dtt *d, Atom *type) {
 
 /* ── Contexts ──────────────────────────────────────────────────────────── */
 
+static Atom *dtt_join_tuple_heads(Arena *a, Atom *left, Atom *right) {
+    if (!left) return right;
+    if (!right) return left;
+    CettaExprLen len = left->expr.len + right->expr.len;
+    Atom **items = arena_alloc(a, sizeof(*items) * len);
+    memcpy(items, left->expr.elems, sizeof(*items) * left->expr.len);
+    memcpy(items + left->expr.len, right->expr.elems, sizeof(*items) * right->expr.len);
+    return atom_expr(a, items, len);
+}
+
+static bool dtt_tuple_head_is_data(Dtt *d, Atom *head, const Bindings *vars) {
+    Atom *type = dtt_instantiate_context_type(d->arena, head, vars);
+    return !dtt_is_func(type) &&
+        (atom_eq(type, head) || !dtt_is_func(dtt_type_normal_form(d, type)));
+}
+
+static bool dtt_check_tuple_heads(Dtt *d, Atom *heads, const Bindings *vars,
+                                  const DttHeld *held) {
+    if (!heads) return true;
+    for (CettaExprIndex i = 0u; i < heads->expr.len; i++) {
+        Atom *head = heads->expr.elems[i];
+        if (held) head = dtt_hold(d->arena, held, head);
+        if (!dtt_tuple_head_is_data(d, head, vars)) return false;
+    }
+    return true;
+}
+
+static Atom *dtt_project_tuple_heads(Arena *a, Atom *heads, const Bindings *vars) {
+    if (!heads) return NULL;
+    Atom **items = arena_alloc(a, sizeof(*items) * heads->expr.len);
+    CettaExprLen count = 0u;
+    for (CettaExprIndex i = 0u; i < heads->expr.len; i++) {
+        Atom *type = dtt_instantiate_context_type(a, heads->expr.elems[i], vars);
+        if (atom_has_vars(type)) items[count++] = type;
+    }
+    return count ? atom_expr(a, items, count) : NULL;
+}
+
+static Atom *dtt_tuple_type_error(Arena *a, Atom *atom) {
+    return dtt_error(a, atom, atom_symbol(a, "ConflictingVariableTypes"));
+}
+
 /* A binding of `var` to `value` added to *b, its values compared up to
  * conversion when they differ. */
 static bool dtt_add_conv(Dtt *d, Bindings *b, Atom *var, Atom *value) {
@@ -792,15 +848,6 @@ static bool dtt_add_conv(Dtt *d, Bindings *b, Atom *var, Atom *value) {
     if (!current || (current->kind == ATOM_VAR &&
                      var_id_eq(current->var_id, var->var_id)))
         return bindings_add_var(b, var, value);
-    Bindings trial;
-    bindings_init(&trial);
-    if (bindings_copy(&trial, b) && bindings_add_var(&trial, var, value) &&
-        !bindings_has_loop(&trial)) {
-        bindings_free(b);
-        *b = trial;
-        return true;
-    }
-    bindings_free(&trial);
     Bindings converted;
     if (!dtt_match_types_conv(d, current, value, b, &converted))
         return false;
@@ -815,17 +862,15 @@ static bool dtt_add_conv(Dtt *d, Bindings *b, Atom *var, Atom *value) {
 static bool dtt_merge(Dtt *d, const Bindings *left, const Bindings *right,
                       Bindings *out) {
     bindings_init(out);
-    if (!bindings_copy(out, left)) { bindings_free(out); return false; }
-    if (dtt_bindings_empty(right)) return true;
-    Bindings fast;
-    bindings_init(&fast);
-    if (bindings_copy(&fast, out) && bindings_try_merge(&fast, right) &&
-        !bindings_has_loop(&fast)) {
-        bindings_free(out);
-        *out = fast;
+    const Bindings *first = dtt_bindings_empty(left) ? right : left;
+    if (!bindings_copy(out, first)) { bindings_free(out); return false; }
+    if (first == right || dtt_bindings_empty(right)) {
+        if (first == right && bindings_has_loop(out)) {
+            bindings_free(out);
+            return false;
+        }
         return true;
     }
-    bindings_free(&fast);
     BindingsIterator it = {.bindings = right};
     Binding binding;
     while (bindings_iterator_next(&it, &binding)) {
@@ -1015,20 +1060,28 @@ typedef struct {
     DttTypings *out;
 } DttCheck;
 
-static bool dtt_bindings_listed(Bindings *list, uint32_t len, Bindings *b) {
+static bool dtt_same_tuple_heads(Atom *left, Atom *right) {
+    return left == right || (left && right && atom_eq(left, right));
+}
+
+static bool dtt_context_listed(DttContext *list, uint32_t len, const Bindings *b,
+                               Atom *heads) {
     for (uint32_t i = 0u; i < len; i++)
-        if (bindings_eq(&list[i], b)) return true;
+        if (dtt_same_tuple_heads(list[i].tuple_heads, heads) &&
+            bindings_eq(&list[i].vars, (Bindings *)b)) return true;
     return false;
 }
 
-static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b);
+static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
+                           Atom *heads);
 
 /* The bindings an unchecked argument passes on: the types its typings gave
  * its variables, once for each distinct way, and the current bindings when
  * a typing gave none or the argument has no valid typing. */
 static void dtt_check_unchecked(DttCheck *c, uint32_t index,
-                                const DttTypings *actual, const Bindings *b) {
-    Bindings *list = cetta_malloc(sizeof(Bindings) * (actual->len + 1u));
+                                const DttTypings *actual, const Bindings *b,
+                                Atom *heads) {
+    DttContext *list = cetta_malloc(sizeof(*list) * (actual->len + 1u));
     uint32_t len = 0u;
     bool unconstrained = true;
     for (uint32_t i = 0u; i < actual->len; i++)
@@ -1036,43 +1089,54 @@ static void dtt_check_unchecked(DttCheck *c, uint32_t index,
     for (uint32_t i = 0u; i < actual->len; i++) {
         const DttTyping *typ = &actual->items[i];
         if (!dtt_valid(typ)) continue;
-        if (dtt_bindings_empty(&typ->vars)) {
+        if (dtt_bindings_empty(&typ->vars) && !typ->tuple_heads) {
             unconstrained = true;
             continue;
         }
         Bindings merged;
         if (!dtt_merge(c->d, b, &typ->vars, &merged)) continue;
+        Atom *joined = dtt_join_tuple_heads(c->d->arena, heads, typ->tuple_heads);
         if (bindings_has_loop(&merged) ||
-            dtt_bindings_listed(list, len, &merged)) {
+            !dtt_check_tuple_heads(c->d, joined, &merged, NULL) ||
+            dtt_context_listed(list, len, &merged, joined)) {
             bindings_free(&merged);
             continue;
         }
-        list[len++] = merged;
+        list[len++] = (DttContext){ .vars = merged, .tuple_heads = joined };
     }
-    if (unconstrained) {
-        bindings_init(&list[len]);
-        if (bindings_copy(&list[len], b) &&
-            !dtt_bindings_listed(list, len, &list[len]))
+    if (unconstrained && !dtt_context_listed(list, len, b, heads)) {
+        list[len].tuple_heads = heads;
+        bindings_init(&list[len].vars);
+        if (bindings_copy(&list[len].vars, b))
             len++;
         else
-            bindings_free(&list[len]);
+            bindings_free(&list[len].vars);
     }
     for (uint32_t i = 0u; i < len; i++)
-        dtt_check_args(c, index + 1u, &list[i]);
+        dtt_check_args(c, index + 1u, &list[i].vars, list[i].tuple_heads);
     for (uint32_t i = 0u; i < len; i++)
-        bindings_free(&list[i]);
+        bindings_free(&list[i].vars);
+    if (!len)
+        dtt_typings_push(c->out, c->fn_type, DTT_ERROR,
+                         dtt_tuple_type_error(c->d->arena, c->atom), NULL);
     free(list);
 }
 
-static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b) {
+static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
+                           Atom *heads) {
     Dtt *d = c->d;
     Arena *a = d->arena;
     if (!type_inference_step(d->budget, 1)) return;
     if (index == c->count) {
+        if (!dtt_check_tuple_heads(d, heads, b, NULL)) {
+            dtt_typings_push(c->out, c->fn_type, DTT_ERROR,
+                             dtt_tuple_type_error(a, c->atom), NULL);
+            return;
+        }
         Bindings vars;
         dtt_resolved_variable_types(a, b, c->typed, &vars);
-        dtt_typings_push(c->out, dtt_apply(a, b, c->ret), DTT_APPLICATION,
-                         NULL, &vars);
+        dtt_typings_push_context(c->out, dtt_apply(a, b, c->ret), DTT_APPLICATION,
+                                 NULL, &vars, dtt_project_tuple_heads(a, heads, b));
         bindings_free(&vars);
         return;
     }
@@ -1107,12 +1171,12 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b) {
         }
     }
     if (meta_parameter) {
-        dtt_check_args(c, index + 1u, &bound);
+        dtt_check_args(c, index + 1u, &bound, heads);
         bindings_free(&bound);
         return;
     }
     if (undefined_or_meta) {
-        dtt_check_unchecked(c, index, actual, &bound);
+        dtt_check_unchecked(c, index, actual, &bound, heads);
         bindings_free(&bound);
         return;
     }
@@ -1127,9 +1191,11 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b) {
         bool ok = dtt_merge(d, &m, &typ->vars, &merged);
         bindings_free(&m);
         if (!ok) continue;
-        if (!bindings_has_loop(&merged)) {
+        Atom *joined = dtt_join_tuple_heads(a, heads, typ->tuple_heads);
+        if (!bindings_has_loop(&merged) &&
+            dtt_check_tuple_heads(d, joined, &merged, NULL)) {
             matched = true;
-            dtt_check_args(c, index + 1u, &merged);
+            dtt_check_args(c, index + 1u, &merged, joined);
         }
         bindings_free(&merged);
     }
@@ -1149,7 +1215,7 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b) {
 static void dtt_check_arg_types(Dtt *d, Atom *atom, Atom *fn_type,
                                 Atom **expected, uint32_t nexpected, Atom *ret,
                                 DttTypings *actual, const DttAtoms *typed,
-                                const Bindings *b, DttTypings *out) {
+                                const Bindings *b, Atom *heads, DttTypings *out) {
     uint32_t nargs = atom->expr.len - 1u;
     if (nargs != nexpected) {
         dtt_typings_push(out, fn_type, DTT_ERROR,
@@ -1162,7 +1228,7 @@ static void dtt_check_arg_types(Dtt *d, Atom *atom, Atom *fn_type,
                   .args = atom->expr.elems + 1u, .actual = actual,
                   .expected = expected, .count = nargs, .typed = typed,
                   .out = out};
-    dtt_check_args(&c, 0u, b);
+    dtt_check_args(&c, 0u, b, heads);
 }
 
 static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
@@ -1206,8 +1272,6 @@ static void dtt_application_types(Dtt *d, Atom *atom, DttTypings *op_funcs,
     }
     DttAtoms typed = {0};
     dtt_typed_vars(a, atom, &typed);
-    Bindings empty;
-    bindings_init(&empty);
     for (uint32_t i = 0u; i < op_funcs->len; i++) {
         DttTyping *fn = &op_funcs->items[i];
         if (!dtt_valid(fn)) {
@@ -1217,7 +1281,7 @@ static void dtt_application_types(Dtt *d, Atom *atom, DttTypings *op_funcs,
         Atom *type = fn->type;
         dtt_check_arg_types(d, atom, type, type->expr.elems + 1u,
                             type->expr.len - 2u, type->expr.elems[type->expr.len - 1u],
-                            arg_types, &typed, &empty, out);
+                            arg_types, &typed, &fn->vars, fn->tuple_heads, out);
     }
     /* A variable head may be bound to a function: ($f $x) is also the
      * application of $f, whose type is then an arrow from the arguments'
@@ -1250,11 +1314,10 @@ static void dtt_application_types(Dtt *d, Atom *atom, DttTypings *op_funcs,
             Atom *head_type = dtt_variable_type(a, op);
             if (head_type && bindings_add_var(&b, head_type, fn_type))
                 dtt_check_arg_types(d, atom, fn_type, arrow + 1u, nargs, ret,
-                                    arg_types, &typed, &b, out);
+                                    arg_types, &typed, &b, NULL, out);
             bindings_free(&b);
         }
     }
-    bindings_free(&empty);
     dtt_atoms_free(&typed);
 }
 
@@ -1262,36 +1325,87 @@ static void dtt_application_types(Dtt *d, Atom *atom, DttTypings *op_funcs,
  * *failure set to the typing which stops it. */
 static bool dtt_tuple_context(Dtt *d, Atom *atom, DttTyping **parts,
                               CettaExprLen len, Bindings *context,
-                              DttTyping *failure, bool *failed) {
+                              Atom **heads, DttTyping *failure) {
     bindings_init(context);
+    *heads = NULL;
     for (CettaExprIndex i = 0u; i < len; i++) {
         DttTyping *part = parts[i];
         if (!dtt_valid(part)) {
             *failure = *part;
-            *failed = true;
             bindings_free(context);
             return false;
         }
+        *heads = dtt_join_tuple_heads(d->arena, *heads, part->tuple_heads);
         if (dtt_bindings_empty(&part->vars)) continue;
         Bindings merged;
-        bool joined = dtt_merge(d, context, &part->vars, &merged);
-        if (joined && bindings_has_loop(&merged)) {
+        if (!dtt_merge(d, context, &part->vars, &merged)) goto conflict;
+        if (bindings_has_loop(&merged)) {
             bindings_free(&merged);
-            joined = false;
-        }
-        if (!joined) {
-            failure->type = atom_undefined_type(d->arena);
-            failure->kind = DTT_ERROR;
-            failure->error = dtt_error(d->arena, atom,
-                atom_symbol(d->arena, "ConflictingVariableTypes"));
-            *failed = true;
-            bindings_free(context);
-            return false;
+            goto conflict;
         }
         bindings_free(context);
         *context = merged;
     }
-    return true;
+    Atom *head = parts[0]->type;
+    if (!g_dtt_patterns && atom_has_vars(head))
+        *heads = dtt_join_tuple_heads(d->arena, *heads, atom_expr(d->arena, &head, 1u));
+    if (dtt_check_tuple_heads(d, *heads, context, NULL)) return true;
+conflict:
+    failure->type = atom_undefined_type(d->arena);
+    failure->kind = DTT_ERROR;
+    failure->error = dtt_tuple_type_error(d->arena, atom);
+    bindings_free(context);
+    return false;
+}
+
+typedef struct {
+    Dtt *d;
+    const DttTypings *typings;
+    uint32_t start;
+    uint32_t tuple_count;
+} DttSupertypeContext;
+
+static const DttTyping *dtt_tuple_supertype_seed(const DttSupertypeContext *c,
+                                                const HeTypings *types, uint32_t index) {
+    while (types->parents[index] != HE_TYPING_NO_PARENT)
+        index = types->parents[index];
+    return index < c->tuple_count ? &c->typings->items[c->start + index] : NULL;
+}
+
+static bool dtt_admit_supertype(void *context, const HeTypings *types,
+                                uint32_t premise, const Bindings *bindings) {
+    const DttSupertypeContext *c = context;
+    const DttTyping *seed = dtt_tuple_supertype_seed(c, types, premise);
+    return !seed || dtt_check_tuple_heads(c->d, seed->tuple_heads, bindings, NULL);
+}
+
+/* The context of an open tuple also constrains its supertypes. */
+static void dtt_expression_supertypes(Dtt *d, DttTypings *out, uint32_t start,
+                                       DttAtoms *prefix, DttAtoms *declared) {
+    HeTypings seeds = {0};
+    for (uint32_t i = 0u; i < prefix->len; i++)
+        he_typings_push(&seeds, prefix->items[i], false, HE_TYPING_NO_PARENT, NULL);
+    for (uint32_t i = 0u; i < declared->len; i++)
+        he_typings_push(&seeds, declared->items[i], false, HE_TYPING_NO_PARENT, NULL);
+    uint32_t seed_count = seeds.len;
+    DttSupertypeContext context = {d, out, start, prefix->len};
+    he_close_supertypes_guarded(d->space, d->arena, &seeds, 0u, d->budget,
+                                dtt_admit_supertype, &context);
+    for (uint32_t i = seed_count; i < seeds.len; i++) {
+        Atom *type = seeds.items[i].type;
+        const DttTyping *seed = dtt_tuple_supertype_seed(&context, &seeds, i);
+        if (seed && seed->tuple_heads) {
+            Bindings vars;
+            bindings_init(&vars);
+            Atom *heads = seed->tuple_heads;
+            if (bindings_copy(&vars, &seed->vars) && dtt_push_value(d, out, type, &vars))
+                out->items[out->len - 1u].tuple_heads = heads;
+            bindings_free(&vars);
+        } else {
+            dtt_push_value(d, out, type, NULL);
+        }
+    }
+    he_typings_free(&seeds);
 }
 
 /* Rust's ExpressionTypes: tuple typings, then declared types and their
@@ -1308,8 +1422,8 @@ static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
     for (uint32_t i = 0u; i < parts[0].len; i++) {
         DttTyping *t = &parts[0].items[i];
         dtt_head_type(d, t);
-        dtt_typings_push(dtt_is_func(t->type) ? &op_funcs : &op_values,
-                         t->type, t->kind, t->error, &t->vars);
+        dtt_typings_push_context(dtt_is_func(t->type) ? &op_funcs : &op_values,
+                                 t->type, t->kind, t->error, &t->vars, t->tuple_heads);
     }
     for (CettaExprIndex i = 1u; i < len; i++)
         dtt_iter_term_types(d, atom->expr.elems[i], &parts[i]);
@@ -1332,19 +1446,23 @@ static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
                 row[i] = &parts[i].items[index[i]];
             Bindings context;
             DttTyping stop = {0};
-            bool stopped = false;
-            if (dtt_tuple_context(d, atom, row, len, &context, &stop, &stopped)) {
+            Atom *heads;
+            if (dtt_tuple_context(d, atom, row, len, &context, &heads, &stop)) {
                 Atom **elems = arena_alloc(a, sizeof(Atom *) * len);
                 for (CettaExprIndex i = 0u; i < len; i++)
                     elems[i] = row[i]->type;
                 Atom *type = dtt_apply(a, &context, atom_expr(a, elems, len));
-                dtt_atoms_push(&prefix, type);
                 Bindings vars;
                 dtt_resolved_variable_types(a, &context, &typed, &vars);
-                dtt_push_value(d, out, type, &vars);
+                if (dtt_atoms_push(&prefix, type)) {
+                    if (dtt_push_value(d, out, type, &vars))
+                        out->items[out->len - 1u].tuple_heads = dtt_project_tuple_heads(a, heads, &context);
+                    else
+                        prefix.len--;
+                }
                 bindings_free(&vars);
                 bindings_free(&context);
-            } else if (stopped && !failed) {
+            } else if (!failed) {
                 failure = stop;
                 failed = true;
             }
@@ -1370,18 +1488,8 @@ static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
     for (uint32_t i = 0u; i < declared.len; i++)
         dtt_push_value(d, out, declared.items[i], NULL);
     /* The supertypes of the tuple typings, not seen before. */
-    if (prefix.len && he_program_declares_subtypes(d->space)) {
-        DttAtoms seeds = {0};
-        for (uint32_t i = 0u; i < prefix.len; i++)
-            dtt_atoms_push(&seeds, prefix.items[i]);
-        for (uint32_t i = 0u; i < declared.len; i++)
-            dtt_atoms_push(&seeds, declared.items[i]);
-        uint32_t seed_count = seeds.len;
-        dtt_close_supertypes(d, &seeds, seed_count - prefix.len - declared.len);
-        for (uint32_t i = seed_count; i < seeds.len; i++)
-            dtt_push_value(d, out, seeds.items[i], NULL);
-        dtt_atoms_free(&seeds);
-    }
+    if (prefix.len && he_program_declares_subtypes(d->space))
+        dtt_expression_supertypes(d, out, start, &prefix, &declared);
     dtt_atoms_free(&declared);
     dtt_atoms_free(&prefix);
     /* Applications. */
@@ -1598,15 +1706,20 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
             Atom *actual = dtt_hold(a, &held, body_type->type);
             Bindings context;
             bool merged = dtt_merge(d, &fixed, &body_context, &context);
+            bool tuple_conflict = false;
             if (merged) {
                 Bindings m;
                 if (dtt_match_types_conv(d, actual, expected, &context, &m)) {
+                    checked = dtt_check_tuple_heads(d, body_type->tuple_heads, &m, &held);
+                    tuple_conflict = !checked;
                     bindings_free(&m);
-                    checked = true;
                 }
                 bindings_free(&context);
             }
-            if (!checked) {
+            if (tuple_conflict) {
+                dtt_typings_push(&mismatches, atom_undefined_type(a), DTT_ERROR,
+                                 dtt_tuple_type_error(a, atom), NULL);
+            } else if (!checked) {
                 /* Show a variable the body uses at another type than the
                  * pattern gives it, or else the two sides' types. */
                 Atom *shown_expected = NULL, *shown = NULL;
@@ -1708,6 +1821,7 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
     uint32_t start = out->len;
     int64_t mismatch_index = 0;
     Atom *mismatch_expected = NULL, *mismatch_actual = NULL;
+    bool tuple_conflict = false;
     for (uint32_t v = 0u; v < value_types.len; v++) {
         DttTyping *value_type = &value_types.items[v];
         if (!dtt_valid(value_type)) continue;
@@ -1720,6 +1834,12 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                 ok = dtt_match_types_conv(d, pattern_type->type, value_type->type,
                                           &joined, &bound);
                 bindings_free(&joined);
+            }
+            Atom *bound_heads = dtt_join_tuple_heads(a, value_type->tuple_heads,
+                                                    pattern_type->tuple_heads);
+            if (ok && !dtt_check_tuple_heads(d, bound_heads, &bound, NULL)) {
+                bindings_free(&bound);
+                ok = false;
             }
             if (!ok) {
                 if (!mismatch_index) {
@@ -1751,18 +1871,29 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                     }
                     continue;
                 }
+                Atom *heads = dtt_join_tuple_heads(a, bound_heads, body_type->tuple_heads);
+                if (!dtt_check_tuple_heads(d, heads, &merged, NULL)) {
+                    tuple_conflict = true;
+                    bindings_free(&merged);
+                    continue;
+                }
                 Atom *type = dtt_replace_vars(a, dtt_apply(a, &merged, body_type->type),
                                               pattern_values.vars,
                                               pattern_values.values,
                                               pattern_values.len);
                 Bindings vars;
                 dtt_resolved_variable_types(a, &merged, &typed, &vars);
+                heads = dtt_project_tuple_heads(a, heads, &merged);
                 bool seen = false;
-                for (uint32_t i = start; i < out->len && !seen; i++)
-                    seen = dtt_typing_same(&out->items[i], type, DTT_APPLICATION,
-                                           NULL);
+                for (uint32_t i = start; i < out->len && !seen; i++) {
+                    DttTyping *saved = &out->items[i];
+                    seen = dtt_typing_same(saved, type, DTT_APPLICATION, NULL) &&
+                        ((!heads && !saved->tuple_heads) ||
+                         (dtt_same_tuple_heads(heads, saved->tuple_heads) &&
+                          bindings_eq(&vars, &saved->vars)));
+                }
                 if (!seen)
-                    dtt_typings_push(out, type, DTT_APPLICATION, NULL, &vars);
+                    dtt_typings_push_context(out, type, DTT_APPLICATION, NULL, &vars, heads);
                 bindings_free(&vars);
                 bindings_free(&merged);
             }
@@ -1780,6 +1911,9 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                              dtt_bad_arg_type(a, atom, mismatch_index,
                                               mismatch_expected, mismatch_actual),
                              NULL);
+        } else if (!errors && tuple_conflict) {
+            dtt_typings_push(out, atom_undefined_type(a), DTT_ERROR,
+                             dtt_tuple_type_error(a, atom), NULL);
         } else {
             for (int l = 0; l < 3; l++)
                 for (uint32_t i = 0u; i < lists[l]->len; i++)

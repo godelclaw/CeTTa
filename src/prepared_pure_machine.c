@@ -1196,6 +1196,17 @@ static bool prepared_pure_value_row_typed(const CettaPreparedPureProgram *progra
         !space_type_rows_free_below(program->space, value);
 }
 
+static bool prepared_pure_uses_scoped_types(void) {
+    return space_session_he_dtt && space_session_he_dtt();
+}
+
+static bool prepared_pure_match_types(Space *space, Arena *a, Atom *actual,
+                                       Atom *formal, Bindings *bindings) {
+    return prepared_pure_uses_scoped_types()
+        ? space_he_dtt_match_types(space, a, actual, formal, bindings)
+        : match_types(actual, formal, bindings, a);
+}
+
 static bool prepared_pure_he_value_has_type(
     CettaPreparedPureProgram *program, Arena *arena, Atom *value,
     Atom *formal) {
@@ -1206,9 +1217,11 @@ static bool prepared_pure_he_value_has_type(
      * by a row on an expression; any other value is walked. */
     if (space_type_stamps_has_type(program->space, arena, value, formal))
         return true;
-    int unifies = space_type_stamps_unifies(program->space, arena, value, formal);
-    if (unifies >= 0)
-        return unifies > 0;
+    if (!prepared_pure_uses_scoped_types()) {
+        int unifies = space_type_stamps_unifies(program->space, arena, value, formal);
+        if (unifies >= 0)
+            return unifies > 0;
+    }
     if (prepared_pure_value_row_typed(program, value))
         return false;
     Atom **types = NULL;
@@ -1217,7 +1230,8 @@ static bool prepared_pure_he_value_has_type(
     for (uint32_t i = 0u; !found && i < count; i++) {
         Bindings bindings;
         bindings_init(&bindings);
-        found = types[i] && match_types(types[i], formal, &bindings, arena);
+        found = types[i] && prepared_pure_match_types(
+            program->space, arena, types[i], formal, &bindings);
         bindings_free(&bindings);
     }
     free(types);
@@ -3760,7 +3774,8 @@ static Atom *prepared_pure_he_range_instance(
 
     /* One argument decides the instance: the store keeps it per typing
      * state. */
-    if (head->instance_formals &&
+    bool scoped = prepared_pure_uses_scoped_types();
+    if (!scoped && head->instance_formals &&
         (head->instance_formals & (head->instance_formals - 1u)) == 0u) {
         uint32_t i = (uint32_t)__builtin_ctzll(head->instance_formals);
         Atom *instance = NULL;
@@ -3783,8 +3798,8 @@ static Atom *prepared_pure_he_range_instance(
             continue;
         Atom *const *types = NULL;
         Atom **owned = NULL;
-        int count = space_type_stamps_types(program->space, scratch,
-                                            arguments[i], &types);
+        int count = scoped ? -1 : space_type_stamps_types(
+            program->space, scratch, arguments[i], &types);
         if (count < 0) {
             /* A value the store keeps no typing for may hold a node a row
              * types as an expression, which is HE's to check. */
@@ -3805,7 +3820,8 @@ static Atom *prepared_pure_he_range_instance(
                 ok = false;
                 break;
             }
-            if (types[t] && match_types(types[t], formal, &trial, scratch) &&
+            if (types[t] && prepared_pure_match_types(
+                    program->space, scratch, types[t], formal, &trial) &&
                 ++fits == 1u)
                 bindings_replace(&chosen, &trial);
             else
@@ -3829,13 +3845,13 @@ static Atom *prepared_pure_he_range_instance(
  * where its caller owed `caller`: the two unified, read on the callee's
  * side.  NULL where they do not unify, a call HE rejects before the
  * callee's body runs. */
-static Atom *prepared_pure_he_range_meet(Arena *scratch, Atom *callee,
-                                         Atom *caller) {
+static Atom *prepared_pure_he_range_meet(Space *space, Arena *scratch,
+                                         Atom *callee, Atom *caller) {
     if (callee == caller || atom_eq(callee, caller))
         return caller;
     Bindings unifier;
     bindings_init(&unifier);
-    Atom *met = match_types(callee, caller, &unifier, scratch)
+    Atom *met = prepared_pure_match_types(space, scratch, callee, caller, &unifier)
         ? bindings_apply_if_vars(&unifier, scratch, callee) : NULL;
     bindings_free(&unifier);
     return met;
@@ -10333,8 +10349,8 @@ static bool prepared_pure_operands_share_type(
         for (uint32_t j = 0u; !compatible && j < right_count; j++) {
             Bindings type_bindings;
             bindings_init(&type_bindings);
-            compatible = match_types(
-                right_types[j], left_types[i], &type_bindings, arena);
+            compatible = prepared_pure_match_types(program->space, arena,
+                right_types[j], left_types[i], &type_bindings);
             bindings_free(&type_bindings);
         }
     }
@@ -13747,8 +13763,8 @@ static Atom *prepared_pure_static_type_any(
             return NULL;
         Bindings unifier;
         bindings_init(&unifier);
-        Atom *result = match_types(type->expr.elems[type->expr.len - 1u],
-                                   formal, &unifier, scratch)
+        Atom *result = prepared_pure_match_types(program->space, scratch,
+            type->expr.elems[type->expr.len - 1u], formal, &unifier)
             ? bindings_apply_if_vars(&unifier, scratch, type->expr.elems[field])
             : NULL;
         bindings_free(&unifier);
@@ -13793,7 +13809,8 @@ static Atom *prepared_pure_static_type_any(
             /* A child's type with variables would share them with the
              * declaration's; only closed ones are read. */
             ok = child && !atom_has_vars(child) &&
-                match_types(child, type->expr.elems[i], &unifier, scratch);
+                prepared_pure_match_types(program->space, scratch,
+                    child, type->expr.elems[i], &unifier);
         }
         Atom *result = ok ? bindings_apply_if_vars(&unifier, scratch,
             type->expr.elems[type->expr.len - 1u]) : NULL;
@@ -13927,8 +13944,8 @@ static void prepared_pure_static_build_types(
             Atom *member = cetta_instantiate_frame_syntax(
                 scratch, child->types[rest % child->count]);
             rest /= child->count;
-            ok = member && match_types(member, fresh->expr.elems[i],
-                                       &unifier, scratch);
+            ok = member && prepared_pure_match_types(program->space, scratch,
+                member, fresh->expr.elems[i], &unifier);
         }
         if (ok)
             prepared_pure_type_set_add(scratch, out,
@@ -14039,9 +14056,9 @@ static void prepared_pure_static_types(const PreparedPureCodeLowering *lowering,
             bindings_init(&unifier);
             /* A value of a typing the constructor's range does not meet does
              * not match the pattern: it reaches no field. */
-            if (fresh && member && match_types(
+            if (fresh && member && prepared_pure_match_types(program->space, scratch,
                     fresh->expr.elems[fresh->expr.len - 1u], member,
-                    &unifier, scratch))
+                    &unifier))
                 prepared_pure_type_set_add(scratch, out,
                     bindings_apply_if_vars(&unifier, scratch,
                                            fresh->expr.elems[field]));
@@ -14663,7 +14680,7 @@ static uint8_t prepared_pure_discharged_arguments(
             Atom *read = atom_has_vars(formal)
                 ? cetta_instantiate_frame_syntax(&scratch, formal) : formal;
             fits = member && read && (atom_eq(member, read) ||
-                              match_types(member, read, &unifier, &scratch));
+                prepared_pure_match_types(program->space, &scratch, member, read, &unifier));
             bindings_free(&unifier);
         }
         if (fits)
@@ -16036,8 +16053,8 @@ static void prepared_pure_recognize_fold(CettaPreparedPureProgram *program,
             atom_symbol_id(&scratch, cons), (size_t)cons_len);
         Bindings unifier;
         bindings_init(&unifier);
-        bool inverts = type && match_types(type->expr.elems[type->expr.len - 1u],
-                                           formal, &unifier, &scratch);
+        bool inverts = type && prepared_pure_match_types(program->space, &scratch,
+            type->expr.elems[type->expr.len - 1u], formal, &unifier);
         Atom *field = inverts
             ? bindings_apply_if_vars(&unifier, &scratch, type->expr.elems[rest])
             : NULL;
@@ -20908,7 +20925,7 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
                     expected = frame->expected;
                 } else if (tail && frame->expected && expected != frame->expected) {
                     scratched = true;
-                    expected = prepared_pure_he_range_meet(
+                    expected = prepared_pure_he_range_meet(program->space,
                         &program->witness_scratch, expected, frame->expected);
                     if (!expected) {
                         arena_reset(&program->witness_scratch,

@@ -32419,27 +32419,31 @@ static bool he_type_eval_accepted(void *context, Atom *codomain,
     return !eval_unwinding();
 }
 
-/* he-dtt's refinement: types which do not unify as written are compared in
- * normal form, their bindings so far applied. */
+/* Use the same scoped conversion as the type checker for HE's dependent
+ * arrows. The generic refiner treats a telescope binder as a logic variable. */
 static _Thread_local Space *g_he_dtt_refine_space;
 
 static bool he_dtt_refine(Atom *actual, Atom *expected, BindingsBuilder *bb,
                           Arena *a) {
-    uint32_t mark = bindings_builder_save(bb);
-    if (he_type_refine_builder(actual, expected, bb, a)) return true;
-    bindings_builder_rollback(bb, mark);
+    if (!actual || !expected) return false;
+    if (atom_is_symbol_id(actual, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
+        (actual->kind == ATOM_SYMBOL && expected->kind == ATOM_SYMBOL &&
+         atom_symbols_equal(actual, expected)))
+        return true;
     Space *s = g_he_dtt_refine_space;
-    if (!s || space_he_dtt_converting()) return false;
-    const Bindings *b = bindings_builder_bindings(bb);
-    Atom *left = bindings_apply_if_vars(b, a, actual);
-    Atom *right = bindings_apply_if_vars(b, a, expected);
-    Atom *left_normal = space_he_dtt_normal_form(s, a, left);
-    Atom *right_normal = space_he_dtt_normal_form(s, a, right);
-    if (left_normal == left && right_normal == right) return false;
-    mark = bindings_builder_save(bb);
-    if (he_type_refine_builder(left_normal, right_normal, bb, a)) return true;
-    bindings_builder_rollback(bb, mark);
-    return false;
+    if (!s) return false;
+    Bindings refinements;
+    bindings_init(&refinements);
+    bool matched = bindings_copy(&refinements, bindings_builder_bindings(bb)) &&
+        space_he_dtt_match_types(s, a, actual, expected, &refinements);
+    if (matched) {
+        uint32_t mark = bindings_builder_save(bb);
+        matched = bindings_builder_try_merge(bb, &refinements);
+        if (!matched) bindings_builder_rollback(bb, mark);
+    }
+    bindings_free(&refinements);
+    return matched;
 }
 
 static bool check_function_applicable(
