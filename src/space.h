@@ -565,6 +565,38 @@ bool space_he_dtt_active(void);
 uint32_t space_he_dtt_valid_types(Space *s, Arena *a, Atom *atom,
                                   Atom ***out_types, bool own_rows,
                                   struct CettaTypeInferenceBudget *budget);
+/* HE-fixed's bound on subtype derivations (max-type-depth), 0 for none, and
+ * the errors with which it left the last interpreter query unfinished. */
+extern _Thread_local uint32_t g_space_he_dtt_type_depth;
+extern _Thread_local uint32_t g_space_he_dtt_unfinished_len;
+extern _Thread_local bool g_space_he_dtt_applications;
+static inline uint32_t space_he_dtt_type_depth(void) {
+    return g_space_he_dtt_type_depth;
+}
+uint32_t space_he_dtt_set_type_depth(uint32_t depth);
+/* The bound HE's lazy checks first search with when the program sets none,
+ * and the most an analysis of CeTTa's own searches. */
+#define SPACE_HE_DTT_SEARCH_BOUND 64u
+/* A query made as one of HE's own eager steps takes the program's bound as
+ * it is, none included. Returns the previous setting. */
+bool space_he_dtt_set_exact(bool exact);
+static inline void space_he_dtt_unfinished_reset(void) {
+    g_space_he_dtt_unfinished_len = 0u;
+}
+static inline bool space_he_dtt_unfinished_pending(void) {
+    return g_space_he_dtt_unfinished_len != 0u;
+}
+/* The application view of an expression value's types, for its cast. */
+bool space_he_dtt_set_applications(bool on);
+static inline bool space_he_dtt_applications_active(void) {
+    return g_space_he_dtt_applications;
+}
+uint32_t space_he_dtt_unfinished(Arena *a, Atom ***errors);
+bool space_he_dtt_is_unfinished_error(Atom *error);
+/* The errors of a query typed by HE's runner, none when it has a valid
+ * typing: only the unfinished errors when its search was left unfinished. */
+uint32_t space_he_dtt_query_errors(Space *s, Arena *a, Atom *atom,
+                                   Atom ***errors);
 uint32_t space_he_dtt_get_types(Space *s, Arena *a, Atom *atom,
                                 Atom ***out_types);
 uint32_t space_he_dtt_check_added(Space *s, Arena *a, Atom *atom,

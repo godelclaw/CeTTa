@@ -2631,7 +2631,19 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             he_canonical_pop();
             return;
         }
-        frame->type_count = eval_he_call_head_types(frame->space, a, op, &frame->types);
+        Atom **unfinished = NULL;
+        uint32_t unfinished_count = 0u;
+        frame->type_count = eval_he_call_head_types(frame->space, a, op, &frame->types,
+                                                    &unfinished, &unfinished_count);
+        /* HE-fixed answers a call whose head's type search the bound left
+         * unfinished by the errors that stopped it. */
+        if (unfinished_count) {
+            for (uint32_t i = 0u; i < unfinished_count; i++)
+                ai_publish_error(a, frame->target,
+                    ai_type_diagnostic(a, unfinished[i]), &frame->env);
+            he_canonical_pop();
+            return;
+        }
         /* Curried arrows: an over-application `(f a1 .. ak)` is the call
          * `((f a1 .. an) an+1 .. ak)`, n the largest arity whose result
          * arrow takes the rest; a partial application reads its types
@@ -2712,6 +2724,7 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             applicability_errors_free(&errors);
         }
         if (!frame->selected && frame->has_functions) {
+            he_dtt_keep_unfinished_errors(&all_errors);
             if (!frame->has_non_functions || eval_type_check_auto_enabled())
                 for (uint32_t i = 0u; i < all_errors.len; i++)
                     ai_publish_error(a, frame->target,

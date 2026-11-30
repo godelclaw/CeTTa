@@ -3218,6 +3218,13 @@ static CettaEvalSession *active_eval_session(void) {
     return fallback_eval_session();
 }
 
+/* Whether the session runs he-dtt: its base profile, which only HE has. A
+ * test on the evaluator's hot paths. */
+static inline bool eval_he_dtt_active(void) {
+    return g_active_base_profile &&
+        g_active_base_profile->id == CETTA_PROFILE_HE_DTT;
+}
+
 static bool eval_failure_values(void) {
     return g_ai_failure_values;
 }
@@ -4123,12 +4130,37 @@ bool space_session_curried_arrows(void) {
     return he_curried_arrows_enabled();
 }
 
+/* he-dtt: HE-fixed's bound on subtype derivations (max-type-depth), read
+ * once as an evaluation or a runner check starts, as HE-fixed reads it:
+ * 0, no bound, unless the program set one. Returns the bound it replaces,
+ * for he_dtt_type_depth_leave. */
+#define HE_DTT_DEPTH_KEPT UINT32_MAX
+
+static uint32_t he_dtt_type_depth_enter(void) {
+    if (!eval_he_dtt_active())
+        return HE_DTT_DEPTH_KEPT;
+    uint32_t depth = 0u;
+    const CettaEvalOptionEntry *option = active_eval_option("max-type-depth");
+    if (option && option->kind == CETTA_EVAL_OPTION_VALUE_INT &&
+        option->int_value > 0)
+        depth = option->int_value >= (int64_t)UINT32_MAX
+            ? UINT32_MAX - 1u : (uint32_t)option->int_value;
+    return space_he_dtt_set_type_depth(depth);
+}
+
+static void he_dtt_type_depth_leave(uint32_t *previous) {
+    if (*previous != HE_DTT_DEPTH_KEPT)
+        space_he_dtt_set_type_depth(*previous);
+}
+
 /* he-dtt under automatic type checking: the errors of a form added to the
  * program, which HE's runner reports in its place, none when it is typed. */
 uint32_t eval_he_dtt_added_errors(Space *s, Arena *a, Atom *form,
                                   ResultSet *errors) {
-    if (!space_session_he_dtt() || !eval_type_check_auto_enabled() || !form)
+    if (!eval_he_dtt_active() || !eval_type_check_auto_enabled() || !form)
         return 0u;
+    __attribute__((cleanup(he_dtt_type_depth_leave)))
+    uint32_t depth = he_dtt_type_depth_enter();
     Atom **found = NULL;
     uint32_t count = space_he_dtt_check_added(s, a, form, &found);
     for (uint32_t i = 0u; i < count; i++)
@@ -4137,11 +4169,26 @@ uint32_t eval_he_dtt_added_errors(Space *s, Arena *a, Atom *form,
     return count;
 }
 
+/* he-dtt under automatic type checking: HE's runner types a query before
+ * it runs it, and answers a query with no valid typing by its errors. */
+uint32_t eval_he_dtt_query_errors(Space *s, Arena *a, Atom *query,
+                                  ResultSet *errors) {
+    if (!eval_he_dtt_active() || !eval_type_check_auto_enabled() || !query)
+        return 0u;
+    __attribute__((cleanup(he_dtt_type_depth_leave)))
+    uint32_t depth = he_dtt_type_depth_enter();
+    Atom **found = NULL;
+    uint32_t count = space_he_dtt_query_errors(s, a, query, &found);
+    for (uint32_t i = 0u; i < count; i++)
+        result_set_add(errors, found[i]);
+    free(found);
+    return count;
+}
+
 bool space_session_he_dtt(void) {
+    if (!eval_he_dtt_active()) return false;
     const CettaEvalSession *session = active_eval_session();
-    return session && session->language_id == CETTA_LANGUAGE_HE &&
-        g_active_base_profile &&
-        g_active_base_profile->id == CETTA_PROFILE_HE_DTT;
+    return session && session->language_id == CETTA_LANGUAGE_HE;
 }
 
 /* The interpreter steps a type may take to reach its normal form. */
@@ -8965,6 +9012,13 @@ static void outcome_set_clear(OutcomeSet *os) {
     for (CettaCount i = 0; i < os->len; i++)
         outcome_free_fields(&os->items[i]);
     os->len = 0u;
+}
+
+static void outcome_set_truncate(OutcomeSet *os, CettaCount len) {
+    if (!os) return;
+    for (CettaCount i = len; i < os->len; i++)
+        outcome_free_fields(&os->items[i]);
+    if (len < os->len) os->len = len;
 }
 
 static bool ai_outcome_raised(const Outcome *outcome) {
@@ -29195,6 +29249,9 @@ typedef struct {
     CettaLanguageId language_id;
     uint32_t profile_id;
     bool dependent_telescope_enabled;
+    /* he-dtt's bound on subtype derivations: types found under one bound
+     * are not those of another. */
+    uint32_t type_depth;
     uint32_t atom_hash;
     uint32_t hash;
 } ProfiledTypeCacheKey;
@@ -29449,6 +29506,9 @@ static bool profiled_type_cache_make_key(Space *s, Atom *atom,
     h = profiled_type_cache_mix_u32(h, session ? (uint32_t)session->language_id : 0u);
     h = profiled_type_cache_mix_u32(h, profile_id);
     h = profiled_type_cache_mix_u32(h, dependent_telescope_enabled ? 1u : 0u);
+    uint32_t type_depth = space_he_dtt_type_depth();
+    if (type_depth)
+        h = profiled_type_cache_mix_u32(h, type_depth);
     h = profiled_type_cache_mix_u32(h, atom_h);
     *out = (ProfiledTypeCacheKey){
         .space = s,
@@ -29458,6 +29518,7 @@ static bool profiled_type_cache_make_key(Space *s, Atom *atom,
         .language_id = session ? session->language_id : CETTA_LANGUAGE_HE,
         .profile_id = profile_id,
         .dependent_telescope_enabled = dependent_telescope_enabled,
+        .type_depth = type_depth,
         .atom_hash = atom_h,
         .hash = h,
     };
@@ -29473,6 +29534,7 @@ static bool profiled_type_cache_key_matches(const ProfiledTypeCacheKey *lhs,
            lhs->language_id == rhs->language_id &&
            lhs->profile_id == rhs->profile_id &&
            lhs->dependent_telescope_enabled == rhs->dependent_telescope_enabled &&
+           lhs->type_depth == rhs->type_depth &&
            lhs->atom_hash == rhs->atom_hash &&
            lhs->hash == rhs->hash;
 }
@@ -30320,6 +30382,9 @@ uint32_t eval_get_atom_types_profiled(Space *s, Arena *a, Atom *atom,
             a, atom, &key, out_types, &cached_count)) {
         cetta_runtime_stats_inc(
             CETTA_RUNTIME_COUNTER_HE_PROFILED_TYPE_CACHE_HIT);
+        /* A cached answer is a finished enumeration (he-dtt never keeps an
+         * unfinished one): it leaves no unfinished errors to report. */
+        space_he_dtt_unfinished_reset();
         return cached_count;
     }
     if (cacheable) {
@@ -30331,7 +30396,8 @@ uint32_t eval_get_atom_types_profiled(Space *s, Arena *a, Atom *atom,
                                                            out_types);
     /* Once the stamp store holds the atom, the cache keeps no copy of the
      * whole value. */
-    if (cacheable && !space_type_stamps_hold(s, atom))
+    if (cacheable && !space_type_stamps_hold(s, atom) &&
+        !(eval_he_dtt_active() && space_he_dtt_unfinished_pending()))
         profiled_type_cache_store_key(s, atom, &key, *out_types, count);
     return count;
 }
@@ -31132,6 +31198,13 @@ uint32_t eval_get_atom_types_profiled_transient(
     return eval_get_atom_types_profiled_uncached(s, a, atom, out_types);
 }
 
+/* he-dtt: whether the type query just made was left unfinished by the bound
+ * on derivations. An analysis that needs all of an atom's types declines
+ * then, and leaves the atom to the canonical evaluation. */
+static bool he_dtt_types_unfinished(void) {
+    return eval_he_dtt_active() && space_he_dtt_unfinished_pending();
+}
+
 bool eval_symbol_type_undefined(Space *s, Atom *atom) {
     if (!s || !atom || atom->kind != ATOM_SYMBOL ||
         atom_is_registry_token(atom) ||
@@ -31331,21 +31404,62 @@ static bool he_dtt_conversion_stops(SymbolId head_id) {
 }
 
 /* he-dtt: a call's head types, found with free variables untyped, each a
- * function type when it converts to one. */
+ * function type when it converts to one. When the bound on derivations
+ * left their enumeration unfinished, HE-fixed answers the call by the
+ * errors that stopped it, which *unfinished receives instead. */
 static uint32_t he_dtt_head_types(Space *s, Arena *a, Atom *op,
-                                  Atom ***types) {
+                                  Atom ***types, Atom ***unfinished,
+                                  uint32_t *unfinished_count) {
     bool values = space_he_dtt_value_typing(true);
+    bool exact = space_he_dtt_set_exact(true);
+    space_he_dtt_unfinished_reset();
     uint32_t count = eval_get_atom_types_profiled(s, a, op, types);
+    *unfinished_count = space_he_dtt_unfinished(a, unfinished);
+    space_he_dtt_set_exact(exact);
     space_he_dtt_value_typing(values);
+    if (*unfinished_count) {
+        free(*types);
+        *types = NULL;
+        return 0u;
+    }
     for (uint32_t i = 0u; i < count; i++)
         (*types)[i] = space_he_dtt_head_type(s, a, (*types)[i]);
     return count;
 }
 
 static uint32_t eval_he_call_head_types(Space *s, Arena *a, Atom *op,
-                                        Atom ***types) {
-    return space_session_he_dtt() ? he_dtt_head_types(s, a, op, types)
+                                        Atom ***types, Atom ***unfinished,
+                                        uint32_t *unfinished_count) {
+    *unfinished = NULL;
+    *unfinished_count = 0u;
+    return eval_he_dtt_active()
+        ? he_dtt_head_types(s, a, op, types, unfinished, unfinished_count)
         : eval_get_atom_types_profiled(s, a, op, types);
+}
+
+/* With no bound on subtype derivations, HE-fixed's checks enumerate types
+ * lazily and stop at the first match. CeTTa enumerates eagerly, so a check
+ * searches with a bound and doubles it while an unfinished enumeration
+ * could still hold the answer; an ordinary family finishes in one pass. */
+#define HE_DTT_SEARCH_DEEPENING SPACE_HE_DTT_SEARCH_BOUND
+
+static uint32_t he_dtt_search_deeper(uint32_t bound) {
+    return bound >= UINT32_MAX / 2u ? UINT32_MAX - 1u : bound * 2u;
+}
+
+/* HE-fixed: when some type search of a rejected call was left unfinished,
+ * the call answers only the errors that stopped those searches. */
+static void he_dtt_keep_unfinished_errors(HeTypeErrors *errors) {
+    if (!eval_he_dtt_active()) return;
+    bool unfinished = false;
+    for (uint32_t i = 0u; i < errors->len && !unfinished; i++)
+        unfinished = space_he_dtt_is_unfinished_error(errors->items[i]);
+    if (!unfinished) return;
+    uint32_t kept = 0u;
+    for (uint32_t i = 0u; i < errors->len; i++)
+        if (space_he_dtt_is_unfinished_error(errors->items[i]))
+            errors->items[kept++] = errors->items[i];
+    errors->len = kept;
 }
 
 /* he-dtt's type cast: %Undefined% and Atom accept any type, other types
@@ -31362,23 +31476,92 @@ static bool he_dtt_type_cast_match(Space *s, Arena *a, Atom *actual,
 
 /* False means there was no inferred type: an inert shortcut must defer
  * to interpretation rather than certify an unchanged result. */
-static bool type_cast_outcomes(Space *s, Arena *a, Atom *atom,
-                               Atom *expectedType, const Bindings *prefix,
-                               OutcomeSet *outcomes) {
+/* he-dtt's value check. HE's dependent typing checks a value with its free
+ * variables untyped, and compares its types up to conversion. Its
+ * enumeration is lazy: the first matching type answers, and an enumeration
+ * the bound leaves unfinished answers by its error once its types are
+ * exhausted. HE checks an expression value by interpreting it, through its
+ * head's function types, so only its application typings are candidates;
+ * that view of its types is never cached. */
+static __attribute__((noinline)) bool he_dtt_type_cast_outcomes(
+    Space *s, Arena *a, Atom *atom, Atom *expectedType, const Bindings *prefix,
+    OutcomeSet *outcomes) {
     __attribute__((cleanup(eval_gc_root_frame_leave)))
     EvalGcRootFrame type_cast_root = {0};
     eval_gc_root_frame_enter_type_cast_continuation(
         &type_cast_root, &atom, &expectedType);
     Atom **types;
-    /* HE's dependent typing checks a value with its free variables untyped,
-     * and compares its types up to conversion. */
-    bool dtt = space_session_he_dtt();
-    bool values = dtt ? space_he_dtt_value_typing(true) : false;
+    bool any_type = atom_is_meta_type(expectedType) ||
+        atom_is_symbol_id(expectedType, g_builtin_syms.undefined_type);
+    bool expression = atom->kind == ATOM_EXPR && atom->expr.len != 0u;
+    uint32_t bound_set = space_he_dtt_type_depth();
+    uint32_t bound = bound_set ? bound_set : HE_DTT_SEARCH_DEEPENING;
+    for (;;) {
+        uint32_t depth = space_he_dtt_set_type_depth(bound);
+        bool values = space_he_dtt_value_typing(true);
+        bool view = expression ? space_he_dtt_set_applications(true) : false;
+        space_he_dtt_unfinished_reset();
+        uint32_t ntypes = !any_type && prime_runtime_classifier_changed(s)
+            ? prime_runtime_classify(s, a, atom, &types)
+            : expression ? eval_get_atom_types_profiled_uncached(s, a, atom, &types)
+            : eval_get_atom_types_profiled(s, a, atom, &types);
+        if (expression) space_he_dtt_set_applications(view);
+        space_he_dtt_value_typing(values);
+        space_he_dtt_set_type_depth(depth);
+        Atom **unfinished = NULL;
+        uint32_t unfinished_count = space_he_dtt_unfinished(a, &unfinished);
+        for (uint32_t i = 0; i < ntypes; i++) {
+            Bindings mb;
+            bindings_init(&mb);
+            if (prefix && !bindings_copy(&mb, prefix)) {
+                bindings_free(&mb);
+                free(types);
+                eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
+                return true;
+            }
+            if (he_dtt_type_cast_match(s, a, types[i], expectedType, &mb)) {
+                outcome_set_add(outcomes, atom, &mb);
+                bindings_free(&mb);
+                free(types);
+                return true;
+            }
+            bindings_free(&mb);
+        }
+        if (unfinished_count) {
+            free(types);
+            if (!bound_set) {
+                bound = he_dtt_search_deeper(bound);
+                continue;
+            }
+            ai_publish_prefixed_error(a, outcomes, ai_type_diagnostic(a, unfinished[0]),
+                                      prefix, NULL, true);
+            return true;
+        }
+        for (uint32_t i = 0; i < ntypes; i++) {
+            Atom *reason = atom_expr3(a, atom_symbol(a, "BadType"),
+                                      expectedType, types[i]);
+            ai_publish_prefixed_error(a, outcomes,
+                ai_type_diagnostic(a, atom_error(a, atom, reason)), prefix, NULL, true);
+        }
+        free(types);
+        return ntypes != 0u;
+    }
+}
+
+static bool type_cast_outcomes(Space *s, Arena *a, Atom *atom,
+                               Atom *expectedType, const Bindings *prefix,
+                               OutcomeSet *outcomes) {
+    if (eval_he_dtt_active())
+        return he_dtt_type_cast_outcomes(s, a, atom, expectedType, prefix, outcomes);
+    __attribute__((cleanup(eval_gc_root_frame_leave)))
+    EvalGcRootFrame type_cast_root = {0};
+    eval_gc_root_frame_enter_type_cast_continuation(
+        &type_cast_root, &atom, &expectedType);
+    Atom **types;
     uint32_t ntypes = atom_is_meta_type(expectedType) ||
         atom_is_symbol_id(expectedType, g_builtin_syms.undefined_type)
         ? eval_get_atom_types_profiled(s, a, atom, &types)
         : prime_runtime_classify(s, a, atom, &types);
-    if (dtt) space_he_dtt_value_typing(values);
     /* Try each type — return on FIRST match (early return per spec) */
     for (uint32_t i = 0; i < ntypes; i++) {
         Bindings mb;
@@ -31389,8 +31572,7 @@ static bool type_cast_outcomes(Space *s, Arena *a, Atom *atom,
             eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
             return true;
         }
-        if ((dtt ? he_dtt_type_cast_match(s, a, types[i], expectedType, &mb)
-                 : eval_type_refine(types[i], expectedType, &mb, a)) ||
+        if (eval_type_refine(types[i], expectedType, &mb, a) ||
             (eval_current_language_id() == CETTA_LANGUAGE_PRIME &&
              prime_runtime_type_fits(s, a, types[i], expectedType))) {
             outcome_set_add(outcomes, atom, &mb);
@@ -32193,6 +32375,10 @@ typedef struct {
     Atom *call;
     Atom *type;
     bool defer_arguments;
+    /* he-dtt: the errors that left the last inferred enumeration unfinished. */
+    bool dtt;
+    Atom **unfinished;
+    uint32_t unfinished_count;
 } HeTypeEvalApplication;
 
 static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) {
@@ -32201,10 +32387,25 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
      * computing operand must run before its value can be type-rejected;
      * otherwise an ErrorType inference hides that operand's own failure. */
     if (application->defer_arguments) {
+        application->unfinished_count = 0u;
         *types = NULL;
         return 0u;
     }
-    return prime_runtime_classify(application->space, application->arena, subject, types);
+    if (!application->dtt)
+        return prime_runtime_classify(application->space, application->arena,
+                                      subject, types);
+    space_he_dtt_unfinished_reset();
+    uint32_t count = prime_runtime_classify(application->space, application->arena,
+                                            subject, types);
+    application->unfinished_count =
+        space_he_dtt_unfinished(application->arena, &application->unfinished);
+    return count;
+}
+
+static uint32_t he_type_eval_unfinished(void *context, Atom ***errors) {
+    HeTypeEvalApplication *application = context;
+    *errors = application->unfinished;
+    return application->unfinished_count;
 }
 
 static bool he_type_mentions_undefined(Atom *type) {
@@ -32289,6 +32490,7 @@ static uint32_t he_type_eval_infer_resolved(void *context, Atom *subject,
                                             Atom ***types) {
     HeTypeEvalApplication *application = context;
     if (application->defer_arguments) {
+        application->unfinished_count = 0u;
         *types = NULL;
         return 0u;
     }
@@ -32297,12 +32499,20 @@ static uint32_t he_type_eval_infer_resolved(void *context, Atom *subject,
         ? he_type_exact_outer(application->space, application->arena, subject)
         : NULL;
     if (exact) {
+        application->unfinished_count = 0u;
         *types = cetta_malloc(sizeof(Atom *));
         (*types)[0] = exact;
         return 1u;
     }
-    return eval_get_atom_types_profiled(application->space, application->arena,
-                                         subject, types);
+    if (!application->dtt)
+        return eval_get_atom_types_profiled(application->space,
+                                            application->arena, subject, types);
+    space_he_dtt_unfinished_reset();
+    uint32_t count = eval_get_atom_types_profiled(application->space,
+                                                  application->arena, subject, types);
+    application->unfinished_count =
+        space_he_dtt_unfinished(application->arena, &application->unfinished);
+    return count;
 }
 
 /* Curried arrows: an argument's arrow type refines a parameter's arrow
@@ -32493,6 +32703,11 @@ static bool check_function_applicable(
     }
     CettaLanguageId language = eval_current_language_id();
     bool dependent = eval_dependent_telescope_enabled();
+    /* HE's dependent typing checks a call's values with their free
+     * variables untyped. */
+    bool dtt = language == CETTA_LANGUAGE_HE && eval_he_dtt_active();
+    application.dtt = dtt;
+    bool unfinished_first = false;
     HeTypeApplicationServices services = {
         .context = &application,
         .infer = language == CETTA_LANGUAGE_HE && !dependent &&
@@ -32514,7 +32729,10 @@ static bool check_function_applicable(
         .equivalent = language == CETTA_LANGUAGE_PRIME
             ? prime_type_eval_equivalent : NULL,
         .accepted = accepted ? he_type_eval_accepted : NULL,
+        .unfinished = dtt ? he_type_eval_unfinished : NULL,
+        .unfinished_first = dtt ? &unfinished_first : NULL,
         .first_applicable = language == CETTA_LANGUAGE_HE,
+        .depth_first_errors = language == CETTA_LANGUAGE_HE,
         .infer_after_metatype_mismatch = language == CETTA_LANGUAGE_HE ||
             prime_runtime_classifier_changed(s),
         .metatype_by_declared_type = language == CETTA_LANGUAGE_PRIME,
@@ -32528,19 +32746,36 @@ static bool check_function_applicable(
         eval_gc_external_owner_enter();
     uint32_t errors_before = errors->len;
     uint32_t returns_before = applicable_returns ? applicable_returns->len : 0u;
-    /* HE's dependent typing checks a call's values with their free
-     * variables untyped. */
-    bool dtt = language == CETTA_LANGUAGE_HE && space_session_he_dtt();
-    Space *refine_space = g_he_dtt_refine_space;
-    bool values = false;
-    if (dtt) {
+    HeTypeApplicability result;
+    if (!dtt) {
+        result = he_type_call_applicable(
+            a, expr, funcType, expectedType, dependent,
+            &services, errors, applicable_returns);
+    } else {
+        CettaCount accepted_before = accepted ? accepted->len : 0u;
+        Space *refine_space = g_he_dtt_refine_space;
         g_he_dtt_refine_space = s;
-        values = space_he_dtt_value_typing(true);
-    }
-    HeTypeApplicability result = he_type_call_applicable(
-        a, expr, funcType, expectedType, dependent,
-        &services, errors, applicable_returns);
-    if (dtt) {
+        bool values = space_he_dtt_value_typing(true);
+        /* HE-fixed's search is lazy and depth first: its verdict is the
+         * first applicable path. Without a bound, a pass that met an
+         * unfinished enumeration before deciding searches again deeper. */
+        uint32_t bound_set = space_he_dtt_type_depth();
+        uint32_t bound = bound_set ? bound_set : HE_DTT_SEARCH_DEEPENING;
+        for (;;) {
+            uint32_t depth = space_he_dtt_set_type_depth(bound);
+            result = he_type_call_applicable(
+                a, expr, funcType, expectedType, dependent,
+                &services, errors, applicable_returns);
+            space_he_dtt_set_type_depth(depth);
+            if (bound_set || !unfinished_first ||
+                result == HE_TYPE_APPLICATION_INCOMPLETE)
+                break;
+            errors->len = errors_before;
+            if (applicable_returns)
+                applicable_returns->len = returns_before;
+            outcome_set_truncate(accepted, accepted_before);
+            bound = he_dtt_search_deeper(bound);
+        }
         space_he_dtt_value_typing(values);
         g_he_dtt_refine_space = refine_space;
     }
@@ -51985,11 +52220,21 @@ handle_dispatch(Space *s, Arena *a, Atom *atom, Atom *etype, int fuel,
         return true;
 
     Atom **op_types = NULL;
+    Atom **unfinished_head = NULL;
+    uint32_t unfinished_head_count = 0u;
     uint32_t n_op_types =
         profile_disabled_whole_call_syntax &&
                 eval_current_language_id() != CETTA_LANGUAGE_HE
             ? 0
-            : eval_he_call_head_types(s, a, op, &op_types);
+            : eval_he_call_head_types(s, a, op, &op_types, &unfinished_head,
+                                      &unfinished_head_count);
+    /* HE-fixed answers a call whose head's type search the bound left
+     * unfinished by the errors that stopped it. */
+    if (unfinished_head_count) {
+        for (uint32_t i = 0u; i < unfinished_head_count; i++)
+            ai_publish_error(a, os, ai_type_diagnostic(a, unfinished_head[i]), &_empty);
+        return true;
+    }
     bool only_function_types = (n_op_types > 0);
     for (uint32_t ti = 0; ti < n_op_types; ti++) {
         if (!is_function_type(op_types[ti])) {
@@ -52537,6 +52782,7 @@ query_done:
     if (he_selected_function_type)
         return true;
 
+    he_dtt_keep_unfinished_errors(&func_errors);
     if (eval_current_language_id() != CETTA_LANGUAGE_PETTA &&
         has_func_type && func_errors.len > 0 &&
         (!has_non_func_type || eval_type_check_auto_enabled())) {
@@ -103560,6 +103806,16 @@ static __attribute__((noinline)) MettaDispatchResult metta_state_dispatch(
                     return METTA_DISPATCH_HANDLED;
                 }
             }
+            /* HE-fixed bounds subtype derivations by a natural number, as
+             * it bounds the stack, and refuses any other value. */
+            if (key_name && strcmp(key_name, "max-type-depth") == 0 &&
+                space_session_he_dtt() &&
+                !(value->kind == ATOM_GROUNDED && value->ground.gkind == GV_INT &&
+                  value->ground.ival >= 0)) {
+                ai_publish_error(a, os, atom_error(a, (*call),
+                    atom_symbol(a, "UnsignedIntegerIsExpected")), empty);
+                return METTA_DISPATCH_HANDLED;
+            }
 
             if (value->kind == ATOM_SYMBOL) {
                 value_kind = CETTA_EVAL_OPTION_VALUE_SYMBOL;
@@ -112245,6 +112501,9 @@ static void eval_top_with_registry_core(
     PrimeNativeOwnedTopRequest *top,PrimePayloadSynchronousEvaluation *payload) {
     __attribute__((cleanup(ai_observation_scope_leave))) AiObservationScope ai_observation =
         {g_ai_cut_reified, eval_failure_values()};
+    /* he-dtt reads its bound on subtype derivations as the evaluation starts. */
+    __attribute__((cleanup(he_dtt_type_depth_leave)))
+    uint32_t type_depth = he_dtt_type_depth_enter();
     if (ai_observation.active)
         g_ai_cut_reified = false;
     /* Experiments are declarations at an evaluation root, not callable

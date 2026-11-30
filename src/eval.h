@@ -811,6 +811,10 @@ void metta_eval(Space *s, Arena *a, Atom *type, Atom *atom, int fuel, ResultSet 
  * program, none when it is typed (or the profile does not check forms). */
 uint32_t eval_he_dtt_added_errors(Space *s, Arena *a, Atom *form,
                                   ResultSet *errors);
+/* he-dtt under automatic type checking: the errors of a query, none when it
+ * has a valid typing (or the profile does not check queries). */
+uint32_t eval_he_dtt_query_errors(Space *s, Arena *a, Atom *query,
+                                  ResultSet *errors);
 void metta_eval_outcome(Space *s, Arena *a, Atom *type, Atom *atom, int fuel,
                         EvalOutcome *outcome);
 

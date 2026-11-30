@@ -70,6 +70,20 @@ static _Thread_local bool g_dtt_converting;
 /* Held and rigid symbols are named by the depth of their scope, so a scope
  * reuses its names after the scope ends and never meets an outer one's. */
 static _Thread_local uint32_t g_dtt_scope;
+/* The bound on subtype derivations (HE-fixed's max-type-depth): how many
+ * rounds of supertypes a closure may add, 0 for no bound. */
+_Thread_local uint32_t g_space_he_dtt_type_depth;
+/* Whether the query is one of HE's own eager steps, which take that bound
+ * as it is (dtt_closure_bound). */
+static _Thread_local bool g_dtt_exact;
+/* The errors that left the last interpreter query's enumeration unfinished,
+ * in the order the enumeration reached them. */
+static _Thread_local Atom **g_dtt_unfinished;
+static _Thread_local uint32_t g_dtt_unfinished_cap;
+_Thread_local uint32_t g_space_he_dtt_unfinished_len;
+/* A cast of an expression value asks for its application typings only (see
+ * space_he_dtt_valid_types). */
+_Thread_local bool g_space_he_dtt_applications;
 /* The variable type of each variable typed by the current query. */
 typedef struct {
     VarId var;
@@ -170,6 +184,32 @@ static Atom *dtt_apply(Arena *a, const Bindings *b, Atom *atom) {
 
 static Atom *dtt_error(Arena *a, Atom *atom, Atom *reason) {
     return atom_error(a, atom, reason);
+}
+
+/* The bound a closure takes. HE's own steps take the program's bound, and
+ * with none search without one, as HE does. An analysis of CeTTa's own,
+ * which HE does not make, never searches further than HE's lazy checks
+ * first do, and declines when that bound leaves its enumeration unfinished
+ * (space_he_dtt_unfinished_pending). */
+static uint32_t dtt_closure_bound(void) {
+    return g_space_he_dtt_type_depth || g_dtt_exact ? g_space_he_dtt_type_depth
+                                           : SPACE_HE_DTT_SEARCH_BOUND;
+}
+
+/* The error of an enumeration of `atom`'s types which the bound on
+ * derivations left unfinished. */
+static Atom *dtt_search_limit_error(Arena *a, Atom *atom) {
+    return dtt_error(a, atom, atom_expr2(a, atom_symbol(a, "TypeSearchLimit"),
+                                         atom_int(a, (int64_t)dtt_closure_bound())));
+}
+
+static bool dtt_error_is_search_limit(Atom *error) {
+    if (!error || error->kind != ATOM_EXPR || error->expr.len != 3u)
+        return false;
+    Atom *reason = error->expr.elems[2];
+    return atom_is_symbol_named(error->expr.elems[0], "Error") &&
+        reason->kind == ATOM_EXPR && reason->expr.len != 0u &&
+        atom_is_symbol_named(reason->expr.elems[0], "TypeSearchLimit");
 }
 
 static Atom *dtt_bad_arg_type(Arena *a, Atom *atom, int64_t index,
@@ -284,6 +324,40 @@ static bool dtt_typings_push(DttTypings *list, Atom *type, DttKind kind,
 
 static bool dtt_valid(const DttTyping *typing) {
     return typing->kind != DTT_ERROR;
+}
+
+static bool dtt_is_search_limit(const DttTyping *typing) {
+    return typing->kind == DTT_ERROR && dtt_error_is_search_limit(typing->error);
+}
+
+/* The typings an enumeration yields before the bound stops it, from
+ * `start`: all of them when it finished. */
+static uint32_t dtt_values_before_limit(const DttTypings *list, uint32_t start) {
+    uint32_t i = start;
+    while (i < list->len && !dtt_is_search_limit(&list->items[i]))
+        i++;
+    return i;
+}
+
+/* Rust's get_atom_types_internal: an enumeration left unfinished answers
+ * only the errors that stopped it. */
+static void dtt_keep_search_limits(DttTypings *out, uint32_t start) {
+    if (dtt_values_before_limit(out, start) == out->len)
+        return;
+    uint32_t kept = start;
+    for (uint32_t i = start; i < out->len; i++) {
+        DttTyping typing = out->items[i];
+        bindings_free(&out->items[i].vars);
+        if (dtt_is_search_limit(&typing)) {
+            DttTyping *slot = &out->items[kept++];
+            slot->type = typing.type;
+            slot->kind = DTT_ERROR;
+            slot->error = typing.error;
+            slot->tuple_heads = NULL;
+            bindings_init(&slot->vars);
+        }
+    }
+    out->len = kept;
 }
 
 /* Two typings are equal when they give the same type the same way. */
@@ -985,17 +1059,21 @@ static void dtt_declared_types(Dtt *d, Atom *atom, DttAtoms *out) {
     dtt_held_free(&held);
 }
 
-/* Types followed by their supertypes, `types[from..]` closed. */
-static void dtt_close_supertypes(Dtt *d, DttAtoms *types, uint32_t from) {
+/* Types followed by their supertypes, `types[from..]` closed as far as the
+ * bound on derivations allows: true when it stopped the closure. */
+static bool dtt_close_supertypes(Dtt *d, DttAtoms *types, uint32_t from) {
     if (types->len == from || !he_program_declares_subtypes(d->space))
-        return;
+        return false;
     HeTypings list = {0};
     for (uint32_t i = 0u; i < types->len; i++)
         he_typings_push(&list, types->items[i], false, HE_TYPING_NO_PARENT, NULL);
-    he_close_supertypes(d->space, d->arena, &list, from, d->budget);
+    HeClosureDepth depth = {dtt_closure_bound(), false};
+    he_close_supertypes_guarded(d->space, d->arena, &list, from, d->budget,
+                                NULL, NULL, &depth);
     for (uint32_t i = types->len; i < list.len; i++)
         dtt_atoms_push(types, list.items[i].type);
     he_typings_free(&list);
+    return depth.hit;
 }
 
 /* ── Terms ─────────────────────────────────────────────────────────────── */
@@ -1016,7 +1094,9 @@ static void dtt_term_types(Dtt *d, Atom *term, DttTypings *out) {
         dtt_iter_term_types(d, term, out);
         return;
     }
+    uint32_t start = out->len;
     dtt_atom_types(d, term, out, true);
+    dtt_keep_search_limits(out, start);
 }
 
 static void dtt_pattern_types(Dtt *d, Atom *pattern, DttTypings *out) {
@@ -1266,8 +1346,10 @@ static void dtt_application_types(Dtt *d, Atom *atom, DttTypings *op_funcs,
     }
     if (len == 3u && atom_is_symbol_id(op, g_builtin_syms.let_star) &&
         atom->expr.elems[1]->kind == ATOM_EXPR) {
+        uint32_t start = out->len;
         dtt_atom_types(d, dtt_nested_lets(a, atom->expr.elems[1],
                                           atom->expr.elems[2]), out, true);
+        dtt_keep_search_limits(out, start);
         return;
     }
     DttAtoms typed = {0};
@@ -1379,8 +1461,9 @@ static bool dtt_admit_supertype(void *context, const HeTypings *types,
     return !seed || dtt_check_tuple_heads(c->d, seed->tuple_heads, bindings, NULL);
 }
 
-/* The context of an open tuple also constrains its supertypes. */
-static void dtt_expression_supertypes(Dtt *d, DttTypings *out, uint32_t start,
+/* The context of an open tuple also constrains its supertypes. True when
+ * the bound on derivations left them unfinished. */
+static bool dtt_expression_supertypes(Dtt *d, DttTypings *out, uint32_t start,
                                        DttAtoms *prefix, DttAtoms *declared) {
     HeTypings seeds = {0};
     for (uint32_t i = 0u; i < prefix->len; i++)
@@ -1389,8 +1472,9 @@ static void dtt_expression_supertypes(Dtt *d, DttTypings *out, uint32_t start,
         he_typings_push(&seeds, declared->items[i], false, HE_TYPING_NO_PARENT, NULL);
     uint32_t seed_count = seeds.len;
     DttSupertypeContext context = {d, out, start, prefix->len};
+    HeClosureDepth depth = {dtt_closure_bound(), false};
     he_close_supertypes_guarded(d->space, d->arena, &seeds, 0u, d->budget,
-                                dtt_admit_supertype, &context);
+                                dtt_admit_supertype, &context, &depth);
     for (uint32_t i = seed_count; i < seeds.len; i++) {
         Atom *type = seeds.items[i].type;
         const DttTyping *seed = dtt_tuple_supertype_seed(&context, &seeds, i);
@@ -1406,6 +1490,7 @@ static void dtt_expression_supertypes(Dtt *d, DttTypings *out, uint32_t start,
         }
     }
     he_typings_free(&seeds);
+    return depth.hit;
 }
 
 /* Rust's ExpressionTypes: tuple typings, then declared types and their
@@ -1427,13 +1512,27 @@ static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
     }
     for (CettaExprIndex i = 1u; i < len; i++)
         dtt_iter_term_types(d, atom->expr.elems[i], &parts[i]);
+    /* Each source yields its values, then the errors of an enumeration the
+     * bound stopped. The product asks a source for its values lazily, one
+     * at a time and in order, so it reaches such an error when it asks for
+     * the value in its place; that error ends the expression's typings. */
+    uint32_t *values = cetta_malloc(sizeof(uint32_t) * len);
+    values[0] = dtt_values_before_limit(&op_values, 0u);
+    for (CettaExprIndex i = 1u; i < len; i++)
+        values[i] = dtt_values_before_limit(&parts[i], 0u);
+    const DttTyping *stopped = NULL;
     /* Tuples, in the order of their Cartesian product. */
     DttAtoms prefix = {0};
     DttTyping failure = {0};
     bool failed = false;
-    bool complete = op_values.len != 0u;
-    for (CettaExprIndex i = 1u; i < len && complete; i++)
-        complete = parts[i].len != 0u;
+    bool complete = true;
+    for (CettaExprIndex i = 0u; i < len && complete; i++) {
+        const DttTypings *source = i ? &parts[i] : &op_values;
+        if (values[i] == 0u) {
+            if (source->len) stopped = &source->items[0];
+            complete = false;
+        }
+    }
     if (complete) {
         DttAtoms typed = {0};
         dtt_typed_vars(a, atom, &typed);
@@ -1469,37 +1568,63 @@ static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
             CettaExprIndex at = len;
             bool done = true;
             while (at-- > 0u) {
-                uint32_t limit = at == 0u ? op_values.len : parts[at].len;
-                if (++index[at] < limit) { done = false; break; }
+                if (++index[at] < values[at]) { done = false; break; }
+                const DttTypings *source = at ? &parts[at] : &op_values;
+                if (values[at] < source->len) {
+                    stopped = &source->items[values[at]];
+                    break;
+                }
                 index[at] = 0u;
             }
-            if (done) break;
+            if (done || stopped) break;
         }
         free(row);
         free(index);
         dtt_atoms_free(&typed);
     }
+    if (stopped) {
+        dtt_typings_push(out, stopped->type, DTT_ERROR, stopped->error, NULL);
+        dtt_atoms_free(&prefix);
+        goto finished;
+    }
     /* Declared types and their supertypes. */
     DttAtoms declared = {0};
+    bool unfinished = false;
     if (atom != d->rowless) {
         dtt_declared_types(d, atom, &declared);
-        dtt_close_supertypes(d, &declared, 0u);
+        unfinished = dtt_close_supertypes(d, &declared, 0u);
     }
     for (uint32_t i = 0u; i < declared.len; i++)
         dtt_push_value(d, out, declared.items[i], NULL);
     /* The supertypes of the tuple typings, not seen before. */
-    if (prefix.len && he_program_declares_subtypes(d->space))
-        dtt_expression_supertypes(d, out, start, &prefix, &declared);
+    if (!unfinished && prefix.len && he_program_declares_subtypes(d->space))
+        unfinished = dtt_expression_supertypes(d, out, start, &prefix, &declared);
     dtt_atoms_free(&declared);
     dtt_atoms_free(&prefix);
-    /* Applications. */
-    dtt_application_types(d, atom, &op_funcs, parts + 1u, out);
+    if (unfinished) {
+        dtt_typings_push(out, atom_undefined_type(a), DTT_ERROR,
+                         dtt_search_limit_error(a, atom), NULL);
+        goto finished;
+    }
+    /* Applications, unless some source's enumeration was left unfinished:
+     * then its errors, each source's in turn. */
+    uint32_t before = out->len;
+    for (CettaExprIndex i = 0u; i < len; i++) {
+        const DttTypings *source = i ? &parts[i] : &op_values;
+        for (uint32_t k = values[i]; k < source->len; k++)
+            dtt_typings_push(out, source->items[k].type, DTT_ERROR,
+                             source->items[k].error, NULL);
+    }
+    if (out->len == before)
+        dtt_application_types(d, atom, &op_funcs, parts + 1u, out);
     if (out->len == start) {
         if (failed)
             dtt_typings_push(out, failure.type, DTT_ERROR, failure.error, NULL);
         else if (undefined_if_empty)
             dtt_typings_push(out, atom_undefined_type(a), DTT_VALUE, NULL, NULL);
     }
+finished:
+    free(values);
     for (CettaExprIndex i = 0u; i < len; i++)
         dtt_typings_free(&parts[i]);
     free(parts);
@@ -1531,10 +1656,13 @@ static void dtt_atom_types(Dtt *d, Atom *atom, DttTypings *out,
     case ATOM_SYMBOL: {
         DttAtoms declared = {0};
         dtt_declared_types(d, atom, &declared);
-        dtt_close_supertypes(d, &declared, 0u);
+        bool unfinished = dtt_close_supertypes(d, &declared, 0u);
         for (uint32_t i = 0u; i < declared.len; i++)
             dtt_push_value(d, out, declared.items[i], NULL);
         dtt_atoms_free(&declared);
+        if (unfinished)
+            dtt_typings_push(out, atom_undefined_type(a), DTT_ERROR,
+                             dtt_search_limit_error(a, atom), NULL);
         break;
     }
     case ATOM_EXPR:
@@ -1721,7 +1849,9 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
                                  dtt_tuple_type_error(a, atom), NULL);
             } else if (!checked) {
                 /* Show a variable the body uses at another type than the
-                 * pattern gives it, or else the two sides' types. */
+                 * pattern gives it, or else the two sides' types as their
+                 * join resolves them, so a call's result type shows as the
+                 * type it computes. */
                 Atom *shown_expected = NULL, *shown = NULL;
                 bool conflict = false;
                 if (!merged) {
@@ -1963,34 +2093,101 @@ bool space_he_dtt_active(void) {
     return space_session_he_dtt && space_session_he_dtt();
 }
 
-/* The interpreter's view of an atom's types: the distinct types of its
- * valid typings, %Undefined% when it has no typing, none when every typing
- * is an error. A type two typings give is one type to check a value at.
- * Without `own_rows`, the atom's own type rows do not type it. */
+/* Records the errors with which an interpreter query's enumeration was left
+ * unfinished, for the check that asked it (space_he_dtt_unfinished). */
+static void dtt_record_unfinished(const DttTypings *typings) {
+    g_space_he_dtt_unfinished_len = 0u;
+    for (uint32_t i = 0u; i < typings->len; i++) {
+        if (!dtt_is_search_limit(&typings->items[i])) continue;
+        if (g_space_he_dtt_unfinished_len == g_dtt_unfinished_cap) {
+            uint32_t cap = g_dtt_unfinished_cap ? g_dtt_unfinished_cap * 2u : 4u;
+            Atom **items = cetta_realloc(g_dtt_unfinished, sizeof(Atom *) * cap);
+            if (!items) return;
+            g_dtt_unfinished = items;
+            g_dtt_unfinished_cap = cap;
+        }
+        g_dtt_unfinished[g_space_he_dtt_unfinished_len++] = typings->items[i].error;
+    }
+}
+
+uint32_t space_he_dtt_set_type_depth(uint32_t depth) {
+    uint32_t old = g_space_he_dtt_type_depth;
+    g_space_he_dtt_type_depth = depth;
+    return old;
+}
+
+bool space_he_dtt_set_exact(bool exact) {
+    bool old = g_dtt_exact;
+    g_dtt_exact = exact;
+    return old;
+}
+
+bool space_he_dtt_set_applications(bool on) {
+    bool old = g_space_he_dtt_applications;
+    g_space_he_dtt_applications = on;
+    return old;
+}
+
+bool space_he_dtt_is_unfinished_error(Atom *error) {
+    return dtt_error_is_search_limit(error);
+}
+
+/* The errors that left the last interpreter query's enumeration unfinished,
+ * in the arena: an enumeration lazily yields its types before them. */
+uint32_t space_he_dtt_unfinished(Arena *a, Atom ***errors) {
+    *errors = NULL;
+    if (!g_space_he_dtt_unfinished_len)
+        return 0u;
+    *errors = arena_alloc(a, sizeof(Atom *) * g_space_he_dtt_unfinished_len);
+    memcpy(*errors, g_dtt_unfinished, sizeof(Atom *) * g_space_he_dtt_unfinished_len);
+    return g_space_he_dtt_unfinished_len;
+}
+
+/* The interpreter's view of an atom's types: the type of each valid typing,
+ * in order, %Undefined% when it has no typing, none when every typing is an
+ * error. Two typings of one type are two candidates, as HE checks each: a
+ * value rejected at both is rejected twice. Without `own_rows`, the atom's
+ * own type rows do not type it. The errors of an enumeration the bound left
+ * unfinished, which come after its valid typings, are recorded for
+ * space_he_dtt_unfinished.
+ *
+ * In the application view (space_he_dtt_set_applications), asked by a cast
+ * of an expression value, an expression typed as an application answers its
+ * application typings alone: HE checks such a value by interpreting it,
+ * through its head's function types, where a type row on the expression and
+ * its tuple reading give no candidate. The view holds for the asked atom,
+ * not for the queries its typing makes. */
 uint32_t space_he_dtt_valid_types(Space *s, Arena *a, Atom *atom,
                                   Atom ***out_types, bool own_rows,
                                   CettaTypeInferenceBudget *budget) {
     *out_types = NULL;
+    bool view = g_space_he_dtt_applications;
+    g_space_he_dtt_applications = false;
     dtt_query_begin();
     DttTypings typings = {0};
     dtt_get_atom_types(s, a, atom, budget, own_rows ? NULL : atom, &typings);
+    bool applications = false;
+    if (view && atom && atom->kind == ATOM_EXPR && atom->expr.len != 0u)
+        for (uint32_t i = 0u; i < typings.len && !applications; i++)
+            applications = dtt_valid(&typings.items[i]) &&
+                typings.items[i].kind == DTT_APPLICATION;
     uint32_t count = 0u;
     for (uint32_t i = 0u; i < typings.len; i++) {
         if (!dtt_valid(&typings.items[i])) continue;
-        bool seen = false;
-        for (uint32_t j = 0u; j < count && !seen; j++)
-            seen = atom_eq((*out_types)[j], typings.items[i].type);
-        if (seen) continue;
+        if (applications && typings.items[i].kind != DTT_APPLICATION) continue;
         if (!*out_types)
             *out_types = cetta_malloc(sizeof(Atom *) * typings.len);
         (*out_types)[count++] = typings.items[i].type;
     }
+    dtt_record_unfinished(&typings);
     dtt_typings_free(&typings);
     dtt_query_end();
+    g_space_he_dtt_applications = view;
     return count;
 }
 
-/* get-type's answers: none when every typing is an error, else each valid
+/* get-type's answers: the errors of an enumeration the bound left
+ * unfinished; else none when every typing is an error, else each valid
  * type in normal form. */
 uint32_t space_he_dtt_get_types(Space *s, Arena *a, Atom *atom,
                                 Atom ***out_types) {
@@ -1998,13 +2195,18 @@ uint32_t space_he_dtt_get_types(Space *s, Arena *a, Atom *atom,
     dtt_query_begin();
     Dtt d = {.space = s, .arena = a, .budget = NULL};
     DttTypings typings = {0};
+    bool exact = space_he_dtt_set_exact(true);
     dtt_atom_types(&d, atom, &typings, true);
+    space_he_dtt_set_exact(exact);
+    dtt_keep_search_limits(&typings, 0u);
     uint32_t count = 0u;
+    bool unfinished = typings.len && dtt_is_search_limit(&typings.items[0]);
     for (uint32_t i = 0u; i < typings.len; i++) {
-        if (!dtt_valid(&typings.items[i])) continue;
+        if (!unfinished && !dtt_valid(&typings.items[i])) continue;
         if (!*out_types)
             *out_types = cetta_malloc(sizeof(Atom *) * typings.len);
-        (*out_types)[count++] = dtt_type_normal_form(&d, typings.items[i].type);
+        (*out_types)[count++] = unfinished ? typings.items[i].error
+            : dtt_type_normal_form(&d, typings.items[i].type);
     }
     dtt_typings_free(&typings);
     dtt_query_end();
@@ -2023,9 +2225,18 @@ uint32_t space_he_dtt_check_added(Space *s, Arena *a, Atom *atom,
         (*errors)[0] = scope;
         return 1u;
     }
+    return space_he_dtt_query_errors(s, a, atom, errors);
+}
+
+uint32_t space_he_dtt_query_errors(Space *s, Arena *a, Atom *atom,
+                                   Atom ***errors) {
+    *errors = NULL;
     dtt_query_begin();
     DttTypings typings = {0};
+    bool exact = space_he_dtt_set_exact(true);
     dtt_get_atom_types(s, a, atom, NULL, NULL, &typings);
+    space_he_dtt_set_exact(exact);
+    dtt_keep_search_limits(&typings, 0u);
     bool valid = false;
     for (uint32_t i = 0u; i < typings.len && !valid; i++)
         valid = dtt_valid(&typings.items[i]);

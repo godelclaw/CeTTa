@@ -26611,7 +26611,17 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		fail=$$((fail + 1)); \
 	fi; \
 	for case in dependent_binders:"dependent binder telescope" typed_corpus:"typed seed corpus" tutorial_ladder:"tutorial ladder" \
+		type_search_lazy:"a bounded type search stops at the first match" \
+		type_search_call:"an unfinished argument search answers its error" \
+		type_search_nested:"an unfinished search names its atom" \
+		type_search_unbounded:"an unbounded search finds a deep type" \
+		type_search_setting:"max-type-depth takes a natural number" \
+		type_search_checked:"automatic checking enumerates a query's types" \
 		unicode_digits:"digits of any script" \
+		argument_errors:"argument errors in search order" \
+		argument_errors_first:"an earlier argument's error comes first" \
+		duplicate_typings:"each typing is its own candidate" \
+		duplicate_typings_result:"a result rejected at each typing" \
 		retained_groups:"a retained group keeps its value" \
 		arithmetic:"checked integer arithmetic" \
 		superpose_bind:"a malformed superpose-bind list" \
@@ -26628,7 +26638,8 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
-	for fixture in tests/profile_he_compat_number_tokens; do \
+	for fixture in tests/profile_he_dtt_argument_errors tests/profile_he_dtt_argument_errors_first \
+		tests/profile_he_compat_number_tokens; do \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-compat --lang he "$$fixture.metta" 2>&1); \
 		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \
 			echo "PASS: he-compat $$(basename $$fixture)"; pass=$$((pass + 1)); \

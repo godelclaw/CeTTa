@@ -4567,9 +4567,22 @@ petta_next_slice:
                 prime_arith_oracle_query_begin();
             Atom *administrative = g_durable_admin
                 ? cetta_library_durable_admin(&runtime.libraries, &eval_arena, expr) : NULL;
+            /* he-dtt under automatic type checking: HE's runner types the
+             * query first and answers an ill-typed one by its errors. */
+            bool refused_query = false;
+            if (!administrative && lang->id == CETTA_LANGUAGE_HE && profile &&
+                profile->id == CETTA_PROFILE_HE_DTT &&
+                runtime.libraries.session.options.type_check_auto) {
+                result_set_init(&rs);
+                refused_query = eval_he_dtt_query_errors(
+                    &runtime.space, &eval_arena, expr, &rs) != 0u;
+                if (!refused_query) result_set_free(&rs);
+            }
             if (administrative) {
                 result_set_init(&rs);
                 result_set_add(&rs,administrative);
+            } else if (refused_query) {
+                /* rs holds the query's errors. */
             } else if (emit_prime_need_trace) {
                 eval_outcome_init(&detailed);
                 detailed_initialized = true;

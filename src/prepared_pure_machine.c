@@ -1131,6 +1131,8 @@ bool cetta_prepared_pure_he_checked_constructor(Space *space, SymbolId head,
 static bool prepared_pure_value_typing_nests_undefined(
     CettaPreparedPureProgram *program, Arena *arena, Atom *value);
 
+static bool prepared_pure_types_unfinished(void);
+
 static bool prepared_pure_typed_build_holds(CettaPreparedPureProgram *program,
                                             Arena *arena, Atom *built) {
     /* A child typed with %Undefined% below its top is HE's to read. */
@@ -1145,7 +1147,7 @@ static bool prepared_pure_typed_build_holds(CettaPreparedPureProgram *program,
     Atom **types = NULL;
     uint32_t count = get_atom_types(program->space, arena, built, &types);
     free(types);
-    return count > 0u;
+    return count > 0u && !prepared_pure_types_unfinished();
 }
 
 /* Whether `type` names %Undefined% anywhere. */
@@ -1174,6 +1176,11 @@ static bool prepared_pure_value_typing_nests_undefined(
     if (count < 0) {
         count = (int)get_atom_types(program->space, arena, value, &types);
         held = types;
+        /* Typings left unfinished may nest it further on. */
+        if (prepared_pure_types_unfinished()) {
+            free(types);
+            return true;
+        }
     }
     bool nests = false;
     for (int i = 0; !nests && i < count; i++)
@@ -1198,6 +1205,13 @@ static bool prepared_pure_value_row_typed(const CettaPreparedPureProgram *progra
 
 static bool prepared_pure_uses_scoped_types(void) {
     return space_session_he_dtt && space_session_he_dtt();
+}
+
+/* he-dtt: whether the type query just made was left unfinished by the bound
+ * on derivations. The machine then declines: a check it cannot finish is
+ * HE's to make. */
+static bool prepared_pure_types_unfinished(void) {
+    return prepared_pure_uses_scoped_types() && space_he_dtt_unfinished_pending();
 }
 
 static bool prepared_pure_match_types(Space *space, Arena *a, Atom *actual,
@@ -1226,6 +1240,10 @@ static bool prepared_pure_he_value_has_type(
         return false;
     Atom **types = NULL;
     uint32_t count = get_atom_types(program->space, arena, value, &types);
+    if (prepared_pure_types_unfinished()) {
+        free(types);
+        return false;
+    }
     bool found = false;
     for (uint32_t i = 0u; !found && i < count; i++) {
         Bindings bindings;
@@ -3810,6 +3828,11 @@ static Atom *prepared_pure_he_range_instance(
             count = (int)get_atom_types(program->space, scratch, arguments[i],
                                         &owned);
             types = owned;
+            if (prepared_pure_types_unfinished()) {
+                free(owned);
+                ok = false;
+                break;
+            }
         }
         uint32_t fits = 0u;
         Bindings chosen;

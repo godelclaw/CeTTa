@@ -20613,6 +20613,13 @@ static bool he_type_is_function(const Atom *type) {
 typedef bool (*HeSupertypeGuard)(void *context, const HeTypings *types,
                                  uint32_t premise, const Bindings *bindings);
 
+/* A bound on the rounds of a supertype closure: `limit` rounds that add
+ * types, 0 for none.  `hit` reports that a further round would add some. */
+typedef struct {
+    uint32_t limit;
+    bool hit;
+} HeClosureDepth;
+
 /* The types T of the rows (:< type T). */
 static uint32_t he_direct_supertypes(Space *s, Arena *a, const HeTypings *types,
                                      uint32_t premise, Atom ***out,
@@ -20674,10 +20681,12 @@ static bool he_repeats_ancestor(const HeTypings *list, uint32_t index,
  * round, or repeats one of its own ancestors up to renaming. */
 static void he_close_supertypes_guarded(Space *s, Arena *a, HeTypings *list,
                                         uint32_t from, CettaTypeInferenceBudget *budget,
-                                        HeSupertypeGuard guard, void *context) {
+                                        HeSupertypeGuard guard, void *context,
+                                        HeClosureDepth *depth) {
     if (list->len == from || !he_program_declares_subtypes(s))
         return;
     uint32_t round_start = from;
+    uint32_t rounds = 0u;
     for (;;) {
         Atom **found = NULL;
         uint32_t *found_parent = NULL;
@@ -20705,6 +20714,14 @@ static void he_close_supertypes_guarded(Space *s, Arena *a, HeTypings *list,
             }
             free(supers);
         }
+        /* As HE-fixed's lazy closure: a round past the bound that would
+         * add types ends the search unfinished instead. */
+        if (found_len && depth && depth->limit && rounds == depth->limit) {
+            depth->hit = true;
+            free(found);
+            free(found_parent);
+            return;
+        }
         round_start = list->len;
         for (uint32_t j = 0u; j < found_len; j++)
             he_typings_push(list, found[j], false, found_parent[j], budget);
@@ -20712,12 +20729,13 @@ static void he_close_supertypes_guarded(Space *s, Arena *a, HeTypings *list,
         free(found_parent);
         if (!found_len || list->len == round_start)
             return;
+        rounds++;
     }
 }
 
 static void he_close_supertypes(Space *s, Arena *a, HeTypings *list,
                                 uint32_t from, CettaTypeInferenceBudget *budget) {
-    he_close_supertypes_guarded(s, a, list, from, budget, NULL, NULL);
+    he_close_supertypes_guarded(s, a, list, from, budget, NULL, NULL, NULL);
 }
 
 /* The declared types of `atom` other than %Undefined%, then their

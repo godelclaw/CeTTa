@@ -1241,6 +1241,13 @@ static PettaMachineHostMode he_dispatch_host_mode(Space *space,
         Atom **types = NULL;
         uint32_t count = eval_get_atom_types_profiled(space, &scratch,
                                                       argument, &types);
+        /* he-dtt: the shortcut needs the argument's types in full; when the
+         * bound leaves them unfinished, the host's lazy check decides. */
+        if (he_dtt_types_unfinished()) {
+            free(types);
+            strict = false;
+            break;
+        }
         bool fits = false;
         for (uint32_t t = 0u; !fits && t < count; t++) {
             Bindings bindings;
@@ -1408,6 +1415,10 @@ static bool he_dispatch_arguments_fit(Space *space, Atom *term) {
             typed_operation = true;
             count = eval_get_atom_types_profiled(space, &scratch,
                                                  term->expr.elems[0], &types);
+            if (he_dtt_types_unfinished()) {
+                fit = false;
+                break;
+            }
         }
         Atom *operation = NULL;
         for (uint32_t t = 0u; t < count; t++) {
@@ -1982,7 +1993,7 @@ static bool he_return_native_answers_as_is(
     Atom **types = NULL;
     uint32_t count = eval_get_atom_types_profiled_transient(
         analysis->space, &scratch, call->expr.elems[0], &types);
-    bool as_is = count > 0u;
+    bool as_is = count > 0u && !he_dtt_types_unfinished();
     for (uint32_t i = 0u; as_is && i < count; i++) {
         Atom *type = types[i];
         Atom *range = is_function_type(type)
@@ -2473,6 +2484,10 @@ static int he_cast_head_range(HeCastAnalysis *analysis, Atom *op,
     Atom **types = NULL;
     uint32_t count = eval_get_atom_types_profiled(
         analysis->space, analysis->arena, op, &types);
+    if (he_dtt_types_unfinished()) {
+        free(types);
+        return -1;
+    }
     int found = 0;
     bool declared = false;
     for (uint32_t i = 0u; i < count && found >= 0; i++) {

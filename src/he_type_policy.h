@@ -134,6 +134,10 @@ typedef struct {
      * Callbacks must keep borrowed application terms stable. A service
      * doing type-level evaluation must prevent relocation of fold locals. */
     uint32_t (*infer)(void *context, Atom *subject, Atom ***types);
+    /* Optional: the errors with which the last `infer` was left unfinished
+     * by a bound on its search. They end the argument's branch, after its
+     * types; the array belongs to the application arena. */
+    uint32_t (*unfinished)(void *context, Atom ***errors);
     /* Optional profile-owned normalization of an instantiated domain or
      * codomain before refinement. False retains an incomplete judgment;
      * it must not be turned into a type refutation. */
@@ -167,6 +171,13 @@ typedef struct {
      * with its refinement. It runs before the fold releases its path. */
     bool (*accepted)(void *context, Atom *codomain, const Bindings *refinement);
     bool first_applicable;
+    /* HE's search is depth first: every argument type that fails reports
+     * its error, and the errors come in the order of that search. */
+    bool depth_first_errors;
+    /* Optional: set when an unfinished search's error comes, in that order,
+     * before the first applicable path, or when no path applies after one:
+     * the verdict then depends on the bound. */
+    bool *unfinished_first;
     /* HE treats metatype recognition as an early success; its mismatch
      * still permits inferred declared types. Other clients may reject it. */
     bool infer_after_metatype_mismatch;
