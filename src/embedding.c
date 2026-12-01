@@ -325,7 +325,7 @@ static void scope_enter(cetta_engine_t *engine, EmbeddingScope *scope) {
     scope->imports = (CettaImportFailureScope){.context = engine, .observe = import_failure};
     cetta_library_import_observe_begin(&engine->session.libraries, &scope->imports);
     scope->rationals = parser_set_rational_literals_enabled(
-        !cetta_language_uses_rust_he_compat_semantics(engine->language, engine->profile));
+        cetta_language_reads_rational_literals(engine->language, engine->profile));
     scope->he_numbers = parser_set_he_number_grammar(
         cetta_language_uses_rust_he_compat_semantics(engine->language, engine->profile));
     scope->he_exponents = parser_set_he_exponent_floats(

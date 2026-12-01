@@ -3617,6 +3617,7 @@ PRIME_CONFORMANCE_TESTS = \
 	tests/prime/atom_proc_forwarding.metta \
 	tests/prime/declared_metatype_arguments.metta \
 	tests/prime/held_sequence_iteration.metta \
+	tests/prime/index_atom_numbers.metta \
 	tests/prime/first_class_contexts.metta \
 	tests/prime/if_atom_data_boundary.metta \
 	tests/prime/inert_if_values.metta \
@@ -26104,11 +26105,11 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		diff <(cat tests/support/profile_parse_compat_syntax.expected) <(echo "$$result") | head -10; \
 		fail=$$((fail + 1)); \
 	fi; \
-	result=$$($(CETTA_BIN_INVOKE) --profile he --lang he tests/support/profile_numeric_formal.metta 2>&1); \
+	result=$$($(CETTA_BIN_INVOKE) --profile extended --lang he tests/support/profile_numeric_formal.metta 2>&1); \
 	if [ "$$result" = "$$(cat tests/support/profile_numeric_formal.expected)" ]; then \
-		echo "PASS: formal he numeric syntax"; pass=$$((pass + 1)); \
+		echo "PASS: extended numeric syntax"; pass=$$((pass + 1)); \
 	else \
-		echo "FAIL: formal he numeric syntax"; \
+		echo "FAIL: extended numeric syntax"; \
 		diff <(cat tests/support/profile_numeric_formal.expected) <(echo "$$result") | head -10; \
 		fail=$$((fail + 1)); \
 	fi; \
@@ -26657,6 +26658,36 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		else \
 			echo "FAIL: $$profile reads grounded tokens as Grounded"; \
 			diff <(cat tests/profile_he_grounded_metatypes.expected) <(echo "$$result") | head -10; \
+			fail=$$((fail + 1)); \
+		fi; \
+	done; \
+	for profile in he he-compat extended he-dtt; do \
+		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_index_atom.metta 2>&1); \
+		if [ "$$result" = "$$(cat tests/profile_he_index_atom.expected)" ]; then \
+			echo "PASS: $$profile converts a number index toward zero"; pass=$$((pass + 1)); \
+		else \
+			echo "FAIL: $$profile converts a number index toward zero"; \
+			diff <(cat tests/profile_he_index_atom.expected) <(echo "$$result") | head -10; \
+			fail=$$((fail + 1)); \
+		fi; \
+	done; \
+	for profile in he extended; do \
+		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_wide_index.metta 2>&1); \
+		if [ "$$result" = "$$(cat tests/profile_he_wide_index.expected)" ]; then \
+			echo "PASS: $$profile finds a wide index out of bounds"; pass=$$((pass + 1)); \
+		else \
+			echo "FAIL: $$profile finds a wide index out of bounds"; \
+			diff <(cat tests/profile_he_wide_index.expected) <(echo "$$result") | head -10; \
+			fail=$$((fail + 1)); \
+		fi; \
+	done; \
+	for profile in he he-compat he-dtt; do \
+		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_rational_words.metta 2>&1); \
+		if [ "$$result" = "$$(cat tests/profile_he_rational_words.expected)" ]; then \
+			echo "PASS: $$profile reads 2/3 as a word"; pass=$$((pass + 1)); \
+		else \
+			echo "FAIL: $$profile reads 2/3 as a word"; \
+			diff <(cat tests/profile_he_rational_words.expected) <(echo "$$result") | head -10; \
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
@@ -35451,6 +35482,7 @@ test-prime-compiled-reader-v1: test-prime-compiled-reader-direct-generated-v1 te
 GSLT_PREFIX_STACK_TEST_BIN = runtime/test_gslt_prefix_reader_stack_v1$(if $(filter 1,$(ENABLE_SANITIZERS)),-sanitize,)
 $(GSLT_PREFIX_STACK_TEST_BIN): tests/support/test_gslt_prefix_reader_stack_v1.c \
 		src/gslt_direct_reader_v1.c src/generated/prime_reader_direct_v1.generated.c \
+		src/raw_source_region.c src/raw_source_region.h \
 		src/gslt_direct_reader_v1.h src/generated/prime_reader_direct_v1.generated.h Makefile
 	@mkdir -p runtime
 	$(CC) -Isrc -I. -std=c11 -Wall -Werror -O1 -g \

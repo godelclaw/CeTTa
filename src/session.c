@@ -712,6 +712,17 @@ bool cetta_language_reads_lists(CettaLanguageId language_id,
            profile->enable_cetta_extensions;
 }
 
+/* A rational literal such as 2/3 is also CeTTa's: in HE only the profiles
+ * that enable CeTTa's extensions read one; Hyperon reads 2/3 as a symbol. */
+bool cetta_language_reads_rational_literals(CettaLanguageId language_id,
+                                            const CettaProfile *profile) {
+    if (language_id != CETTA_LANGUAGE_HE)
+        return true;
+    return profile &&
+           cetta_profile_is_valid_for_language(language_id, profile) &&
+           profile->enable_cetta_extensions;
+}
+
 bool cetta_language_reads_raw_source(CettaLanguageId language_id,
                                      const CettaProfile *profile) {
     return (language_id == CETTA_LANGUAGE_HE || language_id == CETTA_LANGUAGE_PETTA) &&

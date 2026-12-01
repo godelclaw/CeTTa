@@ -393,6 +393,8 @@ bool cetta_language_enables_dependent_telescope(CettaLanguageId language_id,
                                                 const CettaProfile *profile);
 bool cetta_language_reads_lists(CettaLanguageId language_id,
                                 const CettaProfile *profile);
+bool cetta_language_reads_rational_literals(CettaLanguageId language_id,
+                                            const CettaProfile *profile);
 bool cetta_language_reads_raw_source(CettaLanguageId language_id,
                                      const CettaProfile *profile);
 bool cetta_language_uses_rust_he_compat_semantics(CettaLanguageId language_id,

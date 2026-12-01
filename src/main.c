@@ -3865,7 +3865,7 @@ static int cetta_main(int argc, char **argv) {
         cetta_eval_session_set_fuel_limit(&runtime.libraries.session, 0);
     cleanup.parser_rational_literals_old =
         parser_set_rational_literals_enabled(
-            !cetta_language_uses_rust_he_compat_semantics(lang->id, profile));
+            cetta_language_reads_rational_literals(lang->id, profile));
     cleanup.parser_rational_literals_set = true;
     /* he-dtt reads number tokens as HE-fixed does, digits of any script. */
     cleanup.parser_unicode_digits_old = parser_set_unicode_decimal_digits(

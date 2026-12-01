@@ -2838,8 +2838,9 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
                                      atom_symbol(a, "String"), args[0]);
     }
 
+    /* Hyperon's numbers have no rationals: there 2/3 is a symbol. */
     bool old_rational_literals = parser_set_rational_literals_enabled(
-        !eval_current_uses_rust_he_compat_semantics());
+        !grounded_uses_rust_numbers());
     bool old_unicode_digits = parser_set_unicode_decimal_digits(
         space_session_he_dtt && space_session_he_dtt());
     bool old_he_numbers = parser_set_he_number_grammar(
@@ -4407,7 +4408,36 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
             return NULL;
         }
         int64_t idx = 0;
-        if (args[1]->kind == ATOM_GROUNDED && args[1]->ground.gkind == GV_FLOAT &&
+        bool number_index = args[1]->kind == ATOM_GROUNDED &&
+            (args[1]->ground.gkind == GV_BIGINT ||
+             args[1]->ground.gkind == GV_RATIONAL ||
+             args[1]->ground.gkind == GV_FLOAT);
+        if (number_index && !grounded_current_language_is_petta() &&
+            args[1]->ground.gkind == GV_BIGINT) {
+            /* An integer wider than 64 bits indexes past every expression. */
+            idx = -1;
+        } else if (number_index && args[1]->ground.gkind == GV_RATIONAL &&
+                   grounded_language_is_he()) {
+            /* As a float index: toward zero.  GMP's conversion to double
+             * truncates, so a fraction just below an integer stays below it;
+             * beyond 2^53 every index is out of bounds anyway. */
+            double index = 0.0;
+#if CETTA_BUILD_WITH_GMP
+            mpq_t q;
+            mpq_init(q);
+            if (atom_rational_get_mpq(args[1], q))
+                index = mpq_get_d(q);
+            mpq_clear(q);
+#endif
+            idx = index >= 9223372036854775807.0 ? INT64_MAX
+                : index <= -9223372036854775808.0 ? INT64_MIN
+                : (int64_t)index;
+        } else if (number_index && !grounded_language_is_he() &&
+                   !grounded_current_language_is_petta()) {
+            /* Prime indexes by integers only. */
+            return grounded_raise(a, head, args, nargs,
+                                  atom_string(a, "Index must be an integer"));
+        } else if (args[1]->kind == ATOM_GROUNDED && args[1]->ground.gkind == GV_FLOAT &&
             grounded_language_is_he()) {
             /* Hyperon takes any number and converts it as Rust's `as` does:
              * toward zero, saturating, a NaN to 0. */
@@ -4422,6 +4452,12 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
             if (args[1]->kind == ATOM_GROUNDED)
                 return grounded_bad_arg_type(a, head, args, nargs, 2,
                                              atom_symbol(a, "Number"), args[1]);
+            /* Hyperon refuses an index that is no number, as it refuses a
+             * symbol to index. */
+            if (grounded_language_is_he())
+                return grounded_string_error(
+                    a, head, args, nargs,
+                    "index-atom expects two arguments: expression and atom");
             return NULL;
         } else {
             idx = args[1]->ground.ival;
