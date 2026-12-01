@@ -70,8 +70,8 @@
     {
       "source": "fs.metta",
       "output": "fs.metta",
-      "source_sha256": "328e586c4ad66c7636ac45fa57ed888318862029d719cfec3a8fc4f4ded4619a",
-      "output_sha256": "0051ecc3868fc15395750c7e1b77f145c13f5aa7f84491d1f337e9cac98e2328",
+      "source_sha256": "94494876217a9fd61b4ee58c149cd10eb3bf7ea5eb10e08f9b56bbc0649b400f",
+      "output_sha256": "3cbe3953a5b1acb3ac14919c1c77743209f74ae997072d94a8413f66022a3acf",
       "edits": 55,
       "code_diagnostics": 0
     },
@@ -606,9 +606,9 @@
     {
       "source": "system.metta",
       "output": "system.metta",
-      "source_sha256": "245b6a74f9cedc123af26f7dafeab4295c30693323ade0ac562cc86f7ecd0714",
-      "output_sha256": "823eb1fd675290da9f79da3f82b6922bec3eefb9bfb88326138167271e27b7e0",
-      "edits": 33,
+      "source_sha256": "fe4aaa4769c7c097864a48eec8cc8456ffd4f7934e5948c75a220966a5f9e57a",
+      "output_sha256": "80157a6f7f81deed2234120c9e14821588f0f5fca9ab05477717b1156cac7110",
+      "edits": 29,
       "code_diagnostics": 0
     },
     {

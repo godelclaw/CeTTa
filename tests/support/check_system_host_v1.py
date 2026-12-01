@@ -25,28 +25,30 @@ import sys
 import tempfile
 import time
 
-DIALECTS = ("he", "petta", "prime")
+LANES = (("he", "extended"), ("he", "he-compat"), ("he", "he-dtt"),
+         ("petta", "extended"), ("prime", None))
 
 
-def command(binary, dialect, lines):
+def command(binary, lane, lines):
+    dialect, profile = lane
     library = "(library system)" if dialect == "petta" else "system"
-    profile = [] if dialect == "prime" else ["--profile", "extended"]
-    args = [binary, "--lang", dialect, *profile, "-e", f"!(import! &self {library})"]
+    profile_flags = ["--profile", profile] if profile else []
+    args = [binary, "--lang", dialect, *profile_flags, "-e", f"!(import! &self {library})"]
     for line in lines:
         args += ["-e", "!" + line]
     return args
 
 
-def answers(binary, dialect, lines, environment, timeout=60):
+def answers(binary, lane, lines, environment, timeout=60):
     """One answer per line, written as PeTTa writes it."""
     env = {key: value for key, value in os.environ.items() if key != "NOTIFY_SOCKET"}
     env.update(environment)
     started = time.monotonic()
-    proc = subprocess.run(command(binary, dialect, lines), capture_output=True, text=True,
+    proc = subprocess.run(command(binary, lane, lines), capture_output=True, text=True,
                           env=env, timeout=timeout)
     elapsed = time.monotonic() - started
     if proc.returncode != 0:
-        raise AssertionError(f"{dialect}: exited {proc.returncode}: {proc.stderr[-400:]}")
+        raise AssertionError(f"{lane}: exited {proc.returncode}: {proc.stderr[-400:]}")
     out = []
     for text in proc.stdout.splitlines()[1:]:
         if text.startswith("[") and text.endswith("]"):
@@ -66,36 +68,38 @@ def receiver(address):
     return sock
 
 
-def check(binary, dialect, work, failures):
+def check(binary, lane, work, failures):
+    dialect, profile = lane
+    label = profile if dialect == "he" else dialect
     def expect(what, lines, environment, wanted):
-        got, _ = answers(binary, dialect, lines, environment)
+        got, _ = answers(binary, lane, lines, environment)
         if got != wanted:
-            failures.append((dialect, what, got, wanted))
+            failures.append((label, what, got, wanted))
 
     before = time.time_ns()
-    got, _ = answers(binary, dialect, ["(system:wall-time-ns)"], {})
+    got, _ = answers(binary, lane, ["(system:wall-time-ns)"], {})
     after = time.time_ns()
     if len(got) != 1 or not got[0].lstrip("-").isdigit() or \
             not before - 10 ** 9 <= int(got[0]) <= after + 10 ** 9:
-        failures.append((dialect, "wall-time-ns", got, (before, after)))
+        failures.append((label, "wall-time-ns", got, (before, after)))
 
-    got, elapsed = answers(binary, dialect, ["(system:cpu-time-ns)", "(system:cpu-time-ns)"], {})
+    got, elapsed = answers(binary, lane, ["(system:cpu-time-ns)", "(system:cpu-time-ns)"], {})
     bound = elapsed * 10 ** 9 * (os.cpu_count() or 1)
     if len(got) != 2 or not all(value.isdigit() for value in got) or \
             not 0 < int(got[0]) <= int(got[1]) <= bound:
-        failures.append((dialect, "cpu-time-ns", got, bound))
+        failures.append((label, "cpu-time-ns", got, bound))
 
-    got, _ = answers(binary, dialect, ["(system:instructions)", "(system:instructions)"], {})
+    got, _ = answers(binary, lane, ["(system:instructions)", "(system:instructions)"], {})
     counted = len(got) == 2 and all(value.isdigit() for value in got) and \
         int(got[0]) < 10 ** 6 and int(got[0]) < int(got[1])
     refused = len(got) == 2 and got[0] == got[1] and got[0].startswith("(system:os-error ")
     if not (counted or refused):
-        failures.append((dialect, "instructions", got, "a fresh count, then a larger one"))
+        failures.append((label, "instructions", got, "a fresh count, then a larger one"))
 
     expect("unset", ['(system:notify "READY=1")'], {}, ["false"])
     expect("empty", ['(system:notify "READY=1")'], {"NOTIFY_SOCKET": ""}, ["false"])
 
-    path = os.path.join(work, f"{dialect}.sock")
+    path = os.path.join(work, f"{label}.sock")
     text = "STATUS=Gödel ready\nREADY=1"
     literal = '"' + text.replace("\n", "\\n") + '"'
     with receiver(path) as sock:
@@ -106,10 +110,10 @@ def check(binary, dialect, work, failures):
         except socket.timeout:
             data = None
         if data != text.encode():
-            failures.append((dialect, "path datagram", data, text.encode()))
+            failures.append((label, "path datagram", data, text.encode()))
     os.unlink(path)
 
-    name = f"cetta-notify-{os.getpid()}-{dialect}"
+    name = f"cetta-notify-{os.getpid()}-{label}"
     with receiver("\0" + name) as sock:
         expect("abstract socket", ['(system:notify "WATCHDOG=1")'],
                {"NOTIFY_SOCKET": "@" + name}, ["true"])
@@ -118,7 +122,7 @@ def check(binary, dialect, work, failures):
         except socket.timeout:
             data = None
         if data != b"WATCHDOG=1":
-            failures.append((dialect, "abstract datagram", data, b"WATCHDOG=1"))
+            failures.append((label, "abstract datagram", data, b"WATCHDOG=1"))
 
     missing = os.path.join(work, "missing", "notify.sock")
     expect("missing socket", ['(system:notify "READY=1")'], {"NOTIFY_SOCKET": missing},
@@ -130,25 +134,25 @@ def check(binary, dialect, work, failures):
     expect("address too long", ['(system:notify "READY=1")'],
            {"NOTIFY_SOCKET": "/" + "x" * 200}, [os_error(errno.ENAMETOOLONG)])
 
-    path = os.path.join(work, f"{dialect}-full.sock")
+    path = os.path.join(work, f"{label}-full.sock")
     count = 4000
     with receiver(path):
-        got, elapsed = answers(binary, dialect, ['(system:notify "WATCHDOG=1")'] * count,
+        got, elapsed = answers(binary, lane, ['(system:notify "WATCHDOG=1")'] * count,
                                {"NOTIFY_SOCKET": path})
     os.unlink(path)
     sent = got.count("true")
     full = got.count(os_error(errno.EAGAIN))
     if len(got) != count or sent == 0 or full == 0 or sent + full != count or \
             got[:sent] != ["true"] * sent:
-        failures.append((dialect, "full queue", f"{sent} sent, {full} EAGAIN of {len(got)}",
+        failures.append((label, "full queue", f"{sent} sent, {full} EAGAIN of {len(got)}",
                          "sends, then EAGAIN"))
     if elapsed > 30:
-        failures.append((dialect, "full queue waits", elapsed, "under 30 s"))
+        failures.append((label, "full queue waits", elapsed, "under 30 s"))
 
     for what, argument in (("empty text", '""'), ("number", "5")):
-        got, _ = answers(binary, dialect, [f"(system:notify {argument})"], {})
+        got, _ = answers(binary, lane, [f"(system:notify {argument})"], {})
         if len(got) != 1 or "expected a nonempty notification text" not in got[0]:
-            failures.append((dialect, what, got, "an argument error"))
+            failures.append((label, what, got, "an argument error"))
     return 14
 
 
@@ -179,18 +183,19 @@ def main():
     binary = os.path.abspath(sys.argv[1])
     failures, checked = [], 0
     with tempfile.TemporaryDirectory(prefix="system-host-") as work:
-        for dialect in DIALECTS:
+        for lane in LANES:
             try:
-                checked += check(binary, dialect, work, failures)
+                checked += check(binary, lane, work, failures)
             except (AssertionError, subprocess.TimeoutExpired) as error:
-                failures.append((dialect, "run", str(error)[:300], "an answer"))
+                failures.append(("/".join(part for part in lane if part),
+                                 "run", str(error)[:300], "an answer"))
         try:
             checked += check_he_arguments(binary, work, failures)
         except subprocess.TimeoutExpired as error:
             failures.append(("he", "arguments", str(error)[:300], "an answer"))
     for dialect, what, got, wanted in failures[:20]:
         print(f"MISMATCH {dialect} {what}\n  got    {got!r}\n  wanted {wanted!r}")
-    print(f"system-host: {checked} cases in {len(DIALECTS)} dialects, {len(failures)} mismatches")
+    print(f"system-host: {checked} cases in {len(LANES)} profile and dialect lanes, {len(failures)} mismatches")
     return 1 if failures else 0
 
 

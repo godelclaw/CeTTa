@@ -46,7 +46,8 @@ def main():
         if not (aliases / name).is_symlink(): (aliases / name).symlink_to("../walk-target")
     count = 0
 
-    def run(language, name, source=None, path=None, *, cwd=ROOT, flags=(), inline=False):
+    def run(language, name, source=None, path=None, *, cwd=ROOT, flags=(),
+            inline=False, profile="extended"):
         nonlocal count
         if source is None:
             script = ROOT / "tests/filesystem_v1" / f"{name}.metta"
@@ -55,7 +56,7 @@ def main():
             script.write_text(source, encoding="utf-8")
         command = [str(binary), "--lang", language]
         if language != "prime":
-            command += ["--profile", "extended"]
+            command += ["--profile", profile]
         program = ["-e", script.read_text(encoding="utf-8")] if inline else [str(script)]
         result = subprocess.run(command + list(flags) + program +
                                 ([str(path)] if path is not None else []),
@@ -69,6 +70,13 @@ def main():
 
     prefix = "!(import! &self fs)\n!(import! &self system)\n"
     for language in args.language or ("he", "petta", "prime"):
+        if language == "he":
+            fixture = ROOT / "tests/spec_profile_fs_extension.metta"
+            source = fixture.read_text(encoding="utf-8")
+            expected = fixture.with_suffix(".expected").read_bytes()
+            for profile in ("he-compat", "he-dtt"):
+                observed = run(language, f"native-results-{profile}", source, profile=profile)
+                assert observed == expected, (profile, observed)
         staged, published = output / f"{language}-staged", output / f"{language}-published"
         staged.write_bytes(b"new\x00content")
         staged.chmod(0o640)

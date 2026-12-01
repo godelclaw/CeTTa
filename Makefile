@@ -37424,6 +37424,7 @@ test-system-host-v1: $(BIN) lib/system.metta lib/petta/system.metta lib/prime/sy
 .PHONY: test-filesystem-v1
 SUITE_CORRECTNESS_GATES += test-filesystem-v1
 test-filesystem-v1: $(BIN) $(FILESYSTEM_NATIVE_TEST_V1) tests/support/check_filesystem_v1.py \
+		tests/spec_profile_fs_extension.metta tests/spec_profile_fs_extension.expected \
 		tests/support/check_filesystem_writers_v1.py tests/support/check_os_primitives_v1.py
 	@mkdir -p runtime/filesystem-native-v1-$(BUILD_OBJ_TAG)
 	@$(call cetta_exec,./$(FILESYSTEM_NATIVE_TEST_V1)) runtime/filesystem-native-v1-$(BUILD_OBJ_TAG)
