@@ -9,10 +9,10 @@ Unversioned language names retain their existing defaults.
   he@0.2.10      Hyperon Experimental 0.2.10, the release CeTTa's HE forks.
                  CeTTa develops one fork, not several HE versions; its
                  profiles are variants of it: he (the default, the fork with
-                 its deliberate differences), he-compat (Rust's behavior
-                 where he differs, used to run Rust's own tests), extended
-                 and he-dtt (Rust's dependent-types edition: he-compat with
-                 dependent typing).
+                 its deliberate differences), extended, he-dtt (Rust's
+                 dependent-types edition: the repaired release with
+                 dependent typing), and he-compat, deprecated (Rust's
+                 release behavior where he differs).
   petta          Corrected stable PeTTa; extended remains an explicit profile.
                  petta@stable-fixed names this same current contract. The
                  historical 1.0.6 endpoint is no longer registered. Imports

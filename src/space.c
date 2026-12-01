@@ -17755,9 +17755,11 @@ Atom *get_grounded_type(Arena *a, Atom *atom) {
     case GV_BOOL:   return atom_symbol_literal(a, "Bool");
     case GV_STRING: return atom_symbol_literal(a, "String");
     case GV_SPACE: {
-        /* Hyperon types every space SpaceType. */
-        if (eval_current_uses_rust_he_compat_semantics &&
-            eval_current_uses_rust_he_compat_semantics())
+        /* Hyperon types every space SpaceType; extended types a space by
+         * its kind. */
+        if (eval_current_language_id && eval_current_language_id() == CETTA_LANGUAGE_HE &&
+            !(eval_current_profile_enables_cetta_extensions &&
+              eval_current_profile_enables_cetta_extensions()))
             return atom_symbol_literal(a, "SpaceType");
         const Space *space = (const Space *)atom->ground.ptr;
         const char *space_type = "atom";

@@ -50,6 +50,9 @@ static __thread bool g_rational_literals_enabled = true;
  * upstream HE, another script's digits fail the read. */
 #define PARSER_HE_NUMBERS 1u
 #define PARSER_ANY_DIGITS 2u
+/* PARSER_HE_EXPONENTS: in HE, a float may be written with an exponent and
+ * no fraction (1e300), as Hyperon writes it. */
+#define PARSER_HE_EXPONENTS 4u
 static __thread uint8_t g_he_numbers = 0u;
 static __thread bool g_runtime_data_symbols = false;
 static __thread bool g_universal_name_syntax_enabled = false;
@@ -154,6 +157,10 @@ bool parser_set_unicode_decimal_digits(bool enabled) {
 
 bool parser_set_he_number_grammar(bool enabled) {
     return parser_set_he_numbers_bit(PARSER_HE_NUMBERS, enabled);
+}
+
+bool parser_set_he_exponent_floats(bool enabled) {
+    return parser_set_he_numbers_bit(PARSER_HE_EXPONENTS, enabled);
 }
 
 bool parser_set_namespace_sugar_enabled(bool enabled) {
@@ -867,6 +874,25 @@ static size_t parser_skip_decimal_digits(const char *tok, size_t length, size_t 
     return at;
 }
 
+/* [+-]?[0-9]+[eE][+-]?[0-9]+: a float with an exponent and no fraction. */
+static bool parser_ascii_exponent_float(const char *tok) {
+    const char *at = tok;
+    if (*at == '+' || *at == '-')
+        at++;
+    const char *start = at;
+    while (*at >= '0' && *at <= '9')
+        at++;
+    if (at == start || (*at != 'e' && *at != 'E'))
+        return false;
+    at++;
+    if (*at == '+' || *at == '-')
+        at++;
+    start = at;
+    while (*at >= '0' && *at <= '9')
+        at++;
+    return at != start && *at == '\0';
+}
+
 /* What HE's grammar reads `tok` as: [+-]?\d+ an integer, [+-]?\d+\.\d+ or
  * [+-]?\d+(\.\d+)?[eE][+-]?\d+ a float, anything else a symbol. */
 static ParserHeWordShape parser_he_number_shape(const char *tok, size_t length) {
@@ -1073,6 +1099,16 @@ static inline ParserWordValue parser_ground_word(Arena *a, TermUniverse *univers
 
     bool has_dot = strchr(number, '.') != NULL;
     if (!has_dot) {
+        /* HE also reads a float written with an exponent and no fraction,
+         * such as 1e300 or 2E-3; strtod alone would also take words such
+         * as inf or nan, so the shape is checked first. */
+        if ((policy.he_numbers & PARSER_HE_EXPONENTS) &&
+            parser_ascii_exponent_float(number)) {
+            char *fendp;
+            double fval = strtod(number, &fendp);
+            if (*fendp == '\0')
+                return parser_word_float(a, universe, fval);
+        }
         if (policy.rational_literals && strchr(number, '/')) {
             ParserWordValue rational = parser_word_exact(a, universe, number, true);
             if (universe ? rational.id != CETTA_ATOM_ID_NONE

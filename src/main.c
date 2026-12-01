@@ -2201,6 +2201,8 @@ typedef struct {
     bool parser_unicode_digits_old;
     bool parser_he_numbers_set;
     bool parser_he_numbers_old;
+    bool parser_he_exponents_set;
+    bool parser_he_exponents_old;
     bool parser_universal_names_set;
     bool parser_universal_names_old;
     bool parser_list_syntax_set;
@@ -2280,6 +2282,10 @@ static bool cetta_main_cleanup(CettaMainCleanup *cleanup) {
     if (cleanup->parser_he_numbers_set) {
         parser_set_he_number_grammar(cleanup->parser_he_numbers_old);
         cleanup->parser_he_numbers_set = false;
+    }
+    if (cleanup->parser_he_exponents_set) {
+        parser_set_he_exponent_floats(cleanup->parser_he_exponents_old);
+        cleanup->parser_he_exponents_set = false;
     }
     if (cleanup->parser_universal_names_set) {
         parser_set_universal_name_syntax_enabled(
@@ -3869,6 +3875,10 @@ static int cetta_main(int argc, char **argv) {
     cleanup.parser_he_numbers_old = parser_set_he_number_grammar(
         cetta_language_uses_rust_he_compat_semantics(lang->id, profile));
     cleanup.parser_he_numbers_set = true;
+    /* Every HE profile reads 1e300 as a float. */
+    cleanup.parser_he_exponents_old = parser_set_he_exponent_floats(
+        lang->id == CETTA_LANGUAGE_HE);
+    cleanup.parser_he_exponents_set = true;
     cleanup.parser_universal_names_old =
         parser_set_universal_name_syntax_enabled(
             lang->id == CETTA_LANGUAGE_PRIME);

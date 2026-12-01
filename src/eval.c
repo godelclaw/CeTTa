@@ -4252,6 +4252,11 @@ bool eval_current_uses_rust_he_compat_semantics(void) {
                                                         session->profile);
 }
 
+bool eval_current_profile_enables_cetta_extensions(void) {
+    const CettaProfile *profile = active_eval_session()->profile;
+    return profile && profile->enable_cetta_extensions;
+}
+
 bool eval_current_profile_enables_dependent_telescope(void) {
     return g_active_dependent_telescope;
 }

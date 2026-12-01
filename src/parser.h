@@ -206,6 +206,7 @@ void parser_host_projection_v1_set_namespace_sugar(
 bool parser_set_rational_literals_enabled(bool enabled);
 bool parser_set_unicode_decimal_digits(bool enabled);
 bool parser_set_he_number_grammar(bool enabled);
+bool parser_set_he_exponent_floats(bool enabled);
 bool parser_rational_literals_enabled(void);
 
 /* Prime's reflective syntax: @e, *n, and structurally named $@e variables.

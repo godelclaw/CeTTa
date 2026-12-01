@@ -85,7 +85,7 @@ implementation, and a program is written for one of them.
 | `--lang` | Language | Profiles (`--profile`) |
 |---|---|---|
 | `petta` (default) | Corrected stable PeTTa | `extended` adds CeTTa's labeled extensions; `typecheck-v2` and `typecheck-v3` add opt-in native type checking (`petta@1.1`); `petta@1.1.c` is the typed line with declarations as call contracts |
-| `he` | Hyperon Experimental MeTTa 0.2.10, in CeTTa's fork | `he` (default) is the fork with its deliberate differences; `he-compat` keeps the Rust implementation's behavior where `he` differs; `extended` adds CeTTa's labeled extensions; `he-dtt` is Rust Hyperon Experimental's dependent-types edition, `he-compat` with dependent typing |
+| `he` | Hyperon Experimental MeTTa 0.2.10, in CeTTa's fork | `he` (default) is the fork with its deliberate differences; `extended` adds CeTTa's labeled extensions; `he-dtt` is Rust Hyperon Experimental's dependent-types edition, the repaired release with dependent typing; `he-compat`, deprecated, keeps the Rust release's behavior where `he` differs |
 | `prime` | Experimental local Prime adapter, very much a work in progress | Frozen compatibility endpoint `prime@0.0.1` |
 | `hol-light` | the HOL Light kernel, checking HOLR proof streams | `standard` (default), `open`, `sealed` |
 | `rhocalc` | the reflective higher-order rho-calculus | `strict-core`, `cost`, `rhometta` |
