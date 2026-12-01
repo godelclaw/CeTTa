@@ -125,9 +125,7 @@
    (function (chain (eval (__cetta_lib_system_write $stream $bytes)) $result
      (return $result))))
 
-(= (system:cwd)
-   (function (chain (eval (__cetta_lib_system_cwd ())) $result
-     (return $result))))
+(= (system:cwd) (__cetta_lib_system_cwd ()))
 
 ; The canonical directory of the top-level entry file, independent of imports.
 (= (system:entry-directory)
@@ -135,13 +133,9 @@
      (return $result))))
 
 ; The runtime's library and language-data root, independent of the entry file.
-(= (system:runtime-root)
-   (function (chain (eval (__cetta_lib_system_runtime_root ())) $result
-     (return $result))))
+(= (system:runtime-root) (__cetta_lib_system_runtime_root ()))
 
-(= (system:monotonic-ns)
-   (function (chain (eval (__cetta_lib_system_monotonic_ns ())) $result
-     (return $result))))
+(= (system:monotonic-ns) (__cetta_lib_system_monotonic_ns ()))
 
 ; Time one explicitly delayed Prime computation.  Each `case` is a demand
 ; boundary: the start clock is read before the suspension is forced, and the
