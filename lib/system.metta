@@ -95,25 +95,10 @@
    (function (case (__cetta_lib_system_read_line $milliseconds)
      (($result (return $result))))))
 
-(= (system:args)
-   (function
-     (case (__cetta_lib_system_args ())
-       (($result (return $result))))))
-
-(= (system:arg $index)
-   (function
-     (case (__cetta_lib_system_arg $index)
-       (($result (return $result))))))
-
-(= (system:argc)
-   (function
-     (case (__cetta_lib_system_arg_count ())
-       (($result (return $result))))))
-
-(= (system:has-args)
-   (function
-     (case (__cetta_lib_system_has_args ())
-       (($result (return $result))))))
+(= (system:args) (__cetta_lib_system_args ()))
+(= (system:arg $index) (__cetta_lib_system_arg $index))
+(= (system:argc) (__cetta_lib_system_arg_count ()))
+(= (system:has-args) (__cetta_lib_system_has_args ()))
 
 (= (system:getenv-or-default $name $default)
    (function

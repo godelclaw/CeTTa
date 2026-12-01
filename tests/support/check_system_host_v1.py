@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""system:wall-time-ns, system:cpu-time-ns and system:notify in HE, PeTTa
-and Prime.
+"""System clocks, notifications and command-line argument queries.
 
 system:wall-time-ns must be an integer within a second of time.time_ns().
 system:cpu-time-ns is the processor time the process has used: positive
@@ -153,6 +152,29 @@ def check(binary, dialect, work, failures):
     return 14
 
 
+def check_he_arguments(binary, work, failures):
+    script = os.path.join(work, "argv.metta")
+    with open(script, "w", encoding="utf-8") as file:
+        file.write("""!(import! &self system)
+!(system:has-args)
+!(system:argc)
+!(system:args)
+!(system:arg 0)
+!(system:arg 1)
+""")
+    wanted = ["[()]", "[True]", "[2]", "[(first second)]", "[first]", "[second]"]
+    profiles = ("he-compat", "he-dtt", "extended")
+    for profile in profiles:
+        result = subprocess.run(
+            [binary, "--lang", "he", "--profile", profile, script, "first", "second"],
+            capture_output=True, text=True, timeout=30,
+        )
+        got = result.stdout.splitlines()
+        if result.returncode or got != wanted:
+            failures.append((profile, "arguments", got, wanted))
+    return len(profiles)
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     failures, checked = [], 0
@@ -162,6 +184,10 @@ def main():
                 checked += check(binary, dialect, work, failures)
             except (AssertionError, subprocess.TimeoutExpired) as error:
                 failures.append((dialect, "run", str(error)[:300], "an answer"))
+        try:
+            checked += check_he_arguments(binary, work, failures)
+        except subprocess.TimeoutExpired as error:
+            failures.append(("he", "arguments", str(error)[:300], "an answer"))
     for dialect, what, got, wanted in failures[:20]:
         print(f"MISMATCH {dialect} {what}\n  got    {got!r}\n  wanted {wanted!r}")
     print(f"system-host: {checked} cases in {len(DIALECTS)} dialects, {len(failures)} mismatches")
