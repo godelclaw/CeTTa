@@ -1,8 +1,9 @@
-; Arithmetic as HE-fixed answers it: an integer result outside 64 bits is an
-; IntegerOverflow error, a float is printed in Rust's shortest form, an
-; integer power is taken by repeated squaring, division refuses a symbol, a
-; float index is truncated, and a space is typed SpaceType. The
-; dependent-types edition types get-type (-> Atom Atom).
+; Arithmetic as HE-fixed answers it: an integer is exact at any size, also
+; where it is read or unified with an equal float, a float is printed in
+; Rust's shortest form, an integer power is taken by repeated squaring,
+; division refuses a symbol, a float index is truncated, and a space is
+; typed SpaceType. The dependent-types edition types get-type
+; (-> Atom Atom).
 !(collapse (+ 9223372036854775807 1))
 !(collapse (- -9223372036854775808 1))
 !(collapse (* 4611686018427387904 2))
@@ -29,3 +30,6 @@
 !(collapse (unique-atom a))
 !(get-type get-type)
 !(get-type &self)
+!(collapse 340282366920938463463374607431768211456)
+!(collapse (unify 9223372036854775808 9223372036854775808.0 yes no))
+!(collapse (unify 9223372036854775809 9223372036854775808.0 yes no))

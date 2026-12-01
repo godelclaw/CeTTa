@@ -26671,7 +26671,7 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 			fail=$$((fail + 1)); \
 		fi; \
 	done; \
-	for profile in he extended; do \
+	for profile in he extended he-dtt; do \
 		result=$$($(CETTA_BIN_INVOKE) --profile "$$profile" --lang he tests/profile_he_wide_index.metta 2>&1); \
 		if [ "$$result" = "$$(cat tests/profile_he_wide_index.expected)" ]; then \
 			echo "PASS: $$profile finds a wide index out of bounds"; pass=$$((pass + 1)); \

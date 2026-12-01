@@ -45,11 +45,12 @@ static __thread bool g_rational_literals_enabled = true;
 /* PARSER_HE_NUMBERS: number tokens follow HE's grammar, Rust HE's
  * tokenizer: an integer is [+-]?\d+ and a float [+-]?\d+\.\d+ or
  * [+-]?\d+(\.\d+)?[eE][+-]?\d+, where \d is a decimal digit of any script;
- * any other word is a symbol. PARSER_ANY_DIGITS: such a number reads its
- * digits of any script by their value, as HE-fixed does; without it, as
- * upstream HE, another script's digits fail the read. */
+ * any other word is a symbol. PARSER_HE_FIXED_NUMBERS: such a number reads
+ * as HE-fixed reads it, its digits of any script by their value and an
+ * integer of any size exactly; without it, as upstream HE, another
+ * script's digits, or an integer outside 64 bits, fail the read. */
 #define PARSER_HE_NUMBERS 1u
-#define PARSER_ANY_DIGITS 2u
+#define PARSER_HE_FIXED_NUMBERS 2u
 /* PARSER_HE_EXPONENTS: in HE, a float may be written with an exponent and
  * no fraction (1e300), as Hyperon writes it. */
 #define PARSER_HE_EXPONENTS 4u
@@ -151,8 +152,8 @@ static bool parser_set_he_numbers_bit(uint8_t bit, bool enabled) {
     return old;
 }
 
-bool parser_set_unicode_decimal_digits(bool enabled) {
-    return parser_set_he_numbers_bit(PARSER_ANY_DIGITS, enabled);
+bool parser_set_he_fixed_numbers(bool enabled) {
+    return parser_set_he_numbers_bit(PARSER_HE_FIXED_NUMBERS, enabled);
 }
 
 bool parser_set_he_number_grammar(bool enabled) {
@@ -1020,14 +1021,18 @@ static inline __attribute__((always_inline)) ParserWordValue parser_ground_he_wo
     ParserWordValue unread = universe
         ? (ParserWordValue){.id = CETTA_ATOM_ID_NONE}
         : (ParserWordValue){.atom = NULL};
-    if (ascii != tok && !(policy.he_numbers & PARSER_ANY_DIGITS))
+    if (ascii != tok && !(policy.he_numbers & PARSER_HE_FIXED_NUMBERS))
         return unread;
     char *end;
     errno = 0;
     if (shape == PARSER_HE_WORD_INTEGER) {
         long long value = strtoll(ascii, &end, 10);
-        return *end == '\0' && errno == 0
-            ? parser_word_int(a, universe, (int64_t)value) : unread;
+        if (*end == '\0' && errno == 0)
+            return parser_word_int(a, universe, (int64_t)value);
+        if (*end == '\0' && errno == ERANGE &&
+            (policy.he_numbers & PARSER_HE_FIXED_NUMBERS))
+            return parser_word_exact(a, universe, ascii, false);
+        return unread;
     }
     /* A float out of range is infinite or zero, as HE reads it. */
     double value = strtod(ascii, &end);

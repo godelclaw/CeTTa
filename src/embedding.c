@@ -120,7 +120,7 @@ typedef struct {
     CettaEvalGc *collector;
     CettaRuntimeStatsOwner *stats;
     bool rationals, universal, lists, namespaces, petta_scalars;
-    bool unicode_digits, he_numbers, he_exponents;
+    bool he_fixed_numbers, he_numbers, he_exponents;
     CettaSurvivorAllocationScope allocation_role;
     ParserDocumentBackendScope reader;
     CettaEvalCancellationScope cancellation;
@@ -330,7 +330,7 @@ static void scope_enter(cetta_engine_t *engine, EmbeddingScope *scope) {
         cetta_language_uses_rust_he_compat_semantics(engine->language, engine->profile));
     scope->he_exponents = parser_set_he_exponent_floats(
         engine->language == CETTA_LANGUAGE_HE);
-    scope->unicode_digits = parser_set_unicode_decimal_digits(
+    scope->he_fixed_numbers = parser_set_he_fixed_numbers(
         engine->language == CETTA_LANGUAGE_HE && engine->profile == cetta_profile_he_dtt());
     scope->universal = parser_set_universal_name_syntax_enabled(false);
     scope->lists = parser_set_list_syntax_enabled(
@@ -355,7 +355,7 @@ static void scope_leave(EmbeddingScope *scope) {
     parser_set_namespace_sugar_enabled(scope->namespaces);
     parser_set_list_syntax_enabled(scope->lists);
     parser_set_universal_name_syntax_enabled(scope->universal);
-    parser_set_unicode_decimal_digits(scope->unicode_digits);
+    parser_set_he_fixed_numbers(scope->he_fixed_numbers);
     parser_set_he_number_grammar(scope->he_numbers);
     parser_set_he_exponent_floats(scope->he_exponents);
     parser_set_rational_literals_enabled(scope->rationals);

@@ -1561,18 +1561,6 @@ static bool numeric_arg_is_integral(const NumArg *arg) {
  * does; its separate value equality remains exact. */
 /* HE-fixed answers an integer result outside 64 bits with IntegerOverflow,
  * where upstream wraps it; he-dtt follows HE-fixed. */
-static bool grounded_integer_overflow_is_error(void) {
-    return space_session_he_dtt && space_session_he_dtt() &&
-        eval_current_language_id &&
-        eval_current_language_id() == CETTA_LANGUAGE_HE;
-}
-
-static Atom *grounded_integer_overflow(Arena *a, Atom *head, Atom **args,
-                                       uint32_t nargs) {
-    return grounded_raise(a, head, args, nargs,
-                          atom_symbol(a, "IntegerOverflow"));
-}
-
 static bool grounded_compares_numbers_exactly(void) {
     CettaLanguageId language = eval_current_language_id
         ? eval_current_language_id() : CETTA_LANGUAGE_HE;
@@ -2841,7 +2829,7 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
     /* Hyperon's numbers have no rationals: there 2/3 is a symbol. */
     bool old_rational_literals = parser_set_rational_literals_enabled(
         !grounded_uses_rust_numbers());
-    bool old_unicode_digits = parser_set_unicode_decimal_digits(
+    bool old_he_fixed_numbers = parser_set_he_fixed_numbers(
         space_session_he_dtt && space_session_he_dtt());
     bool old_he_numbers = parser_set_he_number_grammar(
         eval_current_uses_rust_he_compat_semantics());
@@ -2854,7 +2842,7 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
         Atom *parsed = parser_read_source_form_n(a, args[0]->ground.sval,
                                                  args[0]->ground.slen);
         parser_set_rational_literals_enabled(old_rational_literals);
-        parser_set_unicode_decimal_digits(old_unicode_digits);
+        parser_set_he_fixed_numbers(old_he_fixed_numbers);
         parser_set_he_number_grammar(old_he_numbers);
         parser_set_he_exponent_floats(old_he_exponents);
         if (!parsed)
@@ -2878,7 +2866,7 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
     if (require_all_input &&
         !parser_text_well_formed_n(args[0]->ground.sval, args[0]->ground.slen)) {
         parser_set_rational_literals_enabled(old_rational_literals);
-        parser_set_unicode_decimal_digits(old_unicode_digits);
+        parser_set_he_fixed_numbers(old_he_fixed_numbers);
         parser_set_he_number_grammar(old_he_numbers);
         parser_set_he_exponent_floats(old_he_exponents);
         return grounded_raise(a, head, args, nargs,
@@ -2889,7 +2877,7 @@ static Atom *grounded_parse_text(Arena *a, Atom *head, Atom **args,
     Atom *parsed = parse_data_sexpr_n(a, args[0]->ground.sval, args[0]->ground.slen,
                                  &pos);
     parser_set_rational_literals_enabled(old_rational_literals);
-    parser_set_unicode_decimal_digits(old_unicode_digits);
+    parser_set_he_fixed_numbers(old_he_fixed_numbers);
     parser_set_he_number_grammar(old_he_numbers);
     parser_set_he_exponent_floats(old_he_exponents);
     if (!parsed)
@@ -3373,8 +3361,6 @@ static inline __attribute__((always_inline)) Atom *grounded_math_function(
             if (args[0]->kind == ATOM_GROUNDED &&
                 args[0]->ground.gkind == GV_INT) {
                 if (args[0]->ground.ival == INT64_MIN) {
-                    if (grounded_integer_overflow_is_error())
-                        return grounded_integer_overflow(a, head, args, nargs);
 #if CETTA_BUILD_WITH_GMP
                     mpz_t z;
                     mpz_init(z);
@@ -4810,8 +4796,6 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
             case CETTA_EXACT_INTEGER_UNDEFINED:
                 return grounded_division_by_zero(a, head, args, nargs);
             case CETTA_EXACT_INTEGER_PROMOTE:
-                if (grounded_integer_overflow_is_error())
-                    return grounded_integer_overflow(a, head, args, nargs);
                 break;
             }
             return eval_integer_binary_gmp(a, head, head_id, args, nargs, &na, &nb,
@@ -4821,10 +4805,8 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
             if (bi == 0)
                 return grounded_division_by_zero(a, head, args, nargs);
             if (ai == INT64_MIN && bi == -1)
-                return grounded_integer_overflow_is_error()
-                    ? grounded_integer_overflow(a, head, args, nargs)
-                    : eval_integer_binary_gmp(a, head, head_id, args, nargs, &na, &nb,
-                                              prefer_rationals, rust_numbers);
+                return eval_integer_binary_gmp(a, head, head_id, args, nargs, &na, &nb,
+                                               prefer_rationals, rust_numbers);
             if (ai % bi == 0)
                 return atom_int(a, ai / bi);
             if (prefer_rationals || grounded_petta_prefers_rationals())
