@@ -3,6 +3,7 @@
 #include "library.h"
 #include "eval.h"
 #include "native_sha256.h"
+#include "utf8.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1141,6 +1142,607 @@ static bool link_mode(Atom *atom, bool *follow, MetadataExtra *extra) {
     return false;
 }
 
+/* ── POSIX glob matching CPython glob.glob semantics ─────────────────────── */
+
+enum { FS_GLOB_MAX_DEPTH = 256u };
+
+typedef struct {
+    char **items;
+    size_t *lens;
+    bool *maybe_dir;
+    size_t len;
+    size_t cap;
+} GlobList;
+
+static void glob_list_free(GlobList *list) {
+    if (!list) return;
+    for (size_t i = 0u; i < list->len; ++i) free(list->items[i]);
+    free(list->items);
+    free(list->lens);
+    free(list->maybe_dir);
+    list->items = NULL;
+    list->lens = NULL;
+    list->maybe_dir = NULL;
+    list->len = 0u;
+    list->cap = 0u;
+}
+
+static bool glob_list_push_owned(GlobList *list, char *owned, size_t len, bool maybe_dir) {
+    if (!owned) return false;
+    if (list->len == list->cap) {
+        size_t next = list->cap ? list->cap * 2u : 16u;
+        if (next < list->cap || next > SIZE_MAX / sizeof(char *)) {
+            free(owned);
+            return false;
+        }
+        char **ni = realloc(list->items, next * sizeof(char *));
+        if (!ni) { free(owned); return false; }
+        list->items = ni;
+        size_t *nl = realloc(list->lens, next * sizeof(size_t));
+        if (!nl) { free(owned); return false; }
+        list->lens = nl;
+        bool *nm = realloc(list->maybe_dir, next * sizeof(bool));
+        if (!nm) { free(owned); return false; }
+        list->maybe_dir = nm;
+        list->cap = next;
+    }
+    list->items[list->len] = owned;
+    list->lens[list->len] = len;
+    list->maybe_dir[list->len] = maybe_dir;
+    list->len++;
+    return true;
+}
+
+static bool glob_list_push_copy(GlobList *list, const char *s, size_t len, bool maybe_dir) {
+    char *copy = malloc(len + 1u);
+    if (!copy) return false;
+    if (len) memcpy(copy, s, len);
+    copy[len] = '\0';
+    return glob_list_push_owned(list, copy, len, maybe_dir);
+}
+
+static bool glob_has_magic(const char *s, size_t len) {
+    for (size_t i = 0u; i < len; ++i)
+        if (s[i] == '*' || s[i] == '?' || s[i] == '[') return true;
+    return false;
+}
+
+static bool glob_is_hidden(const char *s, size_t len) {
+    return len > 0u && s[0] == '.';
+}
+
+static bool glob_is_recursive(const char *s, size_t len) {
+    return len == 2u && s[0] == '*' && s[1] == '*';
+}
+
+static void glob_decode_unit(const char *s, size_t len, size_t pos,
+                             uint32_t *scalar_out, uint32_t *width_out) {
+    uint32_t scalar = 0u, width = 1u;
+    if (cetta_utf8_decode_one((const uint8_t *)s, len, pos, &scalar, &width)) {
+        *scalar_out = scalar;
+        *width_out = width;
+    } else {
+        /* PEP 383 surrogateescape mapping for non-UTF-8 raw POSIX filename bytes. */
+        *scalar_out = 0xDC00u + (uint32_t)(uint8_t)s[pos];
+        *width_out = 1u;
+    }
+}
+
+static size_t glob_bracket_close(const char *pat, size_t pat_len, size_t start) {
+    size_t j = start;
+    if (j < pat_len && pat[j] == '!') j++;
+    if (j < pat_len && pat[j] == ']') j++;
+    while (j < pat_len && pat[j] != ']') j++;
+    return j < pat_len ? j : SIZE_MAX;
+}
+
+static bool glob_bracket_match(const char *pat, size_t start, size_t close_j, uint32_t target) {
+    bool negate = (start < close_j && pat[start] == '!');
+    size_t p = negate ? start + 1u : start;
+    bool in_set = false;
+    while (p < close_j) {
+        uint32_t c1 = 0u, w1 = 1u;
+        glob_decode_unit(pat, close_j, p, &c1, &w1);
+        size_t next = p + (size_t)w1;
+        if (next < close_j && pat[next] == '-' && next + 1u < close_j) {
+            uint32_t c2 = 0u, w2 = 1u;
+            glob_decode_unit(pat, close_j, next + 1u, &c2, &w2);
+            if (c1 <= target && target <= c2) in_set = true;
+            p = next + 1u + (size_t)w2;
+        } else {
+            if (target == c1) in_set = true;
+            p = next;
+        }
+    }
+    return negate ? !in_set : in_set;
+}
+
+/* Linear-stack, O(|pat| * |str|) CPython fnmatchcase over UTF-8/POSIX bytes. */
+static bool glob_fnmatch(const char *pat, size_t pat_len,
+                         const char *str, size_t str_len) {
+    size_t pi = 0u, si = 0u;
+    size_t star_pi = SIZE_MAX, star_si = 0u;
+    while (si < str_len) {
+        if (pi < pat_len && pat[pi] == '*') {
+            while (pi < pat_len && pat[pi] == '*') pi++;
+            star_pi = pi;
+            star_si = si;
+        } else if (pi < pat_len && pat[pi] == '?') {
+            uint32_t sc = 0u, sw = 1u;
+            glob_decode_unit(str, str_len, si, &sc, &sw);
+            pi++;
+            si += (size_t)sw;
+        } else if (pi < pat_len && pat[pi] == '[') {
+            size_t close_j = glob_bracket_close(pat, pat_len, pi + 1u);
+            uint32_t sc = 0u, sw = 1u;
+            glob_decode_unit(str, str_len, si, &sc, &sw);
+            if (close_j == SIZE_MAX) {
+                if (sc == (uint32_t)'[') {
+                    pi++;
+                    si += (size_t)sw;
+                    continue;
+                }
+                goto backtrack;
+            }
+            if (glob_bracket_match(pat, pi + 1u, close_j, sc)) {
+                pi = close_j + 1u;
+                si += (size_t)sw;
+                continue;
+            }
+            goto backtrack;
+        } else if (pi < pat_len) {
+            uint32_t pc = 0u, pw = 1u, sc = 0u, sw = 1u;
+            glob_decode_unit(pat, pat_len, pi, &pc, &pw);
+            glob_decode_unit(str, str_len, si, &sc, &sw);
+            if (pw == sw && memcmp(pat + pi, str + si, (size_t)pw) == 0) {
+                pi += (size_t)pw;
+                si += (size_t)sw;
+                continue;
+            }
+            goto backtrack;
+        } else {
+        backtrack:
+            if (star_pi == SIZE_MAX) return false;
+            uint32_t sc = 0u, sw = 1u;
+            glob_decode_unit(str, str_len, star_si, &sc, &sw);
+            star_si += (size_t)sw;
+            si = star_si;
+            pi = star_pi;
+        }
+    }
+    while (pi < pat_len && pat[pi] == '*') pi++;
+    return pi == pat_len;
+}
+
+static void glob_posix_split(const char *p, size_t len,
+                             size_t *head_len_out, size_t *tail_off_out,
+                             size_t *tail_len_out) {
+    size_t split_pos = 0u;
+    for (size_t k = len; k > 0u; --k) {
+        if (p[k - 1u] == '/') {
+            split_pos = k;
+            break;
+        }
+    }
+    size_t head_len = split_pos;
+    bool all_slash = true;
+    for (size_t k = 0u; k < head_len; ++k) {
+        if (p[k] != '/') {
+            all_slash = false;
+            break;
+        }
+    }
+    if (head_len > 0u && !all_slash) {
+        while (head_len > 0u && p[head_len - 1u] == '/') head_len--;
+    }
+    *head_len_out = head_len;
+    *tail_off_out = split_pos;
+    *tail_len_out = len - split_pos;
+}
+
+static char *glob_posix_join(const char *a, size_t a_len,
+                             const char *b, size_t b_len, size_t *out_len) {
+    if (b_len > 0u && b[0] == '/') {
+        char *res = malloc(b_len + 1u);
+        if (!res) return NULL;
+        memcpy(res, b, b_len);
+        res[b_len] = '\0';
+        if (out_len) *out_len = b_len;
+        return res;
+    }
+    if (a_len == 0u) {
+        char *res = malloc(b_len + 1u);
+        if (!res) return NULL;
+        if (b_len) memcpy(res, b, b_len);
+        res[b_len] = '\0';
+        if (out_len) *out_len = b_len;
+        return res;
+    }
+    bool need_slash = a[a_len - 1u] != '/';
+    if (b_len > SIZE_MAX - 1u - (size_t)need_slash ||
+        a_len > SIZE_MAX - 1u - (size_t)need_slash - b_len)
+        return NULL;
+    size_t total = a_len + (size_t)need_slash + b_len;
+    char *res = malloc(total + 1u);
+    if (!res) return NULL;
+    memcpy(res, a, a_len);
+    if (need_slash) res[a_len] = '/';
+    if (b_len) memcpy(res + a_len + (size_t)need_slash, b, b_len);
+    res[total] = '\0';
+    if (out_len) *out_len = total;
+    return res;
+}
+
+/* Matches CPython glob._join(a, b): empty operand returns the other verbatim. */
+static char *glob_join_nonempty(const char *a, size_t a_len,
+                                const char *b, size_t b_len, size_t *out_len) {
+    if (a_len == 0u) {
+        char *res = malloc(b_len + 1u);
+        if (!res) return NULL;
+        if (b_len) memcpy(res, b, b_len);
+        res[b_len] = '\0';
+        if (out_len) *out_len = b_len;
+        return res;
+    }
+    if (b_len == 0u) {
+        char *res = malloc(a_len + 1u);
+        if (!res) return NULL;
+        memcpy(res, a, a_len);
+        res[a_len] = '\0';
+        if (out_len) *out_len = a_len;
+        return res;
+    }
+    return glob_posix_join(a, a_len, b, b_len, out_len);
+}
+
+static bool glob_lexists(const char *path) {
+    struct stat st;
+    return path && path[0] != '\0' && lstat(path, &st) == 0;
+}
+
+static bool glob_isdir(const char *path) {
+    struct stat st;
+    return path && path[0] != '\0' && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool glob_listdir(const char *dirname, size_t dirname_len, bool dironly,
+                         GlobList *out, bool *interrupted) {
+    const char *open_path = dirname_len > 0u ? dirname : ".";
+    DIR *dir = opendir(open_path);
+    if (!dir) return true; /* Missing, non-directory, EACCES, ELOOP -> empty. */
+    int dfd = dirfd(dir);
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (eval_native_interrupted()) {
+            *interrupted = true;
+            closedir(dir);
+            return false;
+        }
+        const char *ename = entry->d_name;
+        if (ename[0] == '.' && (ename[1] == '\0' || (ename[1] == '.' && ename[2] == '\0')))
+            continue;
+        bool is_dir = false;
+        bool maybe_dir = false;
+        if (entry->d_type == DT_DIR) {
+            is_dir = true;
+            maybe_dir = true;
+        } else if (entry->d_type == DT_LNK || entry->d_type == DT_UNKNOWN) {
+            maybe_dir = true;
+            if (dironly) {
+                struct stat st;
+                if (dfd >= 0 && fstatat(dfd, ename, &st, 0) == 0 && S_ISDIR(st.st_mode))
+                    is_dir = true;
+            }
+        }
+        if (dironly && !is_dir) continue;
+        if (!glob_list_push_copy(out, ename, strlen(ename), maybe_dir)) {
+            closedir(dir);
+            return false;
+        }
+    }
+    closedir(dir);
+    return true;
+}
+
+static bool glob_glob0(const char *dirname, size_t dirname_len,
+                       const char *basename, size_t basename_len,
+                       GlobList *out) {
+    if (basename_len > 0u) {
+        size_t full_len = 0u;
+        char *full = glob_join_nonempty(dirname, dirname_len, basename, basename_len, &full_len);
+        if (!full) return false;
+        bool exists = glob_lexists(full);
+        free(full);
+        if (exists && !glob_list_push_copy(out, basename, basename_len, false))
+            return false;
+        return true;
+    }
+    if (glob_isdir(dirname)) {
+        if (!glob_list_push_copy(out, "", 0u, false)) return false;
+    }
+    return true;
+}
+
+static bool glob_glob1(const char *dirname, size_t dirname_len,
+                       const char *pattern, size_t pattern_len,
+                       bool dironly, bool include_hidden,
+                       GlobList *out, bool *interrupted) {
+    GlobList names = {0};
+    if (!glob_listdir(dirname, dirname_len, dironly, &names, interrupted)) {
+        glob_list_free(&names);
+        return false;
+    }
+    bool allow_hidden = include_hidden || glob_is_hidden(pattern, pattern_len);
+    for (size_t i = 0u; i < names.len; ++i) {
+        if (!allow_hidden && glob_is_hidden(names.items[i], names.lens[i]))
+            continue;
+        if (!glob_fnmatch(pattern, pattern_len, names.items[i], names.lens[i]))
+            continue;
+        if (!glob_list_push_copy(out, names.items[i], names.lens[i], names.maybe_dir[i])) {
+            glob_list_free(&names);
+            return false;
+        }
+    }
+    glob_list_free(&names);
+    return true;
+}
+
+static bool glob_rlistdir(const char *dirname, size_t dirname_len,
+                          bool dironly, bool include_hidden, uint32_t depth,
+                          GlobList *out, bool *interrupted) {
+    if (depth > FS_GLOB_MAX_DEPTH) return true;
+    GlobList names = {0};
+    if (!glob_listdir(dirname, dirname_len, dironly, &names, interrupted)) {
+        glob_list_free(&names);
+        return false;
+    }
+    for (size_t i = 0u; i < names.len; ++i) {
+        if (eval_native_interrupted()) {
+            *interrupted = true;
+            glob_list_free(&names);
+            return false;
+        }
+        const char *x = names.items[i];
+        size_t x_len = names.lens[i];
+        if (!include_hidden && glob_is_hidden(x, x_len)) continue;
+        if (!glob_list_push_copy(out, x, x_len, names.maybe_dir[i])) {
+            glob_list_free(&names);
+            return false;
+        }
+        if (!names.maybe_dir[i]) continue;
+        size_t sub_dir_len = 0u;
+        char *sub_dir = dirname_len > 0u
+            ? glob_join_nonempty(dirname, dirname_len, x, x_len, &sub_dir_len)
+            : glob_join_nonempty("", 0u, x, x_len, &sub_dir_len);
+        if (!sub_dir) {
+            glob_list_free(&names);
+            return false;
+        }
+        GlobList sub = {0};
+        bool ok = glob_rlistdir(sub_dir, sub_dir_len, dironly, include_hidden,
+                                depth + 1u, &sub, interrupted);
+        free(sub_dir);
+        if (!ok) {
+            glob_list_free(&sub);
+            glob_list_free(&names);
+            return false;
+        }
+        for (size_t j = 0u; j < sub.len; ++j) {
+            size_t joined_len = 0u;
+            char *joined = glob_join_nonempty(x, x_len, sub.items[j], sub.lens[j], &joined_len);
+            if (!joined || !glob_list_push_owned(out, joined, joined_len, sub.maybe_dir[j])) {
+                glob_list_free(&sub);
+                glob_list_free(&names);
+                return false;
+            }
+        }
+        glob_list_free(&sub);
+    }
+    glob_list_free(&names);
+    return true;
+}
+
+static bool glob_glob2(const char *dirname, size_t dirname_len,
+                       bool dironly, bool include_hidden, uint32_t depth,
+                       GlobList *out, bool *interrupted) {
+    if (dirname_len == 0u || glob_isdir(dirname)) {
+        if (!glob_list_push_copy(out, "", 0u, true)) return false;
+    }
+    return glob_rlistdir(dirname, dirname_len, dironly, include_hidden,
+                         depth, out, interrupted);
+}
+
+static bool glob_iglob(const char *pathname, size_t pat_len,
+                       const char *root_dir, size_t root_len,
+                       bool recursive, bool dironly, bool include_hidden,
+                       uint32_t depth, GlobList *out, bool *interrupted) {
+    if (depth > FS_GLOB_MAX_DEPTH) return true;
+    if (eval_native_interrupted()) {
+        *interrupted = true;
+        return false;
+    }
+    size_t head_len = 0u, tail_off = 0u, tail_len = 0u;
+    glob_posix_split(pathname, pat_len, &head_len, &tail_off, &tail_len);
+    const char *tail = pathname + tail_off;
+
+    if (!glob_has_magic(pathname, pat_len)) {
+        if (tail_len > 0u) {
+            size_t full_len = 0u;
+            char *full = glob_join_nonempty(root_dir, root_len, pathname, pat_len, &full_len);
+            if (!full) return false;
+            bool exists = glob_lexists(full);
+            free(full);
+            if (exists && !glob_list_push_copy(out, pathname, pat_len, false))
+                return false;
+        } else {
+            size_t full_len = 0u;
+            char *full = glob_join_nonempty(root_dir, root_len, pathname, head_len, &full_len);
+            if (!full) return false;
+            bool isdir = glob_isdir(full);
+            free(full);
+            if (isdir && !glob_list_push_copy(out, pathname, pat_len, false))
+                return false;
+        }
+        return true;
+    }
+    if (head_len == 0u) {
+        if (recursive && glob_is_recursive(tail, tail_len))
+            return glob_glob2(root_dir, root_len, dironly, include_hidden, depth, out, interrupted);
+        return glob_glob1(root_dir, root_len, tail, tail_len, dironly, include_hidden, out, interrupted);
+    }
+
+    GlobList dirs = {0};
+    bool ok = true;
+    if (head_len != pat_len && glob_has_magic(pathname, head_len)) {
+        char *head_copy = malloc(head_len + 1u);
+        if (!head_copy) return false;
+        memcpy(head_copy, pathname, head_len);
+        head_copy[head_len] = '\0';
+        ok = glob_iglob(head_copy, head_len, root_dir, root_len,
+                        recursive, true, include_hidden, depth + 1u, &dirs, interrupted);
+        free(head_copy);
+    } else {
+        ok = glob_list_push_copy(&dirs, pathname, head_len, true);
+    }
+    if (!ok) {
+        glob_list_free(&dirs);
+        return false;
+    }
+
+    bool base_magic = glob_has_magic(tail, tail_len);
+    bool base_rec = base_magic && recursive && glob_is_recursive(tail, tail_len);
+    for (size_t i = 0u; i < dirs.len; ++i) {
+        if (eval_native_interrupted()) {
+            *interrupted = true;
+            glob_list_free(&dirs);
+            return false;
+        }
+        const char *d = dirs.items[i];
+        size_t d_len = dirs.lens[i];
+        size_t full_d_len = 0u;
+        char *full_d = glob_join_nonempty(root_dir, root_len, d, d_len, &full_d_len);
+        if (!full_d) {
+            glob_list_free(&dirs);
+            return false;
+        }
+        GlobList names = {0};
+        if (base_rec)
+            ok = glob_glob2(full_d, full_d_len, dironly, include_hidden, depth + 1u, &names, interrupted);
+        else if (base_magic)
+            ok = glob_glob1(full_d, full_d_len, tail, tail_len, dironly, include_hidden, &names, interrupted);
+        else
+            ok = glob_glob0(full_d, full_d_len, tail, tail_len, &names);
+        free(full_d);
+        if (!ok) {
+            glob_list_free(&names);
+            glob_list_free(&dirs);
+            return false;
+        }
+        for (size_t j = 0u; j < names.len; ++j) {
+            size_t joined_len = 0u;
+            char *joined = glob_posix_join(d, d_len, names.items[j], names.lens[j], &joined_len);
+            if (!joined || !glob_list_push_owned(out, joined, joined_len, names.maybe_dir[j])) {
+                glob_list_free(&names);
+                glob_list_free(&dirs);
+                return false;
+            }
+        }
+        glob_list_free(&names);
+    }
+    glob_list_free(&dirs);
+    return true;
+}
+
+static bool fs_glob_string_arg(Atom *atom, const char **str_out, size_t *len_out) {
+    if (!atom) return false;
+    atom = atom_prime_held_payload(atom);
+    if (!atom || atom->kind != ATOM_GROUNDED || atom->ground.gkind != GV_STRING)
+        return false;
+    size_t len = atom_string_len(atom);
+    if (len > 0u && memchr(atom->ground.sval, 0, len))
+        return false;
+    *str_out = atom->ground.sval;
+    *len_out = len;
+    return true;
+}
+
+static bool fs_glob_bool_arg(Atom *atom, bool *out) {
+    if (!atom || !out) return false;
+    atom = atom_prime_held_payload(atom);
+    if (!atom) return false;
+    if (atom->kind == ATOM_GROUNDED && atom->ground.gkind == GV_BOOL) {
+        *out = atom->ground.bval;
+        return true;
+    }
+    if (atom_is_symbol(atom, "True") || atom_is_symbol(atom, "true")) {
+        *out = true;
+        return true;
+    }
+    if (atom_is_symbol(atom, "False") || atom_is_symbol(atom, "false")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static Atom *fs_glob(Arena *arena, Atom **args, uint32_t nargs) {
+    if (nargs != 1u && nargs != 3u && nargs != 4u)
+        return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
+                      "expected (fs:glob pattern [recursive include-hidden [root-dir]])");
+    const char *pattern = NULL;
+    size_t pat_len = 0u;
+    if (!fs_glob_string_arg(args[0], &pattern, &pat_len))
+        return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
+                      "expected a NUL-free pattern string");
+    bool recursive = false, include_hidden = false;
+    if (nargs >= 3u) {
+        if (!fs_glob_bool_arg(args[1], &recursive) ||
+            !fs_glob_bool_arg(args[2], &include_hidden))
+            return failed(arena, "fs:invalid-argument", "glob", pattern, 0, 0u, true,
+                          "expected boolean recursive and include-hidden flags");
+    }
+    const char *root_dir = "";
+    size_t root_len = 0u;
+    if (nargs == 4u && !fs_glob_string_arg(args[3], &root_dir, &root_len))
+        return failed(arena, "fs:invalid-argument", "glob", pattern, 0, 0u, true,
+                      "expected a NUL-free root-dir string");
+
+    GlobList results = {0};
+    bool interrupted = false;
+    if (!glob_iglob(pattern, pat_len, root_dir, root_len,
+                    recursive, false, include_hidden, 0u, &results, &interrupted)) {
+        glob_list_free(&results);
+        if (interrupted || eval_native_interrupted()) return NULL;
+        return os_failed(arena, "glob", pattern, ENOMEM, 0u, true);
+    }
+
+    size_t start = 0u;
+    if (results.len > 0u && results.lens[0] == 0u &&
+        (pat_len == 0u || (recursive && pat_len >= 2u && pattern[0] == '*' && pattern[1] == '*'))) {
+        start = 1u;
+    }
+    size_t count = results.len - start;
+    Atom *list = NULL;
+    if (count == 0u) {
+        list = atom_unit(arena);
+    } else {
+        if (count > (size_t)UINT32_MAX) {
+            glob_list_free(&results);
+            return os_failed(arena, "glob", pattern, EOVERFLOW, 0u, true);
+        }
+        Atom **items = arena_alloc(arena, count * sizeof(*items));
+        if (!items) {
+            glob_list_free(&results);
+            return os_failed(arena, "glob", pattern, ENOMEM, 0u, true);
+        }
+        for (size_t i = 0u; i < count; ++i)
+            items[i] = atom_string_n(arena, results.items[start + i], results.lens[start + i]);
+        list = atom_expr(arena, items, (uint32_t)count);
+    }
+    glob_list_free(&results);
+    return atom_expr2(arena, atom_symbol(arena, "fs:glob-matches"), list);
+}
+
 bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
                    Atom **args, uint32_t nargs, CettaCallOutcome *out) {
     if (!head || head->kind != ATOM_SYMBOL) return false;
@@ -1170,12 +1772,14 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
     if (!name) {
         bool abi = atom_is_symbol(head, "__cetta_lib_fs_landlock_abi");
         bool apply = atom_is_symbol(head, "__cetta_lib_fs_landlock_apply");
-        if (!abi && !apply) return false;
+        bool glob_op = atom_is_symbol(head, "__cetta_lib_fs_glob");
+        if (!abi && !apply && !glob_op) return false;
         if (eval_native_interrupted()) {
             *out = cetta_call_interrupted();
             return true;
         }
-        Atom *result = abi && nargs == 1u ? landlock_abi(arena) :
+        Atom *result = glob_op ? fs_glob(arena, args, nargs) :
+            abi && nargs == 1u ? landlock_abi(arena) :
             apply && nargs == 2u ? landlock_apply(arena, args[0], args[1]) :
             os_failed(arena, "landlock-arguments", "", EINVAL, 0, true);
         *out = result ? cetta_call_completed_value(result) : cetta_call_interrupted();

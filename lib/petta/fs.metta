@@ -65,3 +65,6 @@
 (= (fs:walk-selected $owner $links $exclusions $current) (let ($head $fields) (decons-atom $current) (case $head ((fs:walk-entry (let ($path $relative $name $hint $index) $fields (if (fs:walk-excluded $name $exclusions) (fs:walk-advance $owner skip $links $exclusions) (fs:walk-publish $current)))) (fs:failed (let ($reason $operation $path $code $progress $message) $fields (let ($progress-head $progress-fields) (decons-atom $progress) (let ($observed $position) $progress-fields (if (and (== $reason fs:missing) (== $position known-position)) (fs:walk-advance $owner skip $links $exclusions) (fs:walk-publish $current)))))) ($other (fs:walk-publish $current))))))
 (= (fs:metadata-v2 $path $links) (__cetta_lib_fs_metadata $path (fs:observed-v2 $links)))
 (= (fs:sha256-file $path) (__cetta_lib_fs_metadata $path content-sha256))
+(= (fs:glob $pattern) (__cetta_lib_fs_glob $pattern))
+(= (fs:glob $pattern $recursive $include-hidden) (__cetta_lib_fs_glob $pattern $recursive $include-hidden))
+(= (fs:glob $pattern $recursive $include-hidden $root-dir) (__cetta_lib_fs_glob $pattern $recursive $include-hidden $root-dir))

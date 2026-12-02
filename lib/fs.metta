@@ -407,3 +407,22 @@
 (: fs:sha256-file (-> %Undefined% Atom))
 (= (fs:sha256-file $path)
    (function (chain (eval (__cetta_lib_fs_metadata $path content-sha256)) $result (return $result))))
+
+; Expand a POSIX pathname glob pattern (matching CPython glob.glob semantics:
+; raw readdir order, leading-dot filtering unless explicit dot or include-hidden,
+; lstat for literal paths and non-directory wildcards so broken symlinks match,
+; stat-following S_ISDIR for trailing slashes and intermediate wildcard segments,
+; and empty matches for missing or unreadable paths).
+; Returns (fs:glob-matches (PATH ...)) or (fs:failed ...).
+(: __cetta_lib_fs_glob (-> Atom Atom))
+(: __cetta_lib_fs_glob (-> Atom Atom Atom Atom))
+(: __cetta_lib_fs_glob (-> Atom Atom Atom Atom Atom))
+(: fs:glob (-> %Undefined% Atom))
+(: fs:glob (-> %Undefined% %Undefined% %Undefined% Atom))
+(: fs:glob (-> %Undefined% %Undefined% %Undefined% %Undefined% Atom))
+(= (fs:glob $pattern)
+   (function (chain (eval (__cetta_lib_fs_glob $pattern)) $result (return $result))))
+(= (fs:glob $pattern $recursive $include-hidden)
+   (function (chain (eval (__cetta_lib_fs_glob $pattern $recursive $include-hidden)) $result (return $result))))
+(= (fs:glob $pattern $recursive $include-hidden $root-dir)
+   (function (chain (eval (__cetta_lib_fs_glob $pattern $recursive $include-hidden $root-dir)) $result (return $result))))
