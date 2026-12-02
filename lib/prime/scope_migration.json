@@ -182,8 +182,8 @@
     {
       "source": "io.metta",
       "output": "io.metta",
-      "source_sha256": "43e1e67479d7fe543d8e836845cb573c4dc617dda03ff6c29737c9efa64afd2d",
-      "output_sha256": "e07cdb146f32263143fdc072d43105269e25d2095dab4747a66fa2e6a9bbd7bf",
+      "source_sha256": "bc6a562bb14ff6e84536e93f9a6ead53ecde5a61e3bbbedcb6d6f8b56e5c7af9",
+      "output_sha256": "94b2d5669879f79758de9095a718017342b371ae00510a7f2ec85d353a8bdc5e",
       "edits": 17,
       "code_diagnostics": 0
     },
@@ -768,7 +768,8 @@
     {
       "source": "math.metta",
       "generator": "library_spelling.py",
-      "output_sha256": "7768246f3e223071fc3250a924efc0d16cc9d5c641c858ff5ce27d8f4f8d03af"
+      "output_sha256": "1bfff6590833549c6e5d4b259f0150d401195580241ac9e69db4acb85ff75b01",
+      "source_sha256": "e93cc81acba6c0affc9a6f622fa9fe91f85c9b2b1255ecd5e63105673085f1bd"
     },
     {
       "source": "mm0kernel.metta",

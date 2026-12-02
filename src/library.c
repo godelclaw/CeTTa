@@ -13602,8 +13602,10 @@ static bool library_import_native(CettaLibraryContext *ctx, const char *name,
     }
     if (import_bit == CETTA_LIBRARY_DURABLE && !ctx->durable_runtime)
         ctx->durable_runtime = cetta_durable_runtime_new();
-    if (import_bit == CETTA_LIBRARY_IO && !ctx->io_runtime)
+    if (import_bit == CETTA_LIBRARY_IO && !ctx->io_runtime) {
         ctx->io_runtime = cetta_io_runtime_new_with_value_limit(cetta_library_value_byte_limit(ctx));
+        cetta_io_runtime_set_library_context(ctx->io_runtime, ctx);
+    }
     if (import_bit == CETTA_LIBRARY_PY)
         cetta_foreign_enable_objects(ctx->foreign_runtime, registry);
     return true;

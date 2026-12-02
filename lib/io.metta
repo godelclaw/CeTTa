@@ -222,8 +222,9 @@
 ; Direct owned raw TCP listeners, kernel partial I/O, and readiness watch:
 ; (tcp:listen host port backlog [((error-detail structured) (family ipv4|ipv6|unspec) (reuse-addr true|false))])
 ; binds and listens immediately (host "" uses wildcard AI_PASSIVE; port 0 picks
-; an ephemeral port; backlog 0 defaults to 128), completing
-; (tcp:listening LID BOUND-PORT) or (tcp:listen-failed LID TEXT [(tcp:os-error ...)|(tcp:gai-error ...)]).
+; an ephemeral port; explicit backlog including 0 is passed through to listen(2)),
+; completing (tcp:listening LID BOUND-PORT) or
+; (tcp:listen-failed LID TEXT [(tcp:os-error ...)|(tcp:gai-error ...)]).
 ; (tcp:accept LID [nowait]) accepts an incoming connection into an owned direct
 ; raw TCP stream handle, completing (tcp:accepted CONN PEER-HOST PEER-PORT),
 ; (tcp:would-block LID) (with nowait), (tcp:listen-closed LID), or
@@ -236,6 +237,13 @@
 ; executes kernel recv(..., MSG_DONTWAIT) and completes (tcp:received CONN BYTES),
 ; (tcp:eof CONN) (distinct read-EOF leaving the write half open until tcp:shutdown/tcp:close),
 ; (tcp:would-block CONN), or (tcp:failed ...).
+; (tcp:receive-into CONN BUF OFFSET LEN nowait) and (tcp:send-from CONN BUF OFFSET LEN nowait)
+; execute synchronous non-blocking kernel recv/send directly against a bounded slice
+; [OFFSET, OFFSET+LEN) of an owned fixed host_io byte buffer (buffer:new-zeros),
+; releasing the buffer borrow before io:submit returns and leaving BUF unchanged on
+; EAGAIN, EOF, or error; receive-into completes (tcp:received-into CONN COUNT),
+; (tcp:eof CONN), (tcp:would-block CONN), or (tcp:failed ...); send-from completes
+; (tcp:sent-some CONN COUNT), (tcp:would-block CONN), or (tcp:failed ...).
 ; (tcp:watch ((HANDLE MASK) ...)) submits a cooperative kernel poll(2) readiness
 ; watch over owned direct TCP stream and listener handles, completing
 ; (tcp:watched ((HANDLE REVENTS) ...)) with kernel POLL* bitmasks (POLLNVAL=32

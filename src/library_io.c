@@ -27,6 +27,8 @@
 #include <math.h>
 #include <time.h>
 #ifndef __EMSCRIPTEN__
+#include "library_host_io.h"
+#include <inttypes.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -113,7 +115,7 @@ typedef struct CettaIoRequest {
     /* Direct evaluator-owned non-blocking raw TCP sockets & listeners: kernel
      * send/recv(MSG_DONTWAIT), poll(2) readiness watch, distinct read-EOF and
      * write-half shutdown states, and zero userspace send/recv queues. */
-    enum { DIRECT_LISTEN, DIRECT_ACCEPT, DIRECT_STOP, DIRECT_SEND, DIRECT_RECEIVE, DIRECT_SHUTDOWN, DIRECT_CLOSE, DIRECT_WATCH } direct_op;
+    enum { DIRECT_LISTEN, DIRECT_ACCEPT, DIRECT_STOP, DIRECT_SEND, DIRECT_RECEIVE, DIRECT_RECEIVE_INTO, DIRECT_SEND_FROM, DIRECT_SHUTDOWN, DIRECT_CLOSE, DIRECT_WATCH } direct_op;
     uint64_t direct_id;
     bool direct_nowait;
     bool direct_would_block;
@@ -226,6 +228,7 @@ typedef struct CettaIoWsListener {
 } CettaIoWsListener;
 
 struct CettaIoRuntime {
+    struct CettaLibraryContext *library_ctx;
     size_t value_byte_limit;
     uint64_t next_id;
     CettaIoWs *ws;
@@ -319,6 +322,35 @@ static bool io_nonnegative_int_arg(Atom *arg, int64_t *out) {
     } else return false;
     return true;
 }
+
+#ifndef __EMSCRIPTEN__
+static bool io_size_arg(Atom *arg, size_t *out) {
+    if (!arg || !out || arg->kind != ATOM_GROUNDED) return false;
+    if (arg->ground.gkind == GV_INT) {
+        if (arg->ground.ival < 0 || (uint64_t)arg->ground.ival > (uint64_t)SIZE_MAX) return false;
+        *out = (size_t)arg->ground.ival;
+        return true;
+    }
+    if (arg->ground.gkind != GV_BIGINT) return false;
+    const char *s = atom_bigint_cstr(arg);
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; ++p)
+        if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || !end || *end || v > (unsigned long long)SIZE_MAX) return false;
+    *out = (size_t)v;
+    return true;
+}
+
+static Atom *io_size_atom(Arena *arena, size_t n) {
+    if (n <= (size_t)INT64_MAX) return atom_int(arena, (int64_t)n);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%" PRIu64, (uint64_t)n);
+    return atom_bigint(arena, buf);
+}
+#endif
 
 static bool io_zero_arg_ok(Atom **args, uint32_t nargs) {
     return nargs == 0u ||
@@ -1692,7 +1724,8 @@ static void io_ws_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
 static void io_direct_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
     if (r->ready) return;
     if (r->direct_op == DIRECT_LISTEN || r->direct_op == DIRECT_STOP ||
-        r->direct_op == DIRECT_SHUTDOWN || r->direct_op == DIRECT_CLOSE) {
+        r->direct_op == DIRECT_SHUTDOWN || r->direct_op == DIRECT_CLOSE ||
+        r->direct_op == DIRECT_RECEIVE_INTO || r->direct_op == DIRECT_SEND_FROM) {
         io_ready_append(runtime, r);
         return;
     }
@@ -1944,6 +1977,9 @@ static void io_pump(CettaIoRuntime *runtime, uint64_t selected_id) {
 
 CettaIoRuntime *cetta_io_runtime_new(void) {
     return cetta_io_runtime_new_with_value_limit(CETTA_ATOM_WIRE_BYTES);
+}
+void cetta_io_runtime_set_library_context(CettaIoRuntime *runtime, struct CettaLibraryContext *ctx) {
+    if (runtime) runtime->library_ctx = ctx;
 }
 CettaIoRuntime *cetta_io_runtime_new_with_value_limit(size_t maximum_bytes) {
     CettaIoRuntime *runtime = cetta_malloc(sizeof(*runtime));
@@ -2520,6 +2556,8 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     bool watch_op = atom_is_symbol(x[0], "tcp:watch");
     bool receive_op = atom_is_symbol(x[0], "tcp:receive");
     bool send_op = atom_is_symbol(x[0], "tcp:send");
+    bool receive_into_op = atom_is_symbol(x[0], "tcp:receive-into");
+    bool send_from_op = atom_is_symbol(x[0], "tcp:send-from");
     bool shutdown_op = atom_is_symbol(x[0], "tcp:shutdown");
     bool close_op = atom_is_symbol(x[0], "tcp:close");
     CettaTcpFraming framing = CETTA_TCP_PIECES;
@@ -2609,6 +2647,101 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
         req->direct_accepted_fd = -1;
         req->direct_watch = items;
         req->direct_watch_count = wcount;
+        return req;
+    }
+    if (receive_into_op || send_from_op) {
+        size_t off = 0u, slen = 0u;
+        if (n != 6 || !io_nonnegative_int_arg(x[1], &first) ||
+            !io_size_arg(x[3], &off) || !io_size_arg(x[4], &slen) ||
+            !atom_is_symbol(x[5], "nowait")) {
+            snprintf(error, error_size, receive_into_op
+                ? "expected (tcp:receive-into connection buffer offset length nowait)"
+                : "expected (tcp:send-from connection buffer offset length nowait)");
+            return NULL;
+        }
+        CettaIoDirectSocket *ds = io_direct_find(runtime, (uint64_t)first);
+        if (!ds) {
+            snprintf(error, error_size, "unknown or closed direct TCP connection");
+            return NULL;
+        }
+        if (ds->is_listener) {
+            snprintf(error, error_size, "expected a TCP stream handle, not a listener");
+            return NULL;
+        }
+        CettaNativeHandleUse buf_use = {0};
+        uint8_t *ptr = NULL;
+        int berr = 0;
+        if (!cetta_host_buffer_acquire_fixed_slice(runtime->library_ctx, x[2], off, slen,
+                                                   &buf_use, &ptr, &berr)) {
+            if (berr == ERANGE)
+                snprintf(error, error_size, "buffer slice offset/length out of bounds");
+            else if (berr == EBADF)
+                snprintf(error, error_size, "expected an owned fixed byte buffer handle");
+            else
+                snprintf(error, error_size, "expected a fixed byte buffer created by buffer:new-zeros");
+            return NULL;
+        }
+        CettaIoRequest *req = calloc(1, sizeof(*req));
+        if (!req) {
+            cetta_host_buffer_release_slice(&buf_use);
+            snprintf(error, error_size, "TCP request allocation failed");
+            return NULL;
+        }
+        req->provider = IO_TCP_DIRECT;
+        req->direct_op = receive_into_op ? DIRECT_RECEIVE_INTO : DIRECT_SEND_FROM;
+        req->direct_id = ds->id;
+        req->direct_nowait = true;
+        req->ws_structured_errors = ds->structured_errors;
+        req->direct_accepted_fd = -1;
+        /* Perform the non-blocking kernel syscall synchronously and release the
+         * exclusive buffer borrow before returning, so no NativeHandleUse ever
+         * outlives io:submit or couples with context teardown order. */
+        if (receive_into_op) {
+            if (slen == 0u) {
+                req->direct_offset = 0u;
+            } else {
+                ssize_t got;
+                do {
+                    got = recv(ds->fd, ptr, slen, MSG_DONTWAIT);
+                } while (got < 0 && errno == EINTR);
+                if (got > 0) {
+                    req->direct_offset = (size_t)got;
+                } else if (got == 0) {
+                    ds->read_eof = true;
+                    req->direct_eof = true;
+                } else {
+                    int err = errno;
+                    if (err == EAGAIN || err == EWOULDBLOCK) {
+                        req->direct_would_block = true;
+                    } else {
+                        char ebuf[128];
+                        req->direct_errno = err;
+                        snprintf(req->direct_err_detail, sizeof(req->direct_err_detail), "%s",
+                                 io_direct_errno_text(err, ebuf, sizeof(ebuf)));
+                    }
+                }
+            }
+        } else {
+            ssize_t sent;
+            const void *src = slen ? (const void *)ptr : (const void *)"";
+            do {
+                sent = send(ds->fd, src, slen, MSG_DONTWAIT | MSG_NOSIGNAL);
+            } while (sent < 0 && errno == EINTR);
+            if (sent >= 0) {
+                req->direct_offset = (size_t)sent;
+            } else {
+                int err = errno;
+                if (err == EAGAIN || err == EWOULDBLOCK) {
+                    req->direct_would_block = true;
+                } else {
+                    char ebuf[128];
+                    req->direct_errno = err;
+                    snprintf(req->direct_err_detail, sizeof(req->direct_err_detail), "%s",
+                             io_direct_errno_text(err, ebuf, sizeof(ebuf)));
+                }
+            }
+        }
+        cetta_host_buffer_release_slice(&buf_use);
         return req;
     }
     if (!connect && n >= 2 && io_nonnegative_int_arg(x[1], &first)) {
@@ -2705,7 +2838,7 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
         }
     }
 #else
-    if (listen_op || accept_op || stop_op || watch_op) {
+    if (listen_op || accept_op || stop_op || watch_op || receive_into_op || send_from_op) {
         snprintf(error, error_size, "direct raw TCP operations require a native host");
         return NULL;
     }
@@ -3092,6 +3225,26 @@ static Atom *io_direct_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequ
                               atom_string(arena, "out of memory"));
         return atom_expr3(arena, atom_symbol(arena, "tcp:received"), handle, payload);
     }
+    if (r->direct_op == DIRECT_RECEIVE_INTO) {
+        if (r->direct_would_block)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:would-block"), handle);
+        if (r->direct_eof)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:eof"), handle);
+        if (r->direct_errno)
+            return io_direct_fail_atom(arena, handle, 56, "Failure when receiving data from the peer",
+                                       r->ws_structured_errors, r->direct_errno, 0, r->direct_err_detail);
+        return atom_expr3(arena, atom_symbol(arena, "tcp:received-into"), handle,
+                          io_size_atom(arena, r->direct_offset));
+    }
+    if (r->direct_op == DIRECT_SEND_FROM) {
+        if (r->direct_would_block)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:would-block"), handle);
+        if (r->direct_errno)
+            return io_direct_fail_atom(arena, handle, 55, "Failed sending data to the peer",
+                                       r->ws_structured_errors, r->direct_errno, 0, r->direct_err_detail);
+        return atom_expr3(arena, atom_symbol(arena, "tcp:sent-some"), handle,
+                          io_size_atom(arena, r->direct_offset));
+    }
     if (r->direct_op == DIRECT_SEND) {
         if (r->direct_would_block)
             return atom_expr2(arena, atom_symbol(arena, "tcp:would-block"), handle);
@@ -3154,7 +3307,7 @@ static void io_direct_listen_start(CettaIoRuntime *runtime, CettaIoRequest *r) {
         return;
     }
     int fd = -1, failure = EADDRNOTAVAIL;
-    int backlog = r->direct_backlog > 0 ? r->direct_backlog : 128;
+    int backlog = r->direct_backlog >= 0 ? r->direct_backlog : 0;
     for (struct addrinfo *a = found; a && fd < 0; a = a->ai_next) {
         fd = socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
         if (fd < 0) { failure = errno; continue; }
@@ -3301,6 +3454,7 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
         request = io_parse_ws(runtime, input, error, sizeof(error));
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
         (atom_is_symbol(input->expr.elems[0], "tcp:connect") || atom_is_symbol(input->expr.elems[0], "tcp:receive") ||
+         atom_is_symbol(input->expr.elems[0], "tcp:receive-into") || atom_is_symbol(input->expr.elems[0], "tcp:send-from") ||
          atom_is_symbol(input->expr.elems[0], "tcp:send") || atom_is_symbol(input->expr.elems[0], "tcp:shutdown") ||
          atom_is_symbol(input->expr.elems[0], "tcp:close") || atom_is_symbol(input->expr.elems[0], "tcp:listen") ||
          atom_is_symbol(input->expr.elems[0], "tcp:accept") || atom_is_symbol(input->expr.elems[0], "tcp:stop") ||
