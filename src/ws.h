@@ -39,17 +39,29 @@ typedef struct {
  * store; NULL keeps the default. */
 CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
                                  size_t max_message_bytes, const char *ca_file, int wakeup_fd);
+typedef enum {
+    CETTA_TCP_PIECES = 0,
+    CETTA_TCP_LINES = 1,
+    CETTA_TCP_FRAMES_BE32 = 2
+} CettaTcpFraming;
+
 /* A raw TCP client connection, tcp://host:port, or one over TLS,
  * tls://host:port, through libcurl's connect-only mode.  It takes the queue,
- * send order, close and release of a WebSocket connection; what it receives
- * becomes text, each byte that is not part of a UTF-8 scalar read as U+FFFD.
- * With lines, each queued item is one line without its LF or CRLF, a longer
- * line than max_bytes ending the connection with code 1009; otherwise items
- * are the text received so far, never splitting a scalar.  The end of the
- * stream queues what is left as a last item and closes with code 1000, as
- * does a close from this side once its queued text is written. */
+ * send order, close and release of a WebSocket connection.  With lines or
+ * pieces, what it receives becomes text, each byte that is not part of a
+ * UTF-8 scalar read as U+FFFD: with lines, each queued item is one line
+ * without its LF or CRLF, a longer line than max_bytes ending the connection
+ * with code 1009; with pieces, items are the text received so far, never
+ * splitting a scalar, and the end of the stream queues what is left as a last
+ * item and closes with code 1000.  With frames_be32, each sent payload is
+ * prefixed with a 4-byte unsigned big-endian byte length, and received bytes
+ * are buffered across segment splits until each complete 4-byte length header
+ * and raw payload arrive without UTF-8 replacement; a declared length longer
+ * than max_bytes ends the connection with code 1009, and EOF mid-frame ends
+ * it with code 1006 without queuing incomplete bytes. */
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
-                                  size_t max_bytes, bool lines, const char *ca_file, int wakeup_fd);
+                                  size_t max_bytes, CettaTcpFraming framing,
+                                  const char *ca_file, int wakeup_fd);
 CettaWsState cetta_ws_state(CettaWsConnection *connection, CettaWsClosed *closed);
 /* Removes the oldest received message; the caller frees *text. */
 bool cetta_ws_take(CettaWsConnection *connection, char **text, size_t *length);

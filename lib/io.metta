@@ -151,20 +151,28 @@
 ; open, further clients wait for one to end. TLS belongs in a proxy in front.
 ;
 ; TCP client connections, each operation one request:
-; (tcp:connect url connect-timeout-ms max-bytes lines|pieces) opens a raw
-; tcp://host:port connection, tls://host:port over TLS, or unix:///absolute/path
-; local connection, named by this
-; request's ID, and completes (tcp:connected CONN). (tcp:receive CONN) completes
-; with (tcp:received CONN TEXT): with lines, the next line without its LF or
-; CRLF; with pieces, the text that has arrived, never splitting a character.
-; Bytes that are not UTF-8 read as U+FFFD. (tcp:send CONN TEXT) completes
-; (tcp:sent CONN) once the text is written; it adds no line ending.
-; (tcp:close CONN) completes (tcp:closed CONN REASON) once queued text is
+; (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32) opens
+; a raw tcp://host:port connection, tls://host:port over TLS, or
+; unix:///absolute/path local connection, named by this request's ID, and
+; completes (tcp:connected CONN). With lines or pieces, (tcp:receive CONN)
+; completes with (tcp:received CONN TEXT): with lines, the next line without
+; its LF or CRLF; with pieces, the text that has arrived, never splitting a
+; character. Bytes that are not UTF-8 read as U+FFFD. (tcp:send CONN TEXT)
+; completes (tcp:sent CONN) once the text is written; it adds no line ending.
+; With frames-be32, each (tcp:send CONN BYTES) writes a 4-byte unsigned
+; big-endian byte length followed by the raw rank-one U8 tensor payload, and
+; (tcp:receive CONN) completes with (tcp:received CONN BYTES) once the full
+; 4-byte length header and payload arrive without UTF-8 replacement; a frame
+; longer than max-bytes ends the connection with a reason, and peer EOF with a
+; partial header or payload ends it with "truncated frame" without delivering
+; incomplete bytes.
+; (tcp:close CONN) completes (tcp:closed CONN REASON) once queued output is
 ; written and releases the connection, also after the peer closed. When the
-; peer ends the stream, the text left over arrives as a last item, and further
-; operations complete (tcp:closed CONN ""). A line longer than max-bytes ends
-; the connection with a reason; a transport failure completes (tcp:failed CONN
-; CURLCODE TEXT). While max-bytes of received items wait, nothing more is read.
+; peer ends a lines/pieces stream, the text left over arrives as a last item,
+; and further operations complete (tcp:closed CONN ""). A line longer than
+; max-bytes ends the connection with a reason; a transport failure completes
+; (tcp:failed CONN CURLCODE TEXT). While max-bytes of received items wait,
+; nothing more is read.
 ;
 ; ws:connect and tcp:connect take an optional last argument of options. Its
 ; one option, (ca-file PATH), names the only certificates TLS trusts for that

@@ -64,8 +64,9 @@ struct CettaWsConnection {
     size_t inbox_bytes;
     WsText *outbox, *outbox_tail;
     uint64_t queued, sent;
-    /* A raw TCP client's: its queue holds lines, or text pieces. */
-    bool raw, lines;
+    /* A raw TCP client's framing mode: pieces, lines, or 4-byte BE frames. */
+    bool raw;
+    CettaTcpFraming framing;
     bool close_requested;
     int close_code;
     char close_reason[124];
@@ -209,6 +210,13 @@ static bool utf8_valid(const char *bytes, size_t length) {
     return true;
 }
 
+static size_t inbox_charge(const CettaWsConnection *c, size_t length) {
+    if (c->raw && c->framing == CETTA_TCP_FRAMES_BE32) {
+        return length <= SIZE_MAX - 4u ? length + 4u : SIZE_MAX;
+    }
+    return length;
+}
+
 /* Queues a received message; false when memory is exhausted.  *reading
  * says whether the queue still has room. */
 static bool inbox_push(CettaWsConnection *c, const char *message, size_t length, bool *reading) {
@@ -225,7 +233,8 @@ static bool inbox_push(CettaWsConnection *c, const char *message, size_t length,
     pthread_mutex_lock(&c->lock);
     if (c->inbox_tail) c->inbox_tail->next = text; else c->inbox = text;
     c->inbox_tail = text;
-    c->inbox_bytes += length;
+    size_t charge = inbox_charge(c, length);
+    c->inbox_bytes = charge <= SIZE_MAX - c->inbox_bytes ? c->inbox_bytes + charge : SIZE_MAX;
     *reading = c->inbox_bytes < c->max_message_bytes;
     pthread_mutex_unlock(&c->lock);
     notify(c);
@@ -639,6 +648,14 @@ static void *tcp_worker(void *argument) {
                 goto done;
             }
             if (got == 0u) {
+                if (c->framing == CETTA_TCP_FRAMES_BE32) {
+                    if (pending_length) {
+                        finish(c, 1006, "truncated frame", 15u, 0, "");
+                    } else {
+                        finish(c, 1000, "", 0, 0, "");
+                    }
+                    goto done;
+                }
                 /* The peer ended the stream: what is left is the last piece. */
                 if (pending_length && !tcp_push(c, pending, pending_length, &reading)) {
                     tcp_out_of_memory(c);
@@ -661,7 +678,7 @@ static void *tcp_worker(void *argument) {
             memcpy(pending + pending_length, buffer, got);
             pending_length += got;
             size_t used = 0u;
-            if (c->lines) {
+            if (c->framing == CETTA_TCP_LINES) {
                 for (char *end; (end = memchr(pending + used, '\n', pending_length - used)); ) {
                     size_t length = (size_t)(end - (pending + used));
                     if (length && pending[used + length - 1u] == '\r') length--;
@@ -678,6 +695,26 @@ static void *tcp_worker(void *argument) {
                 if (pending_length - used > c->max_message_bytes) {
                     finish(c, 1009, "line longer than max-bytes", 26u, 0, "");
                     goto done;
+                }
+            } else if (c->framing == CETTA_TCP_FRAMES_BE32) {
+                while (pending_length - used >= 4u) {
+                    const uint8_t *header = (const uint8_t *)(pending + used);
+                    uint32_t frame_length = ((uint32_t)header[0] << 24) |
+                                            ((uint32_t)header[1] << 16) |
+                                            ((uint32_t)header[2] << 8) |
+                                            (uint32_t)header[3];
+                    if ((size_t)frame_length > c->max_message_bytes) {
+                        finish(c, 1009, "frame longer than max-bytes", 27u, 0, "");
+                        goto done;
+                    }
+                    if (pending_length - used - 4u < (size_t)frame_length) {
+                        break;
+                    }
+                    if (!inbox_push(c, pending + used + 4u, (size_t)frame_length, &reading)) {
+                        tcp_out_of_memory(c);
+                        goto done;
+                    }
+                    used += 4u + (size_t)frame_length;
                 }
             } else {
                 used = tcp_whole(pending, pending_length);
@@ -715,7 +752,8 @@ done:
 }
 
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
-                                  size_t max_bytes, bool lines, const char *ca_file, int wakeup_fd) {
+                                  size_t max_bytes, CettaTcpFraming framing,
+                                  const char *ca_file, int wakeup_fd) {
     pthread_once(&ws_curl_once, ws_init_curl);
     bool tls = url && !strncmp(url, "tls://", 6);
     bool local = url && !strncmp(url, "unix://", 7);
@@ -725,7 +763,7 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
     CettaWsConnection *c = connection_new(max_bytes, wakeup_fd);
     if (!c) return NULL;
     c->raw = true;
-    c->lines = lines;
+    c->framing = framing;
     /* libcurl's connect-only mode reaches a host and port through these
      * schemes without sending a request; https completes TLS first. */
     size_t length = strlen(url + (local ? 7 : 6)) + 9u;
@@ -749,8 +787,9 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
     return NULL;
 }
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
-                                  size_t max_bytes, bool lines, const char *ca_file, int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)lines; (void)ca_file; (void)wakeup_fd;
+                                  size_t max_bytes, CettaTcpFraming framing,
+                                  const char *ca_file, int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing; (void)ca_file; (void)wakeup_fd;
     return NULL;
 }
 
@@ -1623,7 +1662,8 @@ bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
     if (head) {
         c->inbox = head->next;
         if (!c->inbox) c->inbox_tail = NULL;
-        c->inbox_bytes -= head->length;
+        size_t charge = inbox_charge(c, head->length);
+        c->inbox_bytes = charge <= c->inbox_bytes ? c->inbox_bytes - charge : 0u;
     }
     bool resume = head && was_full && c->inbox_bytes < c->max_message_bytes;
     pthread_mutex_unlock(&c->lock);
@@ -1646,21 +1686,34 @@ void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
     text->next = c->inbox;
     c->inbox = text;
     if (!c->inbox_tail) c->inbox_tail = text;
-    c->inbox_bytes += length;
+    size_t charge = inbox_charge(c, length);
+    c->inbox_bytes = charge <= SIZE_MAX - c->inbox_bytes ? c->inbox_bytes + charge : SIZE_MAX;
     pthread_mutex_unlock(&c->lock);
 }
 
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
+    bool framed = c->raw && c->framing == CETTA_TCP_FRAMES_BE32;
+    if (framed && length > UINT32_MAX) return 0;
+    size_t wire_length = framed ? length + 4u : length;
     WsText *text = malloc(sizeof(*text));
-    char *copy = malloc(length + 1u);
+    char *copy = malloc(wire_length + 1u);
     if (!text || !copy) {
         free(text);
         free(copy);
         return 0;
     }
-    memcpy(copy, bytes, length);
-    copy[length] = '\0';
-    *text = (WsText){NULL, copy, length};
+    if (framed) {
+        uint32_t n = (uint32_t)length;
+        copy[0] = (char)((n >> 24) & 0xffu);
+        copy[1] = (char)((n >> 16) & 0xffu);
+        copy[2] = (char)((n >> 8) & 0xffu);
+        copy[3] = (char)(n & 0xffu);
+        if (length) memcpy(copy + 4u, bytes, length);
+    } else if (length) {
+        memcpy(copy, bytes, length);
+    }
+    copy[wire_length] = '\0';
+    *text = (WsText){NULL, copy, wire_length};
     uint64_t position = 0;
     pthread_mutex_lock(&c->lock);
     if (c->state != CETTA_WS_CLOSED && !c->close_requested) {
@@ -1713,8 +1766,9 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
     return NULL;
 }
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
-                                  size_t max_bytes, bool lines, const char *ca_file, int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)lines; (void)ca_file; (void)wakeup_fd;
+                                  size_t max_bytes, CettaTcpFraming framing,
+                                  const char *ca_file, int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing; (void)ca_file; (void)wakeup_fd;
     return NULL;
 }
 CettaWsState cetta_ws_state(CettaWsConnection *c, CettaWsClosed *closed) {

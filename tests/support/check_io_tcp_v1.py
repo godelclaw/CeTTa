@@ -26,6 +26,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -96,7 +97,96 @@ class Server:
         self.socket.close()
 
 
-PROGRAM_HEAD = "!(import! &self (library io))\n!(import! &self (library str))\n"
+def recv_exact(connection, count):
+    data = bytearray()
+    while len(data) < count:
+        chunk = connection.recv(count - len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
+
+
+def recv_be32_frame(connection):
+    header = recv_exact(connection, 4)
+    if header is None:
+        return None
+    (size,) = struct.unpack("!I", header)
+    return recv_exact(connection, size)
+
+
+def pack_be32_frame(payload):
+    return struct.pack("!I", len(payload)) + payload
+
+
+class FramedServer:
+    """One listening socket speaking 4-byte big-endian length-prefixed frames."""
+
+    def __init__(self):
+        self.observed = {}
+        self.socket = socket.socket()
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(16)
+        self.port = self.socket.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+
+    def _serve(self, connection):
+        try:
+            mode = recv_be32_frame(connection)
+            if mode is None:
+                return
+            behavior = mode.decode("utf-8")
+            if behavior == "echo":
+                received = []
+                while True:
+                    frame = recv_be32_frame(connection)
+                    if frame is None:
+                        break
+                    received.append(frame)
+                    connection.sendall(pack_be32_frame(frame))
+                self.observed[behavior] = received
+            elif behavior == "split":
+                first = pack_be32_frame(b"hello world")
+                for b in first[:4]:
+                    connection.sendall(bytes([b]))
+                    time.sleep(0.03)
+                connection.sendall(first[4:9])
+                time.sleep(0.05)
+                connection.sendall(first[9:] + pack_be32_frame(b"two") + pack_be32_frame(b""))
+            elif behavior == "binary":
+                raw = b"\x00\x80\xff\xfe\x01"
+                connection.sendall(pack_be32_frame(raw))
+                echo = recv_be32_frame(connection)
+                self.observed[behavior] = echo
+            elif behavior == "oversize":
+                connection.sendall(struct.pack("!I", 200) + b"x" * 16)
+                connection.recv(1024)
+            elif behavior == "trunc_header":
+                connection.sendall(pack_be32_frame(b"ok") + b"\x00\x00")
+            elif behavior == "trunc_body":
+                connection.sendall(struct.pack("!I", 10) + b"abcd")
+            elif behavior == "flood":
+                payload = b"".join(pack_be32_frame(flood_text(i).encode()) for i in range(FLOOD_COUNT))
+                connection.sendall(payload)
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+    def stop(self):
+        self.socket.close()
+
+
+PROGRAM_HEAD = "!(import! &self (library io))\n!(import! &self (library str))\n!(import! &self (library binary))\n!(import! &self (library tensor))\n"
 WAIT = "(io:wait %s 5000)"
 DRAIN = """
 (= (drain $c 0 $digest) $digest)
@@ -230,8 +320,92 @@ def tls_cases(binary, directory):
             ("tls with the certificate as its ca-file", echoed,
              [shape('(RESULT (io:event C (tcp:connected C)) (io:event R (tcp:received C "secret")))')]),
             ("a malformed connection option", malformed,
-             ['(RESULT (Error (io:submit) "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces), '
+             ['(RESULT (Error (io:submit) "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32), '
               'optionally followed by ((ca-file path))"))'])]
+
+
+def framed_cases(url):
+    send_utf8 = lambda name, text: (
+        '((io:pending $%s) (io:submit (tcp:send $c (binary:utf8 "%s")))) ($%s %s)'
+        % (name, text, name.upper(), WAIT % ("$" + name))
+    )
+    drain_framed = """
+(= (drain-framed $c 0 $digest) $digest)
+(= (drain-framed $c $n $digest)
+   (let* (((io:pending $r) (io:submit (tcp:receive $c)))
+          ((io:event $r (tcp:received $c $bytes)) (io:wait $r 5000)))
+     (drain-framed $c (- $n 1) (str:sha256 (str:concat $digest (binary:from-utf8 $bytes))))))
+"""
+    return [
+        ("frames-be32 echo and empty frame",
+         "!(let* (%s ($o %s) %s %s %s %s %s %s %s ((io:pending $x) (io:submit (tcp:close $c))) ($cx %s))"
+         " (println! (RESULT $o $S1 $S2 $S3 (binary:from-utf8 $B1) (binary:from-utf8 $B2) (binary:from-utf8 $B3) $cx)))"
+         % (connect(url, "frames-be32"), WAIT % "$c",
+            send_utf8("m", "echo"), send_utf8("s1", "hello"), send_utf8("s2", ""), send_utf8("s3", "ελληνικά"),
+            "((io:pending $r1) (io:submit (tcp:receive $c))) ((io:event $r1 (tcp:received $c $B1)) %s)" % (WAIT % "$r1"),
+            "((io:pending $r2) (io:submit (tcp:receive $c))) ((io:event $r2 (tcp:received $c $B2)) %s)" % (WAIT % "$r2"),
+            "((io:pending $r3) (io:submit (tcp:receive $c))) ((io:event $r3 (tcp:received $c $B3)) %s)" % (WAIT % "$r3"),
+            WAIT % "$x"),
+         ['(RESULT (io:event C (tcp:connected C)) (io:event S (tcp:sent C)) (io:event S (tcp:sent C))'
+          ' (io:event S (tcp:sent C)) "hello" "" "ελληνικά" (io:event X (tcp:closed C "")))'],
+         {"echo": [b"hello", b"", "ελληνικά".encode()]}),
+        ("frames-be32 split header, partial payload, coalesced frames, wait-ready",
+         "!(let* (%s ($o %s) %s"
+         " ((io:pending $r1) (io:submit (tcp:receive $c)))"
+         " ($ready (io:wait-ready $r1 5000))"
+         " ((io:event $r1 (tcp:received $c $b1)) %s)"
+         " ((io:pending $r2) (io:submit (tcp:receive $c))) ((io:event $r2 (tcp:received $c $b2)) %s)"
+         " ((io:pending $r3) (io:submit (tcp:receive $c))) ((io:event $r3 (tcp:received $c $b3)) %s)"
+         " %s)"
+         " (println! (RESULT (== $ready (io:ready ($r1))) (binary:from-utf8 $b1) (binary:from-utf8 $b2) (binary:from-utf8 $b3) $R4)))"
+         % (connect(url, "frames-be32"), WAIT % "$c", send_utf8("m", "split"),
+            WAIT % "$r1", WAIT % "$r2", WAIT % "$r3", receive("r4")),
+         ['(RESULT true "hello world" "two" "" (io:event R (tcp:closed C "")))'],
+         {}),
+        ("frames-be32 raw non-UTF-8 binary round-trip",
+         "!(let* (%s ($o %s) %s"
+         " ((io:pending $r1) (io:submit (tcp:receive $c))) ((io:event $r1 (tcp:received $c $raw)) %s)"
+         " ($want (tensor:from-values u8 (5) (0 128 255 254 1)))"
+         " ($match (== $raw $want))"
+         " ($utf8err (binary:from-utf8 $raw))"
+         " ((io:pending $s) (io:submit (tcp:send $c $raw))) ($S %s)"
+         " ((io:pending $x) (io:submit (tcp:close $c))) ($cx %s))"
+         " (println! (RESULT $match $utf8err $S $cx)))"
+         % (connect(url, "frames-be32"), WAIT % "$c", send_utf8("m", "binary"),
+            WAIT % "$r1", WAIT % "$s", WAIT % "$x"),
+         ['(RESULT true (Binary:Fault invalid-utf8) (io:event S (tcp:sent C)) (io:event X (tcp:closed C "")))'],
+         {"binary": b"\x00\x80\xff\xfe\x01"}),
+        ("frames-be32 oversized frame refused",
+         "!(let* (%s ($o %s) %s %s) (println! (RESULT $R1)))"
+         % (connect(url, "frames-be32", 50), WAIT % "$c", send_utf8("m", "oversize"), receive("r1")),
+         ['(RESULT (io:event R (tcp:closed C "frame longer than max-bytes")))'],
+         {}),
+        ("frames-be32 truncated header closes cleanly after prior complete frame",
+         "!(let* (%s ($o %s) %s"
+         " ((io:pending $r1) (io:submit (tcp:receive $c))) ((io:event $r1 (tcp:received $c $b1)) %s)"
+         " %s) (println! (RESULT (binary:from-utf8 $b1) $R2)))"
+         % (connect(url, "frames-be32"), WAIT % "$c", send_utf8("m", "trunc_header"),
+            WAIT % "$r1", receive("r2")),
+         ['(RESULT "ok" (io:event R (tcp:closed C "truncated frame")))'],
+         {}),
+        ("frames-be32 truncated payload refused without delivering partial bytes",
+         "!(let* (%s ($o %s) %s %s) (println! (RESULT $R1)))"
+         % (connect(url, "frames-be32"), WAIT % "$c", send_utf8("m", "trunc_body"), receive("r1")),
+         ['(RESULT (io:event R (tcp:closed C "truncated frame")))'],
+         {}),
+        ("frames-be32 send rejects plain string instead of Bytes",
+         "!(let* (%s ($o %s) ($bad (io:submit (tcp:send $c \"not-bytes\")))"
+         " ((io:pending $x) (io:submit (tcp:close $c))) ($cx %s)) (println! (RESULT $bad)))"
+         % (connect(url, "frames-be32"), WAIT % "$c", WAIT % "$x"),
+         ['(RESULT (Error (io:submit) "expected (tcp:send connection bytes)"))'],
+         {}),
+        ("frames-be32 flood through a small queue",
+         drain_framed + "!(let* (%s ($o %s) %s ((io:pending $t) (io:submit (timer:after 500))) ($slept %s)"
+         " ($digest (drain-framed $c %d \"\"))) (println! (RESULT $digest)))"
+         % (connect(url, "frames-be32", 16384), WAIT % "$c", send_utf8("m", "flood"), WAIT % "$t", FLOOD_COUNT),
+         ['(RESULT "%s")' % flood_digest()],
+         {}),
+    ]
 
 
 def main():
@@ -245,7 +419,9 @@ def main():
         print("io tcp: skipped, this build has no TCP provider")
         return 0
     server = Server()
+    framed_server = FramedServer()
     url = "tcp://127.0.0.1:%d" % server.port
+    framed_url = "tcp://127.0.0.1:%d" % framed_server.port
     failures, total = [], 0
     with tempfile.TemporaryDirectory() as directory:
         for name, body, want, observed in cases(url):
@@ -261,11 +437,25 @@ def main():
                     time.sleep(0.05)
                 if server.observed.get(behavior) != facts:
                     failures.append((name + " (server)", 0, server.observed.get(behavior), facts, ""))
+        for name, body, want, observed in framed_cases(framed_url):
+            result, got = run(binary, directory, body)
+            total += 1
+            if result.returncode or got != [shape(w) for w in want]:
+                failures.append((name, result.returncode, got, [shape(w) for w in want], result.stderr[-600:]))
+            for behavior, facts in observed.items():
+                total += 1
+                for _ in range(40):
+                    if behavior in framed_server.observed:
+                        break
+                    time.sleep(0.05)
+                if framed_server.observed.get(behavior) != facts:
+                    failures.append((name + " (server)", 0, framed_server.observed.get(behavior), facts, ""))
         for name, (result, got), want in tls_cases(binary, directory) or []:
             total += 1
             if got != want:
                 failures.append((name, result.returncode, got, want, result.stderr[-600:]))
     server.stop()
+    framed_server.stop()
     for name, code, got, want, err in failures:
         print("FAIL %s (exit %s):\n  got  %s\n  want %s\n  %s" % (name, code, str(got)[:600], want, err.strip()[:300]))
     print("io tcp: %d checks, %d failures" % (total, len(failures)))
