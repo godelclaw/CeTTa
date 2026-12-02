@@ -214,8 +214,33 @@
 ; DETAIL) or (tcp:gai-error EAI-CODE DETAIL) on tcp:failed, and (transport
 ; posix) for plain tcp://host:port connections using direct POSIX getaddrinfo
 ; (sequential address order, per-address connect-timeout-ms) and non-blocking
-; socket I/O (each option at most once, in any order; (transport posix) refuses
-; tls://, unix://, and ca-file). ws:connect also accepts
+; socket I/O, or (transport posix-direct) (with bytes framing) to hand the
+; connected non-blocking descriptor directly to the runtime with zero worker
+; thread or userspace queues (each option at most once, in any order;
+; (transport posix|posix-direct) refuses tls://, unix://, and ca-file).
+;
+; Direct owned raw TCP listeners, kernel partial I/O, and readiness watch:
+; (tcp:listen host port backlog [((error-detail structured) (family ipv4|ipv6|unspec) (reuse-addr true|false))])
+; binds and listens immediately (host "" uses wildcard AI_PASSIVE; port 0 picks
+; an ephemeral port; backlog 0 defaults to 128), completing
+; (tcp:listening LID BOUND-PORT) or (tcp:listen-failed LID TEXT [(tcp:os-error ...)|(tcp:gai-error ...)]).
+; (tcp:accept LID [nowait]) accepts an incoming connection into an owned direct
+; raw TCP stream handle, completing (tcp:accepted CONN PEER-HOST PEER-PORT),
+; (tcp:would-block LID) (with nowait), (tcp:listen-closed LID), or
+; (tcp:listen-failed ...). (tcp:stop LID) synchronously closes the listener
+; socket and detaches pending accepts/watches before completing (tcp:stopped LID).
+; On direct raw TCP stream handles (from tcp:accept or (transport posix-direct)),
+; (tcp:send CONN BYTES nowait) executes kernel send(..., MSG_DONTWAIT|MSG_NOSIGNAL)
+; and completes (tcp:sent-some CONN COUNT) with the exact kernel-accepted byte
+; count, (tcp:would-block CONN), or (tcp:failed ...); (tcp:receive CONN MAX-BYTES [nowait])
+; executes kernel recv(..., MSG_DONTWAIT) and completes (tcp:received CONN BYTES),
+; (tcp:eof CONN) (distinct read-EOF leaving the write half open until tcp:shutdown/tcp:close),
+; (tcp:would-block CONN), or (tcp:failed ...).
+; (tcp:watch ((HANDLE MASK) ...)) submits a cooperative kernel poll(2) readiness
+; watch over owned direct TCP stream and listener handles, completing
+; (tcp:watched ((HANDLE REVENTS) ...)) with kernel POLL* bitmasks (POLLNVAL=32
+; for closed/unknown handles; empty watch list waits until cancelled/timed out).
+; ws:connect also accepts
 ; (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade headers,
 ; (ping-interval MS) and (ping-timeout MS) for periodic RFC 6455 keepalive
 ; pings and pong-timeout failure (1011 "keepalive ping timeout"),

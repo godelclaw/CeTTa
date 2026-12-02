@@ -82,21 +82,21 @@ typedef enum {
 
 enum {
     CETTA_TCP_OPT_NO_PROXY = 1u << 0,
-    CETTA_TCP_OPT_POSIX    = 1u << 1
+    CETTA_TCP_OPT_POSIX    = 1u << 1,
+    CETTA_TCP_OPT_DIRECT   = 1u << 2
 };
 
 /* A raw TCP client connection, tcp://host:port, or one over TLS,
  * tls://host:port, through libcurl's connect-only mode, or a direct POSIX
  * getaddrinfo/socket/connect stream for plain tcp:// when CETTA_TCP_OPT_POSIX
- * is set.  It takes the queue, send order, close and release of a WebSocket
- * connection.  With lines or pieces, what it receives becomes text, each byte
- * that is not part of a UTF-8 scalar read as U+FFFD; with frames_be32, each
- * sent payload is prefixed with a 4-byte unsigned big-endian byte length; with
- * bytes, raw bytes are sent and received directly without UTF-8 conversion.
- * CETTA_TCP_OPT_NO_PROXY disables libcurl environment proxy lookup. */
+ * is set.  With CETTA_TCP_OPT_DIRECT (with CETTA_TCP_OPT_POSIX and
+ * CETTA_TCP_BYTES), the async connect worker resolves and connects then hands
+ * the non-blocking socket descriptor off via cetta_tcp_take_handoff_fd() and
+ * exits so the evaluator owns direct kernel syscalls and poll(2) readiness. */
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
                                   const char *ca_file, unsigned options, int wakeup_fd);
+int cetta_tcp_take_handoff_fd(CettaWsConnection *connection);
 bool cetta_tcp_valid_posix_url(const char *url);
 CettaWsState cetta_ws_state(CettaWsConnection *connection, CettaWsClosed *closed);
 /* Removes the oldest received message; the caller frees *text. */

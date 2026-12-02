@@ -27,14 +27,26 @@
 #include <math.h>
 #include <time.h>
 #ifndef __EMSCRIPTEN__
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netdb.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #ifdef __linux__
 #include <sys/inotify.h>
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0
+#endif
+#ifndef POLLRDHUP
+#define POLLRDHUP 0
 #endif
 #endif
 
@@ -60,8 +72,26 @@ typedef struct CettaIoHeader {
     struct CettaIoHeader *next;
 } CettaIoHeader;
 
+typedef struct CettaIoWatchItem {
+    uint64_t handle_id;
+    short events;
+    short revents;
+} CettaIoWatchItem;
+
+typedef struct CettaIoDirectSocket {
+    uint64_t id;
+    int fd;
+    bool is_listener;
+    bool structured_errors;
+    bool read_eof;
+    bool shut_rd;
+    bool shut_wr;
+    unsigned bound_port;
+    struct CettaIoDirectSocket *next;
+} CettaIoDirectSocket;
+
 typedef struct CettaIoRequest {
-    enum { IO_HTTP, IO_PROCESS, IO_TIMER, IO_CWP, IO_SPACE, IO_NOTICE, IO_FILE, IO_SIWC, IO_WS } provider;
+    enum { IO_HTTP, IO_PROCESS, IO_TIMER, IO_CWP, IO_SPACE, IO_NOTICE, IO_FILE, IO_SIWC, IO_WS, IO_TCP_DIRECT } provider;
     CettaSiwcOperation *siwc;
     size_t value_byte_limit; /* Captured for an asynchronous CSP1 exchange. */
     /* A WebSocket operation on the connection that the ws:connect or
@@ -75,9 +105,36 @@ typedef struct CettaIoRequest {
     bool ws_no_proxy;
     bool ws_structured_errors;
     bool ws_transport_posix;
+    bool ws_transport_posix_direct;
+    bool ws_direct_connected;
     CettaTcpFraming ws_tcp_framing;
     CettaTcpShutdownHow ws_shutdown_how;
     uint64_t ws_id, ws_position;
+    /* Direct evaluator-owned non-blocking raw TCP sockets & listeners: kernel
+     * send/recv(MSG_DONTWAIT), poll(2) readiness watch, distinct read-EOF and
+     * write-half shutdown states, and zero userspace send/recv queues. */
+    enum { DIRECT_LISTEN, DIRECT_ACCEPT, DIRECT_STOP, DIRECT_SEND, DIRECT_RECEIVE, DIRECT_SHUTDOWN, DIRECT_CLOSE, DIRECT_WATCH } direct_op;
+    uint64_t direct_id;
+    bool direct_nowait;
+    bool direct_would_block;
+    bool direct_eof;
+    bool direct_timed_out;
+    bool direct_listen_closed;
+    bool direct_reuse_addr;
+    int direct_family;
+    int direct_backlog;
+    int direct_errno;
+    int direct_gai_errno;
+    char direct_err_detail[160];
+    uint8_t *direct_buf;
+    size_t direct_len;
+    size_t direct_offset;
+    uint64_t direct_deadline_ms;
+    int direct_accepted_fd;
+    char direct_peer_host[128];
+    unsigned direct_peer_port;
+    CettaIoWatchItem *direct_watch;
+    size_t direct_watch_count;
     char *ws_text;
     size_t ws_text_len;
     bool ws_has_text;
@@ -173,6 +230,7 @@ struct CettaIoRuntime {
     uint64_t next_id;
     CettaIoWs *ws;
     CettaIoWsListener *listeners;
+    CettaIoDirectSocket *direct_sockets;
     CettaIoRequest *requests;
     CettaIoRequest *ready_head;
     CettaIoRequest *ready_tail;
@@ -324,6 +382,7 @@ static void io_header_list_free(CettaIoHeader *header) {
 
 static CettaIoWs *io_ws_find(CettaIoRuntime *runtime, uint64_t id);
 static CettaIoWsListener *io_ws_listener_find(CettaIoRuntime *runtime, uint64_t id);
+static void io_direct_detach_and_close(CettaIoRuntime *runtime, uint64_t id);
 
 static void io_request_free(CettaIoRuntime *runtime, CettaIoRequest *request) {
     if (!request) return;
@@ -388,8 +447,16 @@ static void io_request_free(CettaIoRuntime *runtime, CettaIoRequest *request) {
         if (listener) cetta_ws_listener_untake(listener->listener, request->ws_accepted);
         else cetta_ws_release(request->ws_accepted);
     }
+    if (request->provider == IO_WS && request->ws_operation == WS_CONNECT &&
+        request->ws_direct_connected && runtime) {
+        io_direct_detach_and_close(runtime, request->ws_id);
+    }
     free(request->ws_listen_error);
+    free(request->direct_buf);
+    free(request->direct_watch);
 #ifndef __EMSCRIPTEN__
+    if (request->provider == IO_TCP_DIRECT && request->direct_accepted_fd >= 0)
+        close(request->direct_accepted_fd);
     if (request->provider == IO_FILE && request->file_fd >= 0) close(request->file_fd);
 #endif
     free(request->file_directory); free(request->file_name);
@@ -477,6 +544,66 @@ static void io_ws_drop(CettaIoRuntime *runtime, uint64_t id) {
         return;
     }
 }
+
+static CettaIoDirectSocket *io_direct_find(CettaIoRuntime *runtime, uint64_t id) {
+    for (CettaIoDirectSocket *s = runtime ? runtime->direct_sockets : NULL; s; s = s->next)
+        if (s->id == id) return s;
+    return NULL;
+}
+
+#ifndef __EMSCRIPTEN__
+static const char *io_direct_errno_text(int code, char *buf, size_t size) {
+    if (!buf || !size) return "";
+    buf[0] = '\0';
+#if defined(__GLIBC__)
+    const char *msg = strerror_r(code, buf, size);
+    return msg ? msg : "";
+#else
+    return strerror_r(code, buf, size) == 0 ? buf : "unknown error";
+#endif
+}
+
+/* Detaches every pending direct-fd request referencing `id` BEFORE closing the
+ * OS descriptor, so no pending poll() or I/O op can ever observe a closed or
+ * kernel-reused fd. */
+static void io_direct_detach_and_close(CettaIoRuntime *runtime, uint64_t id) {
+    CettaIoDirectSocket *found = NULL;
+    for (CettaIoDirectSocket **cursor = &runtime->direct_sockets; *cursor; cursor = &(*cursor)->next) {
+        if ((*cursor)->id == id) {
+            found = *cursor;
+            *cursor = found->next;
+            break;
+        }
+    }
+    if (!found) return;
+    for (CettaIoRequest *r = runtime->requests; r; r = r->next) {
+        if (r->ready || r->provider != IO_TCP_DIRECT) continue;
+        if (r->direct_op == DIRECT_ACCEPT && r->direct_id == id) {
+            r->direct_listen_closed = true;
+            io_ready_append(runtime, r);
+        } else if ((r->direct_op == DIRECT_RECEIVE || r->direct_op == DIRECT_SEND) && r->direct_id == id) {
+            r->direct_errno = EBADF;
+            snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "Bad file descriptor");
+            io_ready_append(runtime, r);
+        } else if (r->direct_op == DIRECT_WATCH) {
+            bool touched = false;
+            for (size_t i = 0; i < r->direct_watch_count; ++i) {
+                if (r->direct_watch[i].handle_id == id) {
+                    r->direct_watch[i].revents = POLLNVAL;
+                    touched = true;
+                }
+            }
+            if (touched) io_ready_append(runtime, r);
+        }
+    }
+    if (found->fd >= 0) close(found->fd);
+    free(found);
+}
+#else
+static void io_direct_detach_and_close(CettaIoRuntime *runtime, uint64_t id) {
+    (void)runtime; (void)id;
+}
+#endif
 
 static bool io_valid_http_method(const char *method) {
     if (!method || !method[0] || strlen(method) >= 32u) return false;
@@ -1504,7 +1631,30 @@ static void io_ws_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
     CettaWsState state = cetta_ws_state(entry->connection, NULL);
     bool ready = false;
     switch (r->ws_operation) {
-    case WS_CONNECT: ready = state != CETTA_WS_CONNECTING; break;
+    case WS_CONNECT:
+        if (r->ws_transport_posix_direct && state == CETTA_WS_OPEN) {
+#ifndef __EMSCRIPTEN__
+            int hfd = cetta_tcp_take_handoff_fd(entry->connection);
+            CettaIoDirectSocket *ds = hfd >= 0 ? calloc(1, sizeof(*ds)) : NULL;
+            if (ds) {
+                *ds = (CettaIoDirectSocket){
+                    .id = r->ws_id,
+                    .fd = hfd,
+                    .is_listener = false,
+                    .structured_errors = r->ws_structured_errors,
+                    .next = runtime->direct_sockets,
+                };
+                runtime->direct_sockets = ds;
+                io_ws_drop(runtime, r->ws_id);
+                r->ws_direct_connected = true;
+                ready = true;
+                break;
+            }
+            if (hfd >= 0) close(hfd);
+#endif
+        }
+        ready = state != CETTA_WS_CONNECTING;
+        break;
     case WS_RECEIVE:
         if (r->ws_tcp && entry->tcp_framing == CETTA_TCP_BYTES) {
             size_t limit = r->max_bytes ? r->max_bytes : entry->max_bytes;
@@ -1538,6 +1688,228 @@ static void io_ws_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
     if (ready) io_ready_append(runtime, r);
 }
 
+#ifndef __EMSCRIPTEN__
+static void io_direct_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
+    if (r->ready) return;
+    if (r->direct_op == DIRECT_LISTEN || r->direct_op == DIRECT_STOP ||
+        r->direct_op == DIRECT_SHUTDOWN || r->direct_op == DIRECT_CLOSE) {
+        io_ready_append(runtime, r);
+        return;
+    }
+    if (r->direct_op == DIRECT_ACCEPT) {
+        CettaIoDirectSocket *l = io_direct_find(runtime, r->direct_id);
+        if (!l || !l->is_listener) {
+            r->direct_listen_closed = true;
+            io_ready_append(runtime, r);
+            return;
+        }
+        struct sockaddr_storage addr;
+        socklen_t addrlen = sizeof(addr);
+        int cfd;
+        do {
+            cfd = accept4(l->fd, (struct sockaddr *)&addr, &addrlen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        } while (cfd < 0 && errno == EINTR);
+        if (cfd >= 0) {
+            char serv[NI_MAXSERV];
+            if (getnameinfo((struct sockaddr *)&addr, addrlen,
+                            r->direct_peer_host, (socklen_t)sizeof(r->direct_peer_host),
+                            serv, (socklen_t)sizeof(serv),
+                            NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+                r->direct_peer_port = (unsigned)strtoul(serv, NULL, 10);
+            } else {
+                snprintf(r->direct_peer_host, sizeof(r->direct_peer_host), "unknown");
+                r->direct_peer_port = 0u;
+            }
+            r->direct_accepted_fd = cfd;
+            io_ready_append(runtime, r);
+            return;
+        }
+        int err = errno;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (r->direct_nowait) {
+                r->direct_would_block = true;
+                io_ready_append(runtime, r);
+            }
+            return;
+        }
+        r->direct_errno = err;
+        char ebuf[128];
+        snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "%s",
+                 io_direct_errno_text(err, ebuf, sizeof(ebuf)));
+        io_ready_append(runtime, r);
+        return;
+    }
+    if (r->direct_op == DIRECT_RECEIVE) {
+        CettaIoDirectSocket *s = io_direct_find(runtime, r->direct_id);
+        if (!s || s->is_listener) {
+            r->direct_errno = EBADF;
+            snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "Bad file descriptor");
+            io_ready_append(runtime, r);
+            return;
+        }
+        size_t cap = runtime->value_byte_limit ? runtime->value_byte_limit : (16u * 1024u * 1024u);
+        size_t want = r->max_bytes && r->max_bytes <= cap ? r->max_bytes : cap;
+        uint8_t *tmp = malloc(want);
+        if (!tmp) {
+            r->direct_errno = ENOMEM;
+            snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "Out of memory");
+            io_ready_append(runtime, r);
+            return;
+        }
+        ssize_t n;
+        do {
+            n = recv(s->fd, tmp, want, MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0) {
+            size_t got = (size_t)n;
+            if (got < want) {
+                uint8_t *shrunk = realloc(tmp, got);
+                if (shrunk) tmp = shrunk;
+            }
+            r->direct_buf = tmp;
+            r->direct_len = got;
+            io_ready_append(runtime, r);
+            return;
+        }
+        free(tmp);
+        if (n == 0) {
+            /* Clean peer FIN (read EOF): keep s->fd open so the write half
+             * remains usable independently until local shutdown/close. */
+            s->read_eof = true;
+            r->direct_eof = true;
+            io_ready_append(runtime, r);
+            return;
+        }
+        int err = errno;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (r->direct_nowait) {
+                r->direct_would_block = true;
+                io_ready_append(runtime, r);
+            }
+            return;
+        }
+        r->direct_errno = err;
+        char ebuf[128];
+        snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "%s",
+                 io_direct_errno_text(err, ebuf, sizeof(ebuf)));
+        io_ready_append(runtime, r);
+        return;
+    }
+    if (r->direct_op == DIRECT_SEND) {
+        CettaIoDirectSocket *s = io_direct_find(runtime, r->direct_id);
+        if (!s || s->is_listener) {
+            free(r->direct_buf); r->direct_buf = NULL;
+            r->direct_errno = EBADF;
+            snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "Bad file descriptor");
+            io_ready_append(runtime, r);
+            return;
+        }
+        if (r->direct_nowait) {
+            ssize_t n;
+            const void *src = r->direct_buf ? (const void *)r->direct_buf : (const void *)"";
+            do {
+                n = send(s->fd, src, r->direct_len, MSG_DONTWAIT | MSG_NOSIGNAL);
+            } while (n < 0 && errno == EINTR);
+            free(r->direct_buf); r->direct_buf = NULL;
+            if (n >= 0) {
+                r->direct_offset = (size_t)n;
+                io_ready_append(runtime, r);
+                return;
+            }
+            int err = errno;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                r->direct_would_block = true;
+                io_ready_append(runtime, r);
+                return;
+            }
+            r->direct_errno = err;
+            char ebuf[128];
+            snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "%s",
+                     io_direct_errno_text(err, ebuf, sizeof(ebuf)));
+            io_ready_append(runtime, r);
+            return;
+        }
+        while (r->direct_offset < r->direct_len) {
+            if (r->direct_deadline_ms && io_now_ms() >= r->direct_deadline_ms) {
+                free(r->direct_buf); r->direct_buf = NULL;
+                r->direct_timed_out = true;
+                io_ready_append(runtime, r);
+                return;
+            }
+            ssize_t n;
+            do {
+                n = send(s->fd, r->direct_buf + r->direct_offset,
+                         r->direct_len - r->direct_offset, MSG_DONTWAIT | MSG_NOSIGNAL);
+            } while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                r->direct_offset += (size_t)n;
+                continue;
+            }
+            int err = (n == 0) ? EAGAIN : errno;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                if (r->direct_deadline_ms && io_now_ms() >= r->direct_deadline_ms) {
+                    free(r->direct_buf); r->direct_buf = NULL;
+                    r->direct_timed_out = true;
+                    io_ready_append(runtime, r);
+                }
+                return;
+            }
+            free(r->direct_buf); r->direct_buf = NULL;
+            r->direct_errno = err;
+            char ebuf[128];
+            snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "%s",
+                     io_direct_errno_text(err, ebuf, sizeof(ebuf)));
+            io_ready_append(runtime, r);
+            return;
+        }
+        free(r->direct_buf); r->direct_buf = NULL;
+        io_ready_append(runtime, r);
+        return;
+    }
+    if (r->direct_op == DIRECT_WATCH) {
+        size_t count = r->direct_watch_count;
+        if (count == 0u) return;
+        struct pollfd stack_pfds[64];
+        struct pollfd *pfds = count <= 64u ? stack_pfds : calloc(count, sizeof(*pfds));
+        if (!pfds) return;
+        bool any_ready = false;
+        size_t live = 0u;
+        for (size_t i = 0; i < count; ++i) {
+            CettaIoDirectSocket *s = io_direct_find(runtime, r->direct_watch[i].handle_id);
+            if (!s || s->fd < 0) {
+                r->direct_watch[i].revents = POLLNVAL;
+                pfds[i].fd = -1;
+                pfds[i].events = 0;
+                pfds[i].revents = 0;
+                any_ready = true;
+            } else {
+                r->direct_watch[i].revents = 0;
+                pfds[i].fd = s->fd;
+                pfds[i].events = r->direct_watch[i].events;
+                pfds[i].revents = 0;
+                live++;
+            }
+        }
+        if (live > 0u) {
+            int pr;
+            do {
+                pr = poll(pfds, (nfds_t)count, 0);
+            } while (pr < 0 && errno == EINTR);
+            if (pr > 0) {
+                for (size_t i = 0; i < count; ++i) {
+                    if (pfds[i].fd >= 0 && pfds[i].revents != 0) {
+                        r->direct_watch[i].revents = pfds[i].revents;
+                        any_ready = true;
+                    }
+                }
+            }
+        }
+        if (pfds != stack_pfds) free(pfds);
+        if (any_ready) io_ready_append(runtime, r);
+    }
+}
+#endif
+
 static void io_pump(CettaIoRuntime *runtime, uint64_t selected_id) {
     if (!runtime) return;
     io_http_pump(runtime, selected_id);
@@ -1549,6 +1921,7 @@ static void io_pump(CettaIoRuntime *runtime, uint64_t selected_id) {
         if (r->provider == IO_SIWC && cetta_siwc_ready(r->siwc)) io_ready_append(runtime, r);
         if (r->provider == IO_WS) io_ws_pump(runtime, r);
 #ifndef __EMSCRIPTEN__
+        if (r->provider == IO_TCP_DIRECT) io_direct_pump(runtime, r);
 #ifdef __linux__
         if (r->provider == IO_FILE) {
             io_file_pump(r);
@@ -1604,6 +1977,7 @@ void cetta_io_runtime_free(CettaIoRuntime *runtime) {
     }
     while (runtime->ws) io_ws_drop(runtime, runtime->ws->id);
     while (runtime->listeners) io_ws_listener_drop(runtime, runtime->listeners->id);
+    while (runtime->direct_sockets) io_direct_detach_and_close(runtime, runtime->direct_sockets->id);
 #if CETTA_BUILD_HTTP_PROVIDER_CURL
     cetta_http_worker_free(runtime->worker);
 #endif
@@ -1619,7 +1993,7 @@ static Atom *io_capabilities(CettaIoRuntime *runtime, Arena *arena,
     if (!io_zero_arg_ok(args, nargs))
         return io_error(arena, head, args, nargs,
                         "expected: (io:capabilities)");
-    Atom *providers[12]; size_t count = 0;
+    Atom *providers[16]; size_t count = 0;
     if (runtime && cetta_siwc_available()) providers[count++] = atom_symbol(arena, "siwc");
 #if CETTA_BUILD_HTTP_PROVIDER_CURL
     if (runtime && runtime->worker) providers[count++] = atom_symbol(arena, "http");
@@ -1641,6 +2015,7 @@ static Atom *io_capabilities(CettaIoRuntime *runtime, Arena *arena,
         providers[count++] = atom_symbol(arena, "tcp");
 #endif
         providers[count++] = atom_symbol(arena, "ws-server");
+        providers[count++] = atom_symbol(arena, "tcp-direct");
     }
 #endif
     return atom_expr(arena, providers, count);
@@ -1726,9 +2101,11 @@ static Atom *io_ipc_result(Arena *arena, CettaIoRequest *request) {
  * releases the connection when its completion is consumed, also after the
  * peer closed. */
 /* The options of a raw TCP connection: each at most once, in any order:
- * (ca-file PATH), (proxy none), (error-detail structured), and (transport posix). */
+ * (ca-file PATH), (proxy none), (error-detail structured), and
+ * (transport posix|posix-direct). */
 static bool io_tcp_connect_options(Atom *options, char **ca_file, bool *no_proxy,
-                                   bool *structured_errors, bool *transport_posix) {
+                                   bool *structured_errors, bool *transport_posix,
+                                   bool *transport_posix_direct) {
     bool seen_proxy = false, seen_error_detail = false, seen_transport = false;
     if (!options || options->kind != ATOM_EXPR) return false;
     for (size_t i = 0; i < options->expr.len; i++) {
@@ -1758,12 +2135,21 @@ static bool io_tcp_connect_options(Atom *options, char **ca_file, bool *no_proxy
             seen_error_detail = true;
             *structured_errors = true;
         } else if (atom_is_symbol(entry->expr.elems[0], "transport")) {
-            if (seen_transport || !atom_is_symbol(entry->expr.elems[1], "posix")) {
+            if (seen_transport) {
                 free(*ca_file); *ca_file = NULL;
                 return false;
             }
-            seen_transport = true;
-            *transport_posix = true;
+            if (atom_is_symbol(entry->expr.elems[1], "posix")) {
+                seen_transport = true;
+                *transport_posix = true;
+            } else if (atom_is_symbol(entry->expr.elems[1], "posix-direct")) {
+                seen_transport = true;
+                *transport_posix = true;
+                *transport_posix_direct = true;
+            } else {
+                free(*ca_file); *ca_file = NULL;
+                return false;
+            }
         } else {
             free(*ca_file); *ca_file = NULL;
             return false;
@@ -1771,6 +2157,46 @@ static bool io_tcp_connect_options(Atom *options, char **ca_file, bool *no_proxy
     }
     return true;
 }
+
+#ifndef __EMSCRIPTEN__
+static bool io_direct_listen_options(Atom *options, bool *structured_errors,
+                                     int *family, bool *reuse_addr) {
+    bool seen_error = false, seen_family = false, seen_reuse = false;
+    if (!options || options->kind != ATOM_EXPR) return false;
+    for (size_t i = 0; i < options->expr.len; ++i) {
+        Atom *entry = options->expr.elems[i];
+        if (!entry || entry->kind != ATOM_EXPR || entry->expr.len != 2u) return false;
+        if (atom_is_symbol(entry->expr.elems[0], "error-detail")) {
+            if (seen_error || !atom_is_symbol(entry->expr.elems[1], "structured")) return false;
+            seen_error = true;
+            *structured_errors = true;
+        } else if (atom_is_symbol(entry->expr.elems[0], "family")) {
+            if (seen_family) return false;
+            if (atom_is_symbol(entry->expr.elems[1], "ipv4")) *family = AF_INET;
+            else if (atom_is_symbol(entry->expr.elems[1], "ipv6")) *family = AF_INET6;
+            else if (atom_is_symbol(entry->expr.elems[1], "unspec")) *family = AF_UNSPEC;
+            else return false;
+            seen_family = true;
+        } else if (atom_is_symbol(entry->expr.elems[0], "reuse-addr")) {
+            if (seen_reuse) return false;
+            Atom *v = entry->expr.elems[1];
+            if ((v->kind == ATOM_GROUNDED && v->ground.gkind == GV_BOOL && v->ground.bval) ||
+                atom_is_symbol(v, "True") || atom_is_symbol(v, "true")) {
+                *reuse_addr = true;
+            } else if ((v->kind == ATOM_GROUNDED && v->ground.gkind == GV_BOOL && !v->ground.bval) ||
+                       atom_is_symbol(v, "False") || atom_is_symbol(v, "false")) {
+                *reuse_addr = false;
+            } else {
+                return false;
+            }
+            seen_reuse = true;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 static bool io_valid_ws_header_name(const char *name) {
     if (!name || !name[0]) return false;
@@ -2088,6 +2514,10 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     uint8_t *bytes = NULL;
     size_t bytes_len = 0u;
     bool connect = atom_is_symbol(x[0], "tcp:connect");
+    bool listen_op = atom_is_symbol(x[0], "tcp:listen");
+    bool accept_op = atom_is_symbol(x[0], "tcp:accept");
+    bool stop_op = atom_is_symbol(x[0], "tcp:stop");
+    bool watch_op = atom_is_symbol(x[0], "tcp:watch");
     bool receive_op = atom_is_symbol(x[0], "tcp:receive");
     bool send_op = atom_is_symbol(x[0], "tcp:send");
     bool shutdown_op = atom_is_symbol(x[0], "tcp:shutdown");
@@ -2099,14 +2529,195 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     bool no_proxy = false;
     bool structured_errors = false;
     bool transport_posix = false;
+    bool transport_posix_direct = false;
     char *ca_file = NULL;
+#ifndef __EMSCRIPTEN__
+    if (listen_op) {
+        const char *host = (n == 4 || n == 5) ? io_text_arg(x[1]) : NULL;
+        int64_t port = 0, backlog = 0;
+        bool l_struct = false, l_reuse = true;
+        int l_family = AF_UNSPEC;
+        if (!host || !io_nonnegative_int_arg(x[2], &port) || port > 65535 ||
+            !io_nonnegative_int_arg(x[3], &backlog) || backlog > INT_MAX ||
+            (n == 5 && !io_direct_listen_options(x[4], &l_struct, &l_family, &l_reuse))) {
+            snprintf(error, error_size,
+                     "expected (tcp:listen host port backlog), optionally followed by "
+                     "((error-detail structured) (family ipv4|ipv6|unspec) (reuse-addr true|false))");
+            return NULL;
+        }
+        CettaIoRequest *req = calloc(1, sizeof(*req));
+        if (!req) { snprintf(error, error_size, "TCP request allocation failed"); return NULL; }
+        req->provider = IO_TCP_DIRECT;
+        req->direct_op = DIRECT_LISTEN;
+        req->direct_accepted_fd = -1;
+        req->url = io_strdup(host);
+        req->ws_port = (unsigned)port;
+        req->direct_backlog = (int)backlog;
+        req->ws_structured_errors = l_struct;
+        req->direct_family = l_family;
+        req->direct_reuse_addr = l_reuse;
+        return req;
+    }
+    if (accept_op || stop_op) {
+        bool nowait = accept_op && n == 3 && atom_is_symbol(x[2], "nowait");
+        CettaIoDirectSocket *l = NULL;
+        if ((accept_op ? (n != 2 && !nowait) : (n != 2)) ||
+            !io_nonnegative_int_arg(x[1], &first) ||
+            !(l = io_direct_find(runtime, (uint64_t)first)) || !l->is_listener) {
+            snprintf(error, error_size, accept_op
+                ? "expected (tcp:accept listener [nowait]), naming a raw TCP listener this runtime opened"
+                : "expected (tcp:stop listener), naming a raw TCP listener this runtime opened");
+            return NULL;
+        }
+        CettaIoRequest *req = calloc(1, sizeof(*req));
+        if (!req) { snprintf(error, error_size, "TCP request allocation failed"); return NULL; }
+        req->provider = IO_TCP_DIRECT;
+        req->direct_op = accept_op ? DIRECT_ACCEPT : DIRECT_STOP;
+        req->direct_id = l->id;
+        req->direct_nowait = nowait;
+        req->ws_structured_errors = l->structured_errors;
+        req->direct_accepted_fd = -1;
+        return req;
+    }
+    if (watch_op) {
+        if (n != 2 || !x[1] || x[1]->kind != ATOM_EXPR || x[1]->expr.len > 4096u) {
+            snprintf(error, error_size, "expected (tcp:watch ((handle mask) ...)) with at most 4096 entries");
+            return NULL;
+        }
+        size_t wcount = (size_t)x[1]->expr.len;
+        CettaIoWatchItem *items = wcount ? calloc(wcount, sizeof(*items)) : NULL;
+        if (wcount && !items) { snprintf(error, error_size, "TCP watch allocation failed"); return NULL; }
+        const short allowed = (short)(POLLIN | POLLPRI | POLLOUT | POLLRDHUP);
+        for (size_t i = 0; i < wcount; ++i) {
+            Atom *pair = x[1]->expr.elems[i];
+            int64_t hid = 0, mask = 0;
+            if (!pair || pair->kind != ATOM_EXPR || pair->expr.len != 2u ||
+                !io_nonnegative_int_arg(pair->expr.elems[0], &hid) ||
+                !io_nonnegative_int_arg(pair->expr.elems[1], &mask) || mask > 0xffff) {
+                free(items);
+                snprintf(error, error_size, "expected (tcp:watch ((handle mask) ...)) with nonnegative handle and poll mask");
+                return NULL;
+            }
+            items[i].handle_id = (uint64_t)hid;
+            items[i].events = (short)(mask & (int64_t)allowed);
+            items[i].revents = 0;
+        }
+        CettaIoRequest *req = calloc(1, sizeof(*req));
+        if (!req) { free(items); snprintf(error, error_size, "TCP request allocation failed"); return NULL; }
+        req->provider = IO_TCP_DIRECT;
+        req->direct_op = DIRECT_WATCH;
+        req->direct_accepted_fd = -1;
+        req->direct_watch = items;
+        req->direct_watch_count = wcount;
+        return req;
+    }
+    if (!connect && n >= 2 && io_nonnegative_int_arg(x[1], &first)) {
+        CettaIoDirectSocket *ds = io_direct_find(runtime, (uint64_t)first);
+        if (ds) {
+            if (ds->is_listener) {
+                snprintf(error, error_size, "expected a TCP stream handle, not a listener");
+                return NULL;
+            }
+            if (receive_op) {
+                bool nowait = (n == 4 && atom_is_symbol(x[3], "nowait"));
+                if ((n != 3 && !nowait) || !io_nonnegative_int_arg(x[2], &second) || second <= 0) {
+                    snprintf(error, error_size, "expected (tcp:receive connection max-bytes [nowait])");
+                    return NULL;
+                }
+                CettaIoRequest *req = calloc(1, sizeof(*req));
+                if (!req) { snprintf(error, error_size, "TCP request allocation failed"); return NULL; }
+                req->provider = IO_TCP_DIRECT;
+                req->direct_op = DIRECT_RECEIVE;
+                req->direct_id = ds->id;
+                req->direct_nowait = nowait;
+                req->max_bytes = (size_t)second;
+                req->ws_structured_errors = ds->structured_errors;
+                req->direct_accepted_fd = -1;
+                return req;
+            }
+            if (send_op) {
+                bool nowait = (n == 4 && atom_is_symbol(x[3], "nowait"));
+                uint32_t tms = 0u;
+                if ((n != 3 && n != 4) || !io_bytes_arg(x[2], &bytes, &bytes_len)) {
+                    snprintf(error, error_size, "expected (tcp:send connection bytes [nowait|timeout-ms])");
+                    return NULL;
+                }
+                if (n == 4 && !nowait) {
+                    if (!io_nonnegative_int_arg(x[3], &second) || second <= 0 || second > (int64_t)UINT32_MAX) {
+                        free(bytes);
+                        snprintf(error, error_size, "expected (tcp:send connection bytes [nowait|timeout-ms])");
+                        return NULL;
+                    }
+                    tms = (uint32_t)second;
+                }
+                CettaIoRequest *req = calloc(1, sizeof(*req));
+                if (!req) { free(bytes); snprintf(error, error_size, "TCP request allocation failed"); return NULL; }
+                req->provider = IO_TCP_DIRECT;
+                req->direct_op = DIRECT_SEND;
+                req->direct_id = ds->id;
+                req->direct_nowait = nowait;
+                req->direct_buf = bytes;
+                req->direct_len = bytes_len;
+                req->direct_offset = 0u;
+                req->direct_deadline_ms = tms ? (io_now_ms() + (uint64_t)tms) : 0u;
+                req->ws_structured_errors = ds->structured_errors;
+                req->direct_accepted_fd = -1;
+                return req;
+            }
+            if (shutdown_op) {
+                if (n != 3) {
+                    snprintf(error, error_size, "expected (tcp:shutdown connection rd|wr|rdwr)");
+                    return NULL;
+                }
+                if (atom_is_symbol(x[2], "rd")) shutdown_how = CETTA_TCP_SHUT_RD;
+                else if (atom_is_symbol(x[2], "wr")) shutdown_how = CETTA_TCP_SHUT_WR;
+                else if (atom_is_symbol(x[2], "rdwr")) shutdown_how = CETTA_TCP_SHUT_RDWR;
+                else {
+                    snprintf(error, error_size, "expected (tcp:shutdown connection rd|wr|rdwr)");
+                    return NULL;
+                }
+                CettaIoRequest *req = calloc(1, sizeof(*req));
+                if (!req) { snprintf(error, error_size, "TCP request allocation failed"); return NULL; }
+                req->provider = IO_TCP_DIRECT;
+                req->direct_op = DIRECT_SHUTDOWN;
+                req->direct_id = ds->id;
+                req->ws_shutdown_how = shutdown_how;
+                req->ws_structured_errors = ds->structured_errors;
+                req->direct_accepted_fd = -1;
+                return req;
+            }
+            if (close_op) {
+                if (n != 2) {
+                    snprintf(error, error_size, "expected (tcp:close connection)");
+                    return NULL;
+                }
+                CettaIoRequest *req = calloc(1, sizeof(*req));
+                if (!req) { snprintf(error, error_size, "TCP request allocation failed"); return NULL; }
+                req->provider = IO_TCP_DIRECT;
+                req->direct_op = DIRECT_CLOSE;
+                req->direct_id = ds->id;
+                req->ws_structured_errors = ds->structured_errors;
+                req->direct_accepted_fd = -1;
+                return req;
+            }
+            snprintf(error, error_size, "unsupported TCP operation");
+            return NULL;
+        }
+    }
+#else
+    if (listen_op || accept_op || stop_op || watch_op) {
+        snprintf(error, error_size, "direct raw TCP operations require a native host");
+        return NULL;
+    }
+#endif
     if (connect) {
         const char *url = n == 5 || n == 6 ? io_text_arg(x[1]) : NULL;
         bool valid_framing = n >= 5 && (atom_is_symbol(x[4], "lines") || atom_is_symbol(x[4], "pieces") ||
                                         atom_is_symbol(x[4], "frames-be32") || atom_is_symbol(x[4], "bytes"));
         if (!url || !io_nonnegative_int_arg(x[2], &first) || first > (int64_t)UINT32_MAX ||
             !io_nonnegative_int_arg(x[3], &second) || !second || !valid_framing ||
-            (n == 6 && !io_tcp_connect_options(x[5], &ca_file, &no_proxy, &structured_errors, &transport_posix))) {
+            (n == 6 && !io_tcp_connect_options(x[5], &ca_file, &no_proxy, &structured_errors,
+                                               &transport_posix, &transport_posix_direct))) {
             snprintf(error, error_size, "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes), "
                      "optionally followed by ((ca-file path) (proxy none) (error-detail structured) (transport posix))");
             return NULL;
@@ -2129,6 +2740,10 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
             }
             if (!cetta_tcp_valid_posix_url(url)) {
                 snprintf(error, error_size, "expected tcp://host:port for transport posix");
+                return NULL;
+            }
+            if (transport_posix_direct && !atom_is_symbol(x[4], "bytes")) {
+                snprintf(error, error_size, "transport posix-direct requires bytes framing");
                 return NULL;
             }
         }
@@ -2213,6 +2828,7 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     }
     request->provider = IO_WS;
     request->ws_tcp = true;
+    request->direct_accepted_fd = -1;
     if (connect) {
         request->ws_operation = WS_CONNECT;
         request->url = io_strdup(io_text_arg(x[1]));
@@ -2220,6 +2836,7 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
         request->ws_no_proxy = no_proxy;
         request->ws_structured_errors = structured_errors;
         request->ws_transport_posix = transport_posix;
+        request->ws_transport_posix_direct = transport_posix_direct;
         request->timeout_ms = first;
         request->max_bytes = (size_t)second;
         request->ws_tcp_framing = framing;
@@ -2315,8 +2932,10 @@ static Atom *io_ws_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest 
         return atom_expr3(arena, atom_symbol(arena, recv_tag), connection,
                           atom_string_n(arena, r->ws_text, r->ws_text_len));
     }
-    if (r->ws_operation == WS_CONNECT && state == CETTA_WS_OPEN)
+    if (r->ws_operation == WS_CONNECT && (state == CETTA_WS_OPEN || r->ws_direct_connected)) {
+        r->ws_direct_connected = false;
         return atom_expr2(arena, atom_symbol(arena, tcp ? "tcp:connected" : "ws:connected"), connection);
+    }
     if (r->ws_operation == WS_SEND) {
         uint64_t pos = r->ws_position;
         r->ws_position = 0u;
@@ -2369,6 +2988,226 @@ static Atom *io_ws_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest 
     return atom_expr(arena, (Atom *[]){atom_symbol(arena, "ws:closed"), connection,
         atom_int(arena, closed.code), atom_string(arena, closed.reason)}, 4);
 }
+
+#ifndef __EMSCRIPTEN__
+static Atom *io_direct_fail_atom(Arena *arena, Atom *handle, int code, const char *msg,
+                                 bool structured, int os_errno, int gai_errno, const char *detail) {
+    const char *text = (detail && detail[0]) ? detail : msg;
+    if (structured) {
+        Atom *err = gai_errno
+            ? atom_expr3(arena, atom_symbol(arena, "tcp:gai-error"),
+                         atom_int(arena, gai_errno), atom_string(arena, text))
+            : atom_expr3(arena, atom_symbol(arena, "tcp:os-error"),
+                         atom_int(arena, os_errno), atom_string(arena, text));
+        return atom_expr(arena, (Atom *[]){atom_symbol(arena, "tcp:failed"), handle,
+            atom_int(arena, code), atom_string(arena, msg), err}, 5);
+    }
+    return atom_expr(arena, (Atom *[]){atom_symbol(arena, "tcp:failed"), handle,
+        atom_int(arena, code), atom_string(arena, msg)}, 4);
+}
+
+static Atom *io_direct_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest *r) {
+    Atom *handle = atom_int(arena, (int64_t)(r->direct_op == DIRECT_LISTEN ? r->id : r->direct_id));
+    if (r->direct_op == DIRECT_LISTEN) {
+        if (r->direct_gai_errno || r->direct_errno) {
+            const char *detail = r->direct_err_detail[0] ? r->direct_err_detail : "listen failed";
+            if (r->ws_structured_errors) {
+                Atom *err = r->direct_gai_errno
+                    ? atom_expr3(arena, atom_symbol(arena, "tcp:gai-error"),
+                                 atom_int(arena, r->direct_gai_errno), atom_string(arena, detail))
+                    : atom_expr3(arena, atom_symbol(arena, "tcp:os-error"),
+                                 atom_int(arena, r->direct_errno), atom_string(arena, detail));
+                return atom_expr(arena, (Atom *[]){atom_symbol(arena, "tcp:listen-failed"),
+                    handle, atom_string(arena, detail), err}, 4);
+            }
+            return atom_expr3(arena, atom_symbol(arena, "tcp:listen-failed"),
+                              handle, atom_string(arena, detail));
+        }
+        return atom_expr3(arena, atom_symbol(arena, "tcp:listening"),
+                          handle, atom_int(arena, (int64_t)r->ws_port));
+    }
+    if (r->direct_op == DIRECT_STOP)
+        return atom_expr2(arena, atom_symbol(arena, "tcp:stopped"), handle);
+    if (r->direct_op == DIRECT_ACCEPT) {
+        if (r->direct_would_block)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:would-block"), handle);
+        if (r->direct_listen_closed)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:listen-closed"), handle);
+        if (r->direct_errno) {
+            const char *detail = r->direct_err_detail[0] ? r->direct_err_detail : "accept failed";
+            if (r->ws_structured_errors) {
+                Atom *err = atom_expr3(arena, atom_symbol(arena, "tcp:os-error"),
+                                       atom_int(arena, r->direct_errno), atom_string(arena, detail));
+                return atom_expr(arena, (Atom *[]){atom_symbol(arena, "tcp:listen-failed"),
+                    handle, atom_string(arena, detail), err}, 4);
+            }
+            return atom_expr3(arena, atom_symbol(arena, "tcp:listen-failed"),
+                              handle, atom_string(arena, detail));
+        }
+        int cfd = r->direct_accepted_fd;
+        r->direct_accepted_fd = -1;
+        CettaIoDirectSocket *conn = calloc(1, sizeof(*conn));
+        if (!conn) {
+            if (cfd >= 0) close(cfd);
+            return atom_expr3(arena, atom_symbol(arena, "tcp:listen-failed"),
+                              handle, atom_string(arena, "out of memory"));
+        }
+        *conn = (CettaIoDirectSocket){
+            .id = r->id,
+            .fd = cfd,
+            .is_listener = false,
+            .structured_errors = r->ws_structured_errors,
+            .next = runtime->direct_sockets,
+        };
+        runtime->direct_sockets = conn;
+        return atom_expr(arena, (Atom *[]){atom_symbol(arena, "tcp:accepted"),
+            atom_int(arena, (int64_t)r->id),
+            atom_string(arena, r->direct_peer_host),
+            atom_int(arena, (int64_t)r->direct_peer_port)}, 4);
+    }
+    if (r->direct_op == DIRECT_RECEIVE) {
+        if (r->direct_would_block)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:would-block"), handle);
+        if (r->direct_eof)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:eof"), handle);
+        if (r->direct_errno)
+            return io_direct_fail_atom(arena, handle, 56, "Failure when receiving data from the peer",
+                                       r->ws_structured_errors, r->direct_errno, 0, r->direct_err_detail);
+        size_t len = r->direct_len;
+        uint8_t *data = len ? r->direct_buf : NULL;
+        if (!len) free(r->direct_buf);
+        r->direct_buf = NULL;
+        r->direct_len = 0u;
+        CettaTensor *tensor = NULL;
+        CettaTensorStatus status = cetta_tensor_new_take(CETTA_TENSOR_U8, &len, 1, data, len, &tensor);
+        if (status != CETTA_TENSOR_OK) {
+            free(data);
+            return atom_expr3(arena, atom_symbol(arena, "tcp:closed"), handle,
+                              atom_string(arena, "out of memory"));
+        }
+        Atom *payload = cetta_tensor_atom(arena, tensor);
+        cetta_tensor_release(tensor);
+        if (!payload)
+            return atom_expr3(arena, atom_symbol(arena, "tcp:closed"), handle,
+                              atom_string(arena, "out of memory"));
+        return atom_expr3(arena, atom_symbol(arena, "tcp:received"), handle, payload);
+    }
+    if (r->direct_op == DIRECT_SEND) {
+        if (r->direct_would_block)
+            return atom_expr2(arena, atom_symbol(arena, "tcp:would-block"), handle);
+        if (r->direct_timed_out)
+            return atom_expr3(arena, atom_symbol(arena, "tcp:timed-out"), handle,
+                              atom_int(arena, (int64_t)r->direct_offset));
+        if (r->direct_errno)
+            return io_direct_fail_atom(arena, handle, 55, "Failed sending data to the peer",
+                                       r->ws_structured_errors, r->direct_errno, 0, r->direct_err_detail);
+        if (r->direct_nowait)
+            return atom_expr3(arena, atom_symbol(arena, "tcp:sent-some"), handle,
+                              atom_int(arena, (int64_t)r->direct_offset));
+        return atom_expr2(arena, atom_symbol(arena, "tcp:sent"), handle);
+    }
+    if (r->direct_op == DIRECT_SHUTDOWN) {
+        if (r->direct_errno)
+            return io_direct_fail_atom(arena, handle, 55, "Failed shutting down the socket",
+                                       r->ws_structured_errors, r->direct_errno, 0, r->direct_err_detail);
+        return atom_expr2(arena, atom_symbol(arena, "tcp:shut-down"), handle);
+    }
+    if (r->direct_op == DIRECT_CLOSE)
+        return atom_expr3(arena, atom_symbol(arena, "tcp:closed"), handle, atom_string(arena, ""));
+    /* DIRECT_WATCH */
+    size_t ready_n = 0u;
+    for (size_t i = 0; i < r->direct_watch_count; ++i)
+        if (r->direct_watch[i].revents != 0) ready_n++;
+    Atom **pairs = ready_n ? cetta_malloc(ready_n * sizeof(*pairs)) : NULL;
+    size_t idx = 0u;
+    for (size_t i = 0; i < r->direct_watch_count; ++i) {
+        if (r->direct_watch[i].revents != 0) {
+            pairs[idx++] = atom_expr2(arena,
+                atom_int(arena, (int64_t)r->direct_watch[i].handle_id),
+                atom_int(arena, (int64_t)(unsigned short)r->direct_watch[i].revents));
+        }
+    }
+    Atom *list = atom_expr(arena, pairs, (CettaExprLen)ready_n);
+    free(pairs);
+    return atom_expr2(arena, atom_symbol(arena, "tcp:watched"), list);
+}
+
+static void io_direct_listen_start(CettaIoRuntime *runtime, CettaIoRequest *r) {
+    char service[8], ebuf[128];
+    snprintf(service, sizeof(service), "%u", r->ws_port);
+    struct addrinfo hints, *found = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = r->direct_family;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+    const char *node = (r->url && r->url[0]) ? r->url : NULL;
+    errno = 0;
+    int gai = getaddrinfo(node, service, &hints, &found);
+    if (gai != 0) {
+        int saved = errno;
+        r->direct_gai_errno = gai;
+        const char *msg = (gai == EAI_SYSTEM && saved != 0)
+            ? io_direct_errno_text(saved, ebuf, sizeof(ebuf))
+            : gai_strerror(gai);
+        snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "%s", msg ? msg : "name resolution failed");
+        io_ready_append(runtime, r);
+        return;
+    }
+    int fd = -1, failure = EADDRNOTAVAIL;
+    int backlog = r->direct_backlog > 0 ? r->direct_backlog : 128;
+    for (struct addrinfo *a = found; a && fd < 0; a = a->ai_next) {
+        fd = socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
+        if (fd < 0) { failure = errno; continue; }
+        if (r->direct_reuse_addr) {
+            int one = 1;
+            (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        }
+        if (bind(fd, a->ai_addr, a->ai_addrlen) != 0 || listen(fd, backlog) != 0) {
+            failure = errno;
+            close(fd);
+            fd = -1;
+        }
+    }
+    freeaddrinfo(found);
+    struct sockaddr_storage bound;
+    socklen_t blen = sizeof(bound);
+    if (fd >= 0 && getsockname(fd, (struct sockaddr *)&bound, &blen) != 0) {
+        failure = errno;
+        close(fd);
+        fd = -1;
+    }
+    if (fd < 0) {
+        r->direct_errno = failure;
+        snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "%s",
+                 io_direct_errno_text(failure, ebuf, sizeof(ebuf)));
+        io_ready_append(runtime, r);
+        return;
+    }
+    unsigned port = bound.ss_family == AF_INET6
+        ? ntohs(((struct sockaddr_in6 *)&bound)->sin6_port)
+        : ntohs(((struct sockaddr_in *)&bound)->sin_port);
+    CettaIoDirectSocket *l = calloc(1, sizeof(*l));
+    if (!l) {
+        close(fd);
+        r->direct_errno = ENOMEM;
+        snprintf(r->direct_err_detail, sizeof(r->direct_err_detail), "Out of memory");
+        io_ready_append(runtime, r);
+        return;
+    }
+    *l = (CettaIoDirectSocket){
+        .id = r->id,
+        .fd = fd,
+        .is_listener = true,
+        .structured_errors = r->ws_structured_errors,
+        .bound_port = port,
+        .next = runtime->direct_sockets,
+    };
+    runtime->direct_sockets = l;
+    r->ws_port = port;
+    r->direct_id = r->id;
+    io_ready_append(runtime, r);
+}
+#endif
 
 static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
                        Atom *head, Atom **args, uint32_t nargs) {
@@ -2463,7 +3302,9 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
         (atom_is_symbol(input->expr.elems[0], "tcp:connect") || atom_is_symbol(input->expr.elems[0], "tcp:receive") ||
          atom_is_symbol(input->expr.elems[0], "tcp:send") || atom_is_symbol(input->expr.elems[0], "tcp:shutdown") ||
-         atom_is_symbol(input->expr.elems[0], "tcp:close"))) {
+         atom_is_symbol(input->expr.elems[0], "tcp:close") || atom_is_symbol(input->expr.elems[0], "tcp:listen") ||
+         atom_is_symbol(input->expr.elems[0], "tcp:accept") || atom_is_symbol(input->expr.elems[0], "tcp:stop") ||
+         atom_is_symbol(input->expr.elems[0], "tcp:watch"))) {
         request = io_parse_tcp(runtime, input, error, sizeof(error));
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
         atom_is_symbol(input->expr.elems[0], "timer:after")) {
@@ -2554,13 +3395,47 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
     }
     if (request->provider == IO_WS && request->ws_operation == WS_STOP)
         io_ws_listener_drop(runtime, request->ws_id);
+    if (request->provider == IO_TCP_DIRECT) {
+        if (request->direct_op == DIRECT_LISTEN) {
+            io_direct_listen_start(runtime, request);
+        } else if (request->direct_op == DIRECT_STOP || request->direct_op == DIRECT_CLOSE) {
+            io_direct_detach_and_close(runtime, request->direct_id);
+            io_ready_append(runtime, request);
+        } else if (request->direct_op == DIRECT_SHUTDOWN) {
+            CettaIoDirectSocket *ds = io_direct_find(runtime, request->direct_id);
+            if (!ds || ds->is_listener) {
+                request->direct_errno = EBADF;
+                snprintf(request->direct_err_detail, sizeof(request->direct_err_detail), "Bad file descriptor");
+            } else {
+                int how = (request->ws_shutdown_how == CETTA_TCP_SHUT_RD) ? SHUT_RD
+                        : (request->ws_shutdown_how == CETTA_TCP_SHUT_WR) ? SHUT_WR : SHUT_RDWR;
+                if (shutdown(ds->fd, how) != 0) {
+                    int err = errno;
+                    char ebuf[128];
+                    request->direct_errno = err;
+                    snprintf(request->direct_err_detail, sizeof(request->direct_err_detail), "%s",
+                             io_direct_errno_text(err, ebuf, sizeof(ebuf)));
+                } else {
+                    if (request->ws_shutdown_how & CETTA_TCP_SHUT_RD) ds->shut_rd = true;
+                    if (request->ws_shutdown_how & CETTA_TCP_SHUT_WR) ds->shut_wr = true;
+                }
+            }
+            io_ready_append(runtime, request);
+        } else {
+            /* Execute immediate non-blocking kernel syscall at submit time so
+             * nowait calls happen synchronously in program order and already-
+             * ready blocking/watch calls avoid an unnecessary poll sleep. */
+            io_direct_pump(runtime, request);
+        }
+    }
     if (request->provider == IO_WS && request->ws_operation == WS_CONNECT) {
         CettaIoWs *entry = calloc(1, sizeof(*entry));
         CettaWsConnection *connection = NULL;
         if (entry) {
             if (request->ws_tcp) {
                 unsigned tcp_opts = (request->ws_no_proxy ? CETTA_TCP_OPT_NO_PROXY : 0u) |
-                                    (request->ws_transport_posix ? CETTA_TCP_OPT_POSIX : 0u);
+                                    (request->ws_transport_posix ? CETTA_TCP_OPT_POSIX : 0u) |
+                                    (request->ws_transport_posix_direct ? CETTA_TCP_OPT_DIRECT : 0u);
                 connection = cetta_tcp_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
                                             request->ws_tcp_framing, request->ca_file, tcp_opts,
                                             runtime->wakeup[1]);
@@ -2786,6 +3661,7 @@ static Atom *io_poll(CettaIoRuntime *runtime, Arena *arena,
 #ifndef __EMSCRIPTEN__
                  request->provider == IO_PROCESS ? io_process_result(arena, request) :
                  request->provider == IO_WS ? io_ws_result(runtime, arena, request) :
+                 request->provider == IO_TCP_DIRECT ? io_direct_result(runtime, arena, request) :
                  request->provider == IO_CWP || request->provider == IO_SPACE ? io_ipc_result(arena, request) :
                  request->provider == IO_NOTICE ? atom_expr2(arena, atom_symbol(arena, "host:noticed"),
                     atom_int(arena, (int64_t)cetta_host_notice_generation())) :
@@ -2826,7 +3702,7 @@ static Atom *io_status(CettaIoRuntime *runtime, Arena *arena,
         io_pump(runtime, id);
 #ifndef __EMSCRIPTEN__
         if (request->provider == IO_CWP || request->provider == IO_SPACE || request->provider == IO_NOTICE ||
-            request->provider == IO_FILE || request->provider == IO_WS)
+            request->provider == IO_FILE || request->provider == IO_WS || request->provider == IO_TCP_DIRECT)
             return atom_expr3(arena, atom_symbol(arena, "ipc:status"), atom_int(arena, id),
                 atom_symbol(arena, request->ready ? "ready" : "waiting"));
         if (request->provider == IO_PROCESS)
@@ -2922,8 +3798,16 @@ static Atom *io_wait(CettaIoRuntime *runtime, Arena *arena,
             if (observation < due) due = observation;
         }
         size_t capacity = 1;
-        for (CettaIoRequest *r = runtime->requests; r; r = r->next)
-            if (!r->ready && (r->ipc || r->provider == IO_FILE)) ++capacity;
+        for (CettaIoRequest *r = runtime->requests; r; r = r->next) {
+            if (r->ready) continue;
+            if (r->ipc || r->provider == IO_FILE) ++capacity;
+            else if (r->provider == IO_TCP_DIRECT) {
+                if (r->direct_op == DIRECT_ACCEPT || r->direct_op == DIRECT_RECEIVE || r->direct_op == DIRECT_SEND)
+                    ++capacity;
+                else if (r->direct_op == DIRECT_WATCH)
+                    capacity += r->direct_watch_count;
+            }
+        }
         for (CettaIoWsListener *l = runtime->listeners; l; l = l->next) ++capacity;
         struct pollfd *fds = calloc(capacity, sizeof(*fds));
         if (!fds) return io_error(arena, head, args, nargs, "out of memory preparing socket wait");
@@ -2936,6 +3820,22 @@ static Atom *io_wait(CettaIoRuntime *runtime, Arena *arena,
                 if (cetta_ipc_client_deadline(r->ipc) < due) due = cetta_ipc_client_deadline(r->ipc);
             }
             if (r->provider == IO_FILE) fds[n++] = (struct pollfd){r->file_fd, POLLIN, 0};
+            if (r->provider == IO_TCP_DIRECT) {
+                if (r->direct_op == DIRECT_ACCEPT || r->direct_op == DIRECT_RECEIVE) {
+                    CettaIoDirectSocket *s = io_direct_find(runtime, r->direct_id);
+                    if (s && s->fd >= 0) fds[n++] = (struct pollfd){s->fd, POLLIN, 0};
+                } else if (r->direct_op == DIRECT_SEND) {
+                    CettaIoDirectSocket *s = io_direct_find(runtime, r->direct_id);
+                    if (s && s->fd >= 0) fds[n++] = (struct pollfd){s->fd, POLLOUT, 0};
+                    if (r->direct_deadline_ms && r->direct_deadline_ms < due) due = r->direct_deadline_ms;
+                } else if (r->direct_op == DIRECT_WATCH) {
+                    for (size_t i = 0; i < r->direct_watch_count; ++i) {
+                        CettaIoDirectSocket *s = io_direct_find(runtime, r->direct_watch[i].handle_id);
+                        if (s && s->fd >= 0)
+                            fds[n++] = (struct pollfd){s->fd, r->direct_watch[i].events, 0};
+                    }
+                }
+            }
         }
         /* Listeners accept while the program waits on anything. */
         for (CettaIoWsListener *l = runtime->listeners; l; l = l->next) {

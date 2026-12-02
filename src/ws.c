@@ -93,6 +93,8 @@ struct CettaWsConnection {
     bool raw;
     bool no_proxy;
     bool transport_posix;
+    bool direct_handoff;
+    int handoff_fd;
     char *posix_host;
     char posix_port[8];
     CettaTcpFraming framing;
@@ -178,6 +180,7 @@ static void connection_free(CettaWsConnection *c) {
     }
     free(c->unix_path);
     free(c->posix_host);
+    if (c->handoff_fd >= 0) close(c->handoff_fd);
     free(c->request_text);
     free(c->request_fields);
     pthread_cond_destroy(&c->outbox_cond);
@@ -199,6 +202,7 @@ static CettaWsConnection *connection_new(size_t max_message_bytes, int wakeup_fd
     c->references = 2u;
     c->state = CETTA_WS_CONNECTING;
     c->fd = -1;
+    c->handoff_fd = -1;
     return c;
 }
 
@@ -1359,8 +1363,24 @@ static void *tcp_posix_worker(void *argument) {
     }
 
     pthread_mutex_lock(&c->lock);
-    if (c->state == CETTA_WS_CONNECTING) c->state = CETTA_WS_OPEN;
+    bool handoff = c->direct_handoff;
+    bool closing_now = c->close_requested;
+    if (handoff && !closing_now) {
+        c->handoff_fd = fd;
+        fd = -1;
+        if (c->state == CETTA_WS_CONNECTING) c->state = CETTA_WS_OPEN;
+    } else if (!handoff && c->state == CETTA_WS_CONNECTING) {
+        c->state = CETTA_WS_OPEN;
+    }
     pthread_mutex_unlock(&c->lock);
+    if (handoff) {
+        if (closing_now) {
+            finish(c, 1000, "", 0, 0, "");
+        } else {
+            notify(c);
+        }
+        goto done;
+    }
     notify(c);
 
     tcp_run_loop(c, NULL, fd, NULL, buffer);
@@ -1442,7 +1462,9 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
                                   const char *ca_file, unsigned options, int wakeup_fd) {
     bool use_posix = (options & CETTA_TCP_OPT_POSIX) != 0u;
+    bool use_direct = (options & CETTA_TCP_OPT_DIRECT) != 0u;
     if (!url || max_bytes == 0u) return NULL;
+    if (use_direct && (!use_posix || framing != CETTA_TCP_BYTES)) return NULL;
     if (use_posix) {
         char *host = NULL;
         char port[8] = "";
@@ -1458,6 +1480,7 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
         c->raw = true;
         c->no_proxy = true;
         c->transport_posix = true;
+        c->direct_handoff = use_direct;
         c->framing = framing;
         c->posix_host = host;
         snprintf(c->posix_port, sizeof(c->posix_port), "%s", port);
@@ -2712,6 +2735,15 @@ void cetta_ws_release(CettaWsConnection *c) {
     unreference(c);
 }
 
+int cetta_tcp_take_handoff_fd(CettaWsConnection *c) {
+    if (!c) return -1;
+    pthread_mutex_lock(&c->lock);
+    int fd = c->handoff_fd;
+    c->handoff_fd = -1;
+    pthread_mutex_unlock(&c->lock);
+    return fd;
+}
+
 #else
 
 CettaWsConnection *cetta_ws_open_ex(const char *url, uint32_t connect_timeout_ms,
@@ -2740,6 +2772,10 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
 bool cetta_tcp_valid_posix_url(const char *url) {
     (void)url;
     return false;
+}
+int cetta_tcp_take_handoff_fd(CettaWsConnection *c) {
+    (void)c;
+    return -1;
 }
 CettaWsState cetta_ws_state(CettaWsConnection *c, CettaWsClosed *closed) {
     (void)c; (void)closed;

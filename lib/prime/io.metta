@@ -163,8 +163,8 @@
 ; open, further clients wait for one to end. TLS belongs in a proxy in front.
 ;
 ; TCP client connections, each operation one request:
-; (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32) opens
-; a raw tcp://host:port connection, tls://host:port over TLS, or
+; (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes)
+; opens a raw tcp://host:port connection, tls://host:port over TLS, or
 ; unix:///absolute/path local connection, named by this request's ID, and
 ; completes (tcp:connected CONN). With lines or pieces, (tcp:receive CONN)
 ; completes with (tcp:received CONN TEXT): with lines, the next line without
@@ -177,22 +177,76 @@
 ; 4-byte length header and payload arrive without UTF-8 replacement; a frame
 ; longer than max-bytes ends the connection with a reason, and peer EOF with a
 ; partial header or payload ends it with "truncated frame" without delivering
-; incomplete bytes.
+; incomplete bytes. With bytes, (tcp:send CONN BYTES [TIMEOUT-MS]) writes a raw
+; rank-one U8 tensor without framing or UTF-8 conversion; an optional positive
+; TIMEOUT-MS sets an owned send deadline on the worker thread so an unexpired
+; send completes (tcp:sent CONN) and a backpressured send that reaches its
+; deadline drops its unsent tail immediately and completes
+; (tcp:timed-out CONN SENT-BYTES) with the connection still open and owned
+; (note: on TLS streams, cancelling or timing out a partial write leaves TLS
+; record state unsuitable for further writes on that session).
+; (tcp:receive CONN [MAX-BYTES]) completes with (tcp:received CONN BYTES) of up
+; to MAX-BYTES (defaulting to the connection's max-bytes) raw bytes without
+; UTF-8 replacement, leaving unread tail bytes queued in order. Cancelling a
+; pending receive with io:cancel keeps the connection open and preserves unread
+; bytes; cancelling a pending tcp:send with io:cancel synchronously drops its
+; unsent tail before returning so no further bytes of that send are written.
+; (tcp:shutdown CONN rd|wr|rdwr) shuts down the read half, write half, or both
+; halves of an owned TCP connection, waking any pending receive or unsent write
+; promptly, and completes (tcp:shut-down CONN) while leaving the connection
+; owned until (tcp:close CONN).
 ; (tcp:close CONN) completes (tcp:closed CONN REASON) once queued output is
 ; written and releases the connection, also after the peer closed. When the
 ; peer ends a lines/pieces stream, the text left over arrives as a last item,
 ; and further operations complete (tcp:closed CONN ""). A line longer than
 ; max-bytes ends the connection with a reason; a transport failure completes
-; (tcp:failed CONN CURLCODE TEXT). While max-bytes of received items wait,
-; nothing more is read.
+; (tcp:failed CONN CURLCODE TEXT), or (tcp:failed CONN CURLCODE TEXT
+; (tcp:os-error ERRNO DETAIL)) / (tcp:failed CONN CURLCODE TEXT
+; (tcp:gai-error EAI-CODE DETAIL)) when opened with (error-detail structured)
+; (ERRNO is 0 when libcurl has no POSIX errno evidence, e.g. DNS/TLS/timeout;
+; (transport posix) emits (tcp:gai-error EAI-CODE DETAIL) on getaddrinfo
+; failures and exact POSIX errno on socket failures).
+; While max-bytes of received items wait, nothing more is read.
 ;
 ; ws:connect and tcp:connect take an optional last argument of options.
 ; Both accept (ca-file PATH), which names the only certificates TLS trusts for
 ; that connection, in place of the default store, as for a private server or a
-; test fixture. Verification itself is never turned off. ws:connect also
-; accepts (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade
-; headers, (ping-interval MS) and (ping-timeout MS) for periodic RFC 6455
-; keepalive pings and pong-timeout failure (1011 "keepalive ping timeout"),
+; test fixture. Verification itself is never turned off. tcp:connect also
+; accepts (proxy none) to disable environment proxy lookup for direct raw TCP
+; and TLS sockets, (error-detail structured) to include (tcp:os-error ERRNO
+; DETAIL) or (tcp:gai-error EAI-CODE DETAIL) on tcp:failed, and (transport
+; posix) for plain tcp://host:port connections using direct POSIX getaddrinfo
+; (sequential address order, per-address connect-timeout-ms) and non-blocking
+; socket I/O, or (transport posix-direct) (with bytes framing) to hand the
+; connected non-blocking descriptor directly to the runtime with zero worker
+; thread or userspace queues (each option at most once, in any order;
+; (transport posix|posix-direct) refuses tls://, unix://, and ca-file).
+;
+; Direct owned raw TCP listeners, kernel partial I/O, and readiness watch:
+; (tcp:listen host port backlog [((error-detail structured) (family ipv4|ipv6|unspec) (reuse-addr true|false))])
+; binds and listens immediately (host "" uses wildcard AI_PASSIVE; port 0 picks
+; an ephemeral port; backlog 0 defaults to 128), completing
+; (tcp:listening LID BOUND-PORT) or (tcp:listen-failed LID TEXT [(tcp:os-error ...)|(tcp:gai-error ...)]).
+; (tcp:accept LID [nowait]) accepts an incoming connection into an owned direct
+; raw TCP stream handle, completing (tcp:accepted CONN PEER-HOST PEER-PORT),
+; (tcp:would-block LID) (with nowait), (tcp:listen-closed LID), or
+; (tcp:listen-failed ...). (tcp:stop LID) synchronously closes the listener
+; socket and detaches pending accepts/watches before completing (tcp:stopped LID).
+; On direct raw TCP stream handles (from tcp:accept or (transport posix-direct)),
+; (tcp:send CONN BYTES nowait) executes kernel send(..., MSG_DONTWAIT|MSG_NOSIGNAL)
+; and completes (tcp:sent-some CONN COUNT) with the exact kernel-accepted byte
+; count, (tcp:would-block CONN), or (tcp:failed ...); (tcp:receive CONN MAX-BYTES [nowait])
+; executes kernel recv(..., MSG_DONTWAIT) and completes (tcp:received CONN BYTES),
+; (tcp:eof CONN) (distinct read-EOF leaving the write half open until tcp:shutdown/tcp:close),
+; (tcp:would-block CONN), or (tcp:failed ...).
+; (tcp:watch ((HANDLE MASK) ...)) submits a cooperative kernel poll(2) readiness
+; watch over owned direct TCP stream and listener handles, completing
+; (tcp:watched ((HANDLE REVENTS) ...)) with kernel POLL* bitmasks (POLLNVAL=32
+; for closed/unknown handles; empty watch list waits until cancelled/timed out).
+; ws:connect also accepts
+; (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade headers,
+; (ping-interval MS) and (ping-timeout MS) for periodic RFC 6455 keepalive
+; pings and pong-timeout failure (1011 "keepalive ping timeout"),
 ; (close-timeout MS|none) for the closing-handshake deadline (default 5000 ms),
 ; and (binary accept|reject) to opt into receiving binary frames as
 ; (ws:binary CONN BYTES) instead of closing with 1003 (each option at most
