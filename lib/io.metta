@@ -165,12 +165,20 @@
 ; 4-byte length header and payload arrive without UTF-8 replacement; a frame
 ; longer than max-bytes ends the connection with a reason, and peer EOF with a
 ; partial header or payload ends it with "truncated frame" without delivering
-; incomplete bytes. With bytes, (tcp:send CONN BYTES) writes a raw rank-one U8
-; tensor without framing or UTF-8 conversion, and (tcp:receive CONN [MAX-BYTES])
-; completes with (tcp:received CONN BYTES) of up to MAX-BYTES (defaulting to
-; the connection's max-bytes) raw bytes without UTF-8 replacement, leaving
-; unread tail bytes queued in order. Cancelling a pending receive with io:cancel
-; keeps the connection open and preserves unread bytes.
+; incomplete bytes. With bytes, (tcp:send CONN BYTES [TIMEOUT-MS]) writes a raw
+; rank-one U8 tensor without framing or UTF-8 conversion; an optional positive
+; TIMEOUT-MS sets an owned send deadline on the worker thread so an unexpired
+; send completes (tcp:sent CONN) and a backpressured send that reaches its
+; deadline drops its unsent tail immediately and completes
+; (tcp:timed-out CONN SENT-BYTES) with the connection still open and owned
+; (note: on TLS streams, cancelling or timing out a partial write leaves TLS
+; record state unsuitable for further writes on that session).
+; (tcp:receive CONN [MAX-BYTES]) completes with (tcp:received CONN BYTES) of up
+; to MAX-BYTES (defaulting to the connection's max-bytes) raw bytes without
+; UTF-8 replacement, leaving unread tail bytes queued in order. Cancelling a
+; pending receive with io:cancel keeps the connection open and preserves unread
+; bytes; cancelling a pending tcp:send with io:cancel synchronously drops its
+; unsent tail before returning so no further bytes of that send are written.
 ; (tcp:shutdown CONN rd|wr|rdwr) shuts down the read half, write half, or both
 ; halves of an owned TCP connection, waking any pending receive or unsent write
 ; promptly, and completes (tcp:shut-down CONN) while leaving the connection
@@ -180,14 +188,19 @@
 ; peer ends a lines/pieces stream, the text left over arrives as a last item,
 ; and further operations complete (tcp:closed CONN ""). A line longer than
 ; max-bytes ends the connection with a reason; a transport failure completes
-; (tcp:failed CONN CURLCODE TEXT). While max-bytes of received items wait,
-; nothing more is read.
+; (tcp:failed CONN CURLCODE TEXT), or (tcp:failed CONN CURLCODE TEXT
+; (tcp:os-error ERRNO DETAIL)) when opened with (error-detail structured)
+; (ERRNO is 0 when libcurl has no POSIX errno evidence, e.g. DNS/TLS/timeout).
+; While max-bytes of received items wait, nothing more is read.
 ;
 ; ws:connect and tcp:connect take an optional last argument of options.
 ; Both accept (ca-file PATH), which names the only certificates TLS trusts for
 ; that connection, in place of the default store, as for a private server or a
-; test fixture. Verification itself is never turned off. ws:connect also
-; accepts (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade
+; test fixture. Verification itself is never turned off. tcp:connect also
+; accepts (proxy none) to disable environment proxy lookup for direct raw TCP
+; and TLS sockets, and (error-detail structured) to include (tcp:os-error ERRNO
+; DETAIL) on tcp:failed (each option at most once, in any order). ws:connect
+; also accepts (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade
 ; headers (each option at most once, in either order); control characters and
 ; protocol-managed upgrade/framing headers (Upgrade, Connection,
 ; Sec-WebSocket-Key, Sec-WebSocket-Version, Sec-WebSocket-Accept,

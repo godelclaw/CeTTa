@@ -34,11 +34,22 @@
 #define WS_REQUEST_MAX 16384u
 #define WS_ACCEPT_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+typedef struct WsSendOutcome {
+    struct WsSendOutcome *next;
+    uint64_t position;
+    CettaTcpSendStatus status;
+    size_t bytes_sent;
+} WsSendOutcome;
+
 typedef struct WsText {
     struct WsText *next;
     char *bytes;
     size_t length;
     size_t offset;
+    uint64_t position;
+    uint64_t deadline_ms;
+    bool cancelled;
+    WsSendOutcome *outcome;
 } WsText;
 
 /* A listener's count of live server connections, shared with their
@@ -51,6 +62,7 @@ typedef struct WsGate {
 
 struct CettaWsConnection {
     pthread_mutex_t lock;
+    pthread_cond_t outbox_cond;
     int control[2];         /* the evaluator wakes the worker through this pipe */
     int wakeup_fd;          /* the runtime's; not owned, -1 once released */
     char *url;              /* a client's */
@@ -66,9 +78,12 @@ struct CettaWsConnection {
     WsText *inbox, *inbox_tail;
     size_t inbox_bytes;
     WsText *outbox, *outbox_tail;
+    bool outbox_in_flight;
+    WsSendOutcome *send_outcomes;
     uint64_t queued, sent;
     /* A raw TCP client's framing mode: pieces, lines, 4-byte BE frames, or raw bytes. */
     bool raw;
+    bool no_proxy;
     CettaTcpFraming framing;
     unsigned shut_requested;
     unsigned shut_done;
@@ -111,15 +126,25 @@ static void poke(CettaWsConnection *c) {
 static void texts_free(WsText *t) {
     while (t) {
         WsText *next = t->next;
+        free(t->outcome);
         free(t->bytes);
         free(t);
         t = next;
     }
 }
 
+static void send_outcomes_free(WsSendOutcome *o) {
+    while (o) {
+        WsSendOutcome *next = o->next;
+        free(o);
+        o = next;
+    }
+}
+
 static void connection_free(CettaWsConnection *c) {
     texts_free(c->inbox);
     texts_free(c->outbox);
+    send_outcomes_free(c->send_outcomes);
     close(c->control[0]);
     close(c->control[1]);
     if (c->url) {
@@ -143,6 +168,7 @@ static void connection_free(CettaWsConnection *c) {
     free(c->unix_path);
     free(c->request_text);
     free(c->request_fields);
+    pthread_cond_destroy(&c->outbox_cond);
     pthread_mutex_destroy(&c->lock);
     free(c);
 }
@@ -155,6 +181,7 @@ static CettaWsConnection *connection_new(size_t max_message_bytes, int wakeup_fd
         return NULL;
     }
     pthread_mutex_init(&c->lock, NULL);
+    pthread_cond_init(&c->outbox_cond, NULL);
     c->wakeup_fd = wakeup_fd;
     c->max_message_bytes = max_message_bytes;
     c->references = 2u;
@@ -183,10 +210,18 @@ static void unreference(CettaWsConnection *c) {
     if (last) connection_free(c);
 }
 
+static const char *errno_text(int code, char *buffer, size_t size) {
+#if defined(__GLIBC__)
+    return strerror_r(code, buffer, size);
+#else
+    return strerror_r(code, buffer, size) ? "unknown error" : buffer;
+#endif
+}
+
 static void gate_drop(WsGate *gate, bool connection);
 
-static void finish(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
-                   int transport, const char *message) {
+static void finish_os(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
+                      int transport, const char *message, int os_errno, const char *os_detail) {
     /* A server connection's socket closes and its slot frees before the
      * runtime hears that it ended, so a listener pumped on that news finds
      * the room.  Only the connection's own thread finishes it. */
@@ -204,10 +239,17 @@ static void finish(CettaWsConnection *c, int code, const char *reason, size_t re
         memcpy(c->closed.reason, reason, reason_length);
         c->closed.reason[reason_length] = '\0';
         c->closed.transport_code = transport;
-        snprintf(c->closed.transport_message, sizeof(c->closed.transport_message), "%s", message);
+        snprintf(c->closed.transport_message, sizeof(c->closed.transport_message), "%s", message ? message : "");
+        c->closed.os_errno = os_errno;
+        snprintf(c->closed.os_detail, sizeof(c->closed.os_detail), "%s", os_detail ? os_detail : "");
     }
     pthread_mutex_unlock(&c->lock);
     notify(c);
+}
+
+static void finish(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
+                   int transport, const char *message) {
+    finish_os(c, code, reason, reason_length, transport, message, 0, "");
 }
 
 static size_t close_payload(char *out, int code, const char *reason) {
@@ -245,7 +287,7 @@ static bool inbox_push(CettaWsConnection *c, const char *message, size_t length,
     }
     if (length) memcpy(bytes, message, length);
     bytes[length] = '\0';
-    *text = (WsText){NULL, bytes, length, 0u};
+    *text = (WsText){.bytes = bytes, .length = length};
     pthread_mutex_lock(&c->lock);
     if (c->inbox_tail) c->inbox_tail->next = text; else c->inbox = text;
     c->inbox_tail = text;
@@ -603,28 +645,57 @@ static void tcp_out_of_memory(CettaWsConnection *c) {
     finish(c, 1011, "out of memory", 13u, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
 }
 
+static void tcp_finish_curl(CettaWsConnection *c, CURL *easy, CURLcode code, const char *errbuf) {
+    long os_errno = 0;
+    if (easy) (void)curl_easy_getinfo(easy, CURLINFO_OS_ERRNO, &os_errno);
+    int errnum = (os_errno > 0 && os_errno <= INT_MAX) ? (int)os_errno : 0;
+    const char *curl_msg = curl_easy_strerror(code);
+    char detail[256] = "";
+    if (errbuf && errbuf[0]) {
+        snprintf(detail, sizeof(detail), "%s", errbuf);
+    } else if (errnum > 0) {
+        char ebuf[128] = "";
+        snprintf(detail, sizeof(detail), "%s", errno_text(errnum, ebuf, sizeof(ebuf)));
+    } else {
+        snprintf(detail, sizeof(detail), "%s", curl_msg);
+    }
+    finish_os(c, 1006, "", 0, (int)code, curl_msg, errnum, detail);
+}
+
 static void *tcp_worker(void *argument) {
     CettaWsConnection *c = argument;
     char *buffer = malloc(WS_READ_CHUNK), *pending = NULL;
-    size_t pending_length = 0u, capacity = 0u, offset = 0u;
+    char errbuf[CURL_ERROR_SIZE];
+    errbuf[0] = '\0';
+    size_t pending_length = 0u, capacity = 0u;
     curl_socket_t fd = CURL_SOCKET_BAD;
     CURL *easy = buffer ? curl_easy_init() : NULL;
     if (!easy) {
         finish(c, 1006, "", 0, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
         goto done;
     }
+    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(easy, CURLOPT_URL, c->url);
     CURLcode code = connection_trust(easy, c->ca_file);
     if (code != CURLE_OK) {
-        finish(c, 1006, "", 0, code, curl_easy_strerror(code));
+        tcp_finish_curl(c, easy, code, errbuf);
         goto done;
     }
     curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
     if (c->unix_path) {
         code = curl_easy_setopt(easy, CURLOPT_UNIX_SOCKET_PATH, c->unix_path);
-        if (code == CURLE_OK) code = curl_easy_setopt(easy, CURLOPT_PROXY, "");
         if (code != CURLE_OK) {
-            finish(c, 1006, "", 0, code, "local connection setup failed");
+            finish_os(c, 1006, "", 0, code, "local connection setup failed", 0,
+                      errbuf[0] ? errbuf : "local connection setup failed");
+            goto done;
+        }
+    }
+    if (c->unix_path || c->no_proxy) {
+        code = curl_easy_setopt(easy, CURLOPT_PROXY, "");
+        if (code == CURLE_OK) code = curl_easy_setopt(easy, CURLOPT_NOPROXY, "*");
+        if (code != CURLE_OK) {
+            finish_os(c, 1006, "", 0, code, "direct connection proxy setup failed", 0,
+                      errbuf[0] ? errbuf : "direct connection proxy setup failed");
             goto done;
         }
     }
@@ -635,12 +706,13 @@ static void *tcp_worker(void *argument) {
     curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, (long)c->connect_timeout_ms);
+    errbuf[0] = '\0';
     code = curl_easy_perform(easy);
     if (code == CURLE_OK && (curl_easy_getinfo(easy, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK ||
                              fd == CURL_SOCKET_BAD))
         code = CURLE_COULDNT_CONNECT;
     if (code != CURLE_OK) {
-        finish(c, 1006, "", 0, code, curl_easy_strerror(code));
+        tcp_finish_curl(c, easy, code, errbuf);
         goto done;
     }
     pthread_mutex_lock(&c->lock);
@@ -664,44 +736,117 @@ static void *tcp_worker(void *argument) {
             if (shut_todo & CETTA_TCP_SHUT_WR) {
                 dropped = c->outbox;
                 c->outbox = c->outbox_tail = NULL;
-                offset = 0u;
             }
             pthread_mutex_unlock(&c->lock);
             texts_free(dropped);
             notify(c);
         }
 
-        /* Write queued text in order; a close takes effect once it is out. */
+        /* Write queued text in order; a close takes effect once it is out.
+         * Timed sends expire immediately at their deadline without writing
+         * further tail bytes, and cancelled sends are dropped synchronously. */
         bool want_write = false;
         for (;;) {
             pthread_mutex_lock(&c->lock);
             WsText *piece = (c->shut_done & CETTA_TCP_SHUT_WR) ? NULL : c->outbox;
             bool close_due = !piece && c->close_requested;
-            pthread_mutex_unlock(&c->lock);
             if (close_due) {
+                pthread_mutex_unlock(&c->lock);
                 finish(c, 1000, "", 0, 0, "");
                 goto done;
             }
-            if (!piece) break;
-            if (piece->length > offset) {
+            if (!piece) {
+                pthread_mutex_unlock(&c->lock);
+                break;
+            }
+            if (piece->cancelled) {
+                c->outbox = piece->next;
+                if (!c->outbox) c->outbox_tail = NULL;
+                pthread_mutex_unlock(&c->lock);
+                free(piece->outcome);
+                free(piece->bytes);
+                free(piece);
+                continue;
+            }
+            if (piece->length > piece->offset && piece->deadline_ms && now_ms() >= piece->deadline_ms) {
+                c->outbox = piece->next;
+                if (!c->outbox) c->outbox_tail = NULL;
+                if (piece->outcome) {
+                    piece->outcome->position = piece->position;
+                    piece->outcome->status = CETTA_TCP_SEND_TIMED_OUT;
+                    piece->outcome->bytes_sent = piece->offset;
+                    piece->outcome->next = c->send_outcomes;
+                    c->send_outcomes = piece->outcome;
+                    piece->outcome = NULL;
+                }
+                pthread_mutex_unlock(&c->lock);
+                free(piece->bytes);
+                free(piece);
+                notify(c);
+                continue;
+            }
+            if (piece->length > piece->offset) {
+                const char *ptr = piece->bytes + piece->offset;
+                size_t rem = piece->length - piece->offset;
+                c->outbox_in_flight = true;
+                pthread_mutex_unlock(&c->lock);
+
                 size_t sent = 0u;
-                code = curl_easy_send(easy, piece->bytes + offset, piece->length - offset, &sent);
-                if (code == CURLE_AGAIN) { want_write = true; break; }
+                errbuf[0] = '\0';
+                code = curl_easy_send(easy, ptr, rem, &sent);
+
+                pthread_mutex_lock(&c->lock);
+                c->outbox_in_flight = false;
+                pthread_cond_broadcast(&c->outbox_cond);
+                if (code == CURLE_OK) piece->offset += sent;
+                if (piece->cancelled) {
+                    c->outbox = piece->next;
+                    if (!c->outbox) c->outbox_tail = NULL;
+                    pthread_mutex_unlock(&c->lock);
+                    free(piece->outcome);
+                    free(piece->bytes);
+                    free(piece);
+                    continue;
+                }
+                if (code == CURLE_AGAIN) {
+                    if (piece->deadline_ms && now_ms() >= piece->deadline_ms) {
+                        c->outbox = piece->next;
+                        if (!c->outbox) c->outbox_tail = NULL;
+                        if (piece->outcome) {
+                            piece->outcome->position = piece->position;
+                            piece->outcome->status = CETTA_TCP_SEND_TIMED_OUT;
+                            piece->outcome->bytes_sent = piece->offset;
+                            piece->outcome->next = c->send_outcomes;
+                            c->send_outcomes = piece->outcome;
+                            piece->outcome = NULL;
+                        }
+                        pthread_mutex_unlock(&c->lock);
+                        free(piece->bytes);
+                        free(piece);
+                        notify(c);
+                        continue;
+                    }
+                    want_write = true;
+                    pthread_mutex_unlock(&c->lock);
+                    break;
+                }
                 if (code != CURLE_OK) {
-                    finish(c, 1006, "", 0, code, curl_easy_strerror(code));
+                    pthread_mutex_unlock(&c->lock);
+                    tcp_finish_curl(c, easy, code, errbuf);
                     goto done;
                 }
-                offset += sent;
-                if (offset < piece->length) continue;
+                if (piece->offset < piece->length) {
+                    pthread_mutex_unlock(&c->lock);
+                    continue;
+                }
             }
-            pthread_mutex_lock(&c->lock);
             c->outbox = piece->next;
             if (!c->outbox) c->outbox_tail = NULL;
-            c->sent++;
+            if (piece->position > c->sent) c->sent = piece->position;
             pthread_mutex_unlock(&c->lock);
+            free(piece->outcome);
             free(piece->bytes);
             free(piece);
-            offset = 0u;
             notify(c);
         }
 
@@ -716,10 +861,11 @@ static void *tcp_worker(void *argument) {
             size_t want = WS_READ_CHUNK;
             if (c->framing == CETTA_TCP_BYTES && room < want) want = room;
             size_t got = 0u;
+            errbuf[0] = '\0';
             code = curl_easy_recv(easy, buffer, want, &got);
             if (code == CURLE_AGAIN) break;
             if (code != CURLE_OK) {
-                finish(c, 1006, "", 0, code, curl_easy_strerror(code));
+                tcp_finish_curl(c, easy, code, errbuf);
                 goto done;
             }
             if (got == 0u) {
@@ -823,12 +969,28 @@ static void *tcp_worker(void *argument) {
         /* Wait for the evaluator, or the socket when there is room to read
          * or text to write.  A full queue leaves the socket out, so a peer
          * that hung up cannot spin this loop. */
+        int poll_timeout_ms = -1;
+        pthread_mutex_lock(&c->lock);
+        if (want_write) {
+            WsText *head = (c->shut_done & CETTA_TCP_SHUT_WR) ? NULL : c->outbox;
+            if (!head) {
+                want_write = false;
+            } else if (head->deadline_ms) {
+                uint64_t now = now_ms();
+                uint64_t rem = now >= head->deadline_ms ? 0u : head->deadline_ms - now;
+                poll_timeout_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+            }
+        }
+        pthread_mutex_unlock(&c->lock);
         struct pollfd fds[2] = {
             {c->control[0], POLLIN, 0},
             {fd, (short)((reading ? POLLIN : 0) | (want_write ? POLLOUT : 0)), 0},
         };
-        if (poll(fds, reading || want_write ? 2u : 1u, -1) < 0 && errno != EINTR) {
-            finish(c, 1006, "", 0, CURLE_RECV_ERROR, "waiting on the connection failed");
+        if (poll(fds, reading || want_write ? 2u : 1u, poll_timeout_ms) < 0 && errno != EINTR) {
+            int saved = errno;
+            char ebuf[128] = "";
+            finish_os(c, 1006, "", 0, CURLE_RECV_ERROR, "waiting on the connection failed",
+                      saved, errno_text(saved, ebuf, sizeof(ebuf)));
             goto done;
         }
         if (fds[0].revents & POLLIN) {
@@ -846,7 +1008,7 @@ done:
 
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, int wakeup_fd) {
+                                  const char *ca_file, bool no_proxy, int wakeup_fd) {
     pthread_once(&ws_curl_once, ws_init_curl);
     bool tls = url && !strncmp(url, "tls://", 6);
     bool local = url && !strncmp(url, "unix://", 7);
@@ -856,6 +1018,7 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
     CettaWsConnection *c = connection_new(max_bytes, wakeup_fd);
     if (!c) return NULL;
     c->raw = true;
+    c->no_proxy = no_proxy;
     c->framing = framing;
     /* libcurl's connect-only mode reaches a host and port through these
      * schemes without sending a request; https completes TLS first. */
@@ -884,8 +1047,9 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
 }
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing; (void)ca_file; (void)wakeup_fd;
+                                  const char *ca_file, bool no_proxy, int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing;
+    (void)ca_file; (void)no_proxy; (void)wakeup_fd;
     return NULL;
 }
 
@@ -893,14 +1057,6 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
 
 /* ------------------------------------------------------------------------
  * Server connections */
-
-static const char *errno_text(int code, char *buffer, size_t size) {
-#if defined(__GLIBC__)
-    return strerror_r(code, buffer, size);
-#else
-    return strerror_r(code, buffer, size) ? "unknown error" : buffer;
-#endif
-}
 
 static void gate_drop(WsGate *gate, bool connection) {
     pthread_mutex_lock(&gate->lock);
@@ -1829,7 +1985,7 @@ void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
         free(bytes);
         return;
     }
-    *text = (WsText){NULL, bytes, length, 0u};
+    *text = (WsText){.bytes = bytes, .length = length};
     pthread_mutex_lock(&c->lock);
     text->next = c->inbox;
     c->inbox = text;
@@ -1865,13 +2021,17 @@ bool cetta_tcp_shutdown_done(CettaWsConnection *c, CettaTcpShutdownHow how) {
     return done;
 }
 
-uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
+uint64_t cetta_tcp_send(CettaWsConnection *c, const char *bytes,
+                        size_t length, uint32_t timeout_ms) {
+    if (!c) return 0;
     bool framed = c->raw && c->framing == CETTA_TCP_FRAMES_BE32;
     if (framed ? (length > UINT32_MAX || length > SIZE_MAX - 5u) : (length > SIZE_MAX - 1u)) return 0;
     size_t wire_length = framed ? length + 4u : length;
     WsText *text = malloc(sizeof(*text));
     char *copy = malloc(wire_length + 1u);
-    if (!text || !copy) {
+    WsSendOutcome *outcome = timeout_ms > 0u ? calloc(1, sizeof(*outcome)) : NULL;
+    if (!text || !copy || (timeout_ms > 0u && !outcome)) {
+        free(outcome);
         free(text);
         free(copy);
         return 0;
@@ -1887,23 +2047,119 @@ uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
         memcpy(copy, bytes, length);
     }
     copy[wire_length] = '\0';
-    *text = (WsText){NULL, copy, wire_length, 0u};
+    uint64_t deadline_ms = 0u;
+    if (timeout_ms > 0u) {
+        uint64_t now = now_ms();
+        deadline_ms = (uint64_t)timeout_ms <= UINT64_MAX - now ? now + (uint64_t)timeout_ms : UINT64_MAX;
+        if (deadline_ms == 0u) deadline_ms = 1u;
+    }
+    *text = (WsText){
+        .bytes = copy,
+        .length = wire_length,
+        .deadline_ms = deadline_ms,
+        .outcome = outcome,
+    };
     uint64_t position = 0;
     pthread_mutex_lock(&c->lock);
     if (c->state != CETTA_WS_CLOSED && !c->close_requested &&
         !(c->shut_done & CETTA_TCP_SHUT_WR)) {
+        position = ++c->queued;
+        text->position = position;
         if (c->outbox_tail) c->outbox_tail->next = text; else c->outbox = text;
         c->outbox_tail = text;
-        position = ++c->queued;
     }
     pthread_mutex_unlock(&c->lock);
     if (!position) {
+        free(outcome);
         free(copy);
         free(text);
         return 0;
     }
     poke(c);
     return position;
+}
+
+uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
+    return cetta_tcp_send(c, bytes, length, 0u);
+}
+
+static CettaTcpSendStatus tcp_send_lookup(CettaWsConnection *c, uint64_t position,
+                                          size_t *bytes_sent, bool consume) {
+    if (bytes_sent) *bytes_sent = 0u;
+    if (!c) return CETTA_TCP_SEND_WRITE_SHUT;
+    WsSendOutcome *popped = NULL;
+    CettaTcpSendStatus status = CETTA_TCP_SEND_PENDING;
+    pthread_mutex_lock(&c->lock);
+    if (position) {
+        for (WsSendOutcome **pp = &c->send_outcomes; *pp; pp = &(*pp)->next) {
+            if ((*pp)->position == position) {
+                WsSendOutcome *o = *pp;
+                status = o->status;
+                if (bytes_sent) *bytes_sent = o->bytes_sent;
+                if (consume) {
+                    *pp = o->next;
+                    popped = o;
+                }
+                pthread_mutex_unlock(&c->lock);
+                free(popped);
+                return status;
+            }
+        }
+        if (c->sent >= position) status = CETTA_TCP_SEND_SENT;
+        else if (c->shut_done & CETTA_TCP_SHUT_WR) status = CETTA_TCP_SEND_WRITE_SHUT;
+    } else if (c->shut_done & CETTA_TCP_SHUT_WR) {
+        status = CETTA_TCP_SEND_WRITE_SHUT;
+    }
+    pthread_mutex_unlock(&c->lock);
+    return status;
+}
+
+CettaTcpSendStatus cetta_tcp_send_status(CettaWsConnection *c, uint64_t position, size_t *bytes_sent) {
+    return tcp_send_lookup(c, position, bytes_sent, false);
+}
+
+CettaTcpSendStatus cetta_tcp_send_take_outcome(CettaWsConnection *c, uint64_t position, size_t *bytes_sent) {
+    return tcp_send_lookup(c, position, bytes_sent, true);
+}
+
+void cetta_tcp_cancel_send(CettaWsConnection *c, uint64_t position) {
+    if (!c || !c->raw || !position) return;
+    WsText *dropped_text = NULL;
+    WsSendOutcome *dropped_outcome = NULL;
+    pthread_mutex_lock(&c->lock);
+    if (c->outbox && c->outbox->position == position && c->outbox_in_flight) {
+        c->outbox->cancelled = true;
+        while (c->outbox && c->outbox->position == position && c->outbox_in_flight)
+            pthread_cond_wait(&c->outbox_cond, &c->lock);
+    }
+    WsText *prev = NULL;
+    for (WsText **pp = &c->outbox; *pp; ) {
+        WsText *cur = *pp;
+        if (cur->position == position) {
+            *pp = cur->next;
+            if (c->outbox_tail == cur) c->outbox_tail = prev;
+            cur->next = NULL;
+            dropped_text = cur;
+            break;
+        }
+        prev = cur;
+        pp = &cur->next;
+    }
+    for (WsSendOutcome **pp = &c->send_outcomes; *pp; pp = &(*pp)->next) {
+        if ((*pp)->position == position) {
+            dropped_outcome = *pp;
+            *pp = dropped_outcome->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (dropped_text) {
+        free(dropped_text->outcome);
+        free(dropped_text->bytes);
+        free(dropped_text);
+        poke(c);
+    }
+    free(dropped_outcome);
 }
 
 bool cetta_ws_sent(CettaWsConnection *c, uint64_t position) {
@@ -1945,8 +2201,9 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
 }
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing; (void)ca_file; (void)wakeup_fd;
+                                  const char *ca_file, bool no_proxy, int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing;
+    (void)ca_file; (void)no_proxy; (void)wakeup_fd;
     return NULL;
 }
 CettaWsState cetta_ws_state(CettaWsConnection *c, CettaWsClosed *closed) {
@@ -1976,6 +2233,24 @@ bool cetta_tcp_shutdown_done(CettaWsConnection *c, CettaTcpShutdownHow how) {
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *text, size_t length) {
     (void)c; (void)text; (void)length;
     return 0;
+}
+uint64_t cetta_tcp_send(CettaWsConnection *c, const char *bytes,
+                        size_t length, uint32_t timeout_ms) {
+    (void)c; (void)bytes; (void)length; (void)timeout_ms;
+    return 0;
+}
+CettaTcpSendStatus cetta_tcp_send_status(CettaWsConnection *c, uint64_t position, size_t *bytes_sent) {
+    (void)c; (void)position;
+    if (bytes_sent) *bytes_sent = 0u;
+    return CETTA_TCP_SEND_WRITE_SHUT;
+}
+CettaTcpSendStatus cetta_tcp_send_take_outcome(CettaWsConnection *c, uint64_t position, size_t *bytes_sent) {
+    (void)c; (void)position;
+    if (bytes_sent) *bytes_sent = 0u;
+    return CETTA_TCP_SEND_WRITE_SHUT;
+}
+void cetta_tcp_cancel_send(CettaWsConnection *c, uint64_t position) {
+    (void)c; (void)position;
 }
 bool cetta_ws_sent(CettaWsConnection *c, uint64_t position) {
     (void)c; (void)position;

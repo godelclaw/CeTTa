@@ -29,9 +29,13 @@ typedef struct {
     char reason[124];
     /* A CURLcode when a client's transport failed, else 0, with curl's text.
      * A server connection reports its transport failures as code 1006 with
-     * a reason. */
+     * a reason.  os_errno carries CURLINFO_OS_ERRNO (or poll errno) when the
+     * OS reported one, else 0 (e.g. DNS / TLS / curl-side timeout without a
+     * POSIX errno), and os_detail carries curl's error buffer or strerror. */
     int transport_code;
     char transport_message[160];
+    int os_errno;
+    char os_detail[256];
 } CettaWsClosed;
 
 /* Starts connecting.  NULL when the provider is unavailable or out of memory.
@@ -55,6 +59,13 @@ typedef enum {
     CETTA_TCP_SHUT_RDWR = 3
 } CettaTcpShutdownHow;
 
+typedef enum {
+    CETTA_TCP_SEND_PENDING = 0,
+    CETTA_TCP_SEND_SENT = 1,
+    CETTA_TCP_SEND_TIMED_OUT = 2,
+    CETTA_TCP_SEND_WRITE_SHUT = 3
+} CettaTcpSendStatus;
+
 /* A raw TCP client connection, tcp://host:port, or one over TLS,
  * tls://host:port, through libcurl's connect-only mode.  It takes the queue,
  * send order, close and release of a WebSocket connection.  With lines or
@@ -68,10 +79,12 @@ typedef enum {
  * are buffered across segment splits until each complete 4-byte length header
  * and raw payload arrive without UTF-8 replacement; a declared length longer
  * than max_bytes ends the connection with code 1009, and EOF mid-frame ends
- * it with code 1006 without queuing incomplete bytes. */
+ * it with code 1006 without queuing incomplete bytes.  With bytes, raw bytes
+ * are sent and received directly without UTF-8 conversion.  no_proxy disables
+ * libcurl environment proxy lookup so raw tcp:// and tls:// connect directly. */
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, int wakeup_fd);
+                                  const char *ca_file, bool no_proxy, int wakeup_fd);
 CettaWsState cetta_ws_state(CettaWsConnection *connection, CettaWsClosed *closed);
 /* Removes the oldest received message; the caller frees *text. */
 bool cetta_ws_take(CettaWsConnection *connection, char **text, size_t *length);
@@ -88,6 +101,18 @@ bool cetta_tcp_shutdown_done(CettaWsConnection *connection, CettaTcpShutdownHow 
 /* Queues one text frame and returns its position in the send order, or 0
  * when the connection is closed or memory is exhausted. */
 uint64_t cetta_ws_send(CettaWsConnection *connection, const char *text, size_t length);
+/* Queues a raw TCP send with an optional positive timeout in milliseconds
+ * (0 means no deadline).  Returns its send-order position, or 0 on refusal/OOM. */
+uint64_t cetta_tcp_send(CettaWsConnection *connection, const char *bytes,
+                        size_t length, uint32_t timeout_ms);
+/* Inspects or consumes the completion state of a raw TCP send by position. */
+CettaTcpSendStatus cetta_tcp_send_status(CettaWsConnection *connection,
+                                         uint64_t position, size_t *bytes_sent);
+CettaTcpSendStatus cetta_tcp_send_take_outcome(CettaWsConnection *connection,
+                                               uint64_t position, size_t *bytes_sent);
+/* Synchronously cancels any unsent tail of a queued raw TCP send before
+ * returning, guaranteeing no further bytes of that send will be written. */
+void cetta_tcp_cancel_send(CettaWsConnection *connection, uint64_t position);
 /* Whether the frame at this position has been written. */
 bool cetta_ws_sent(CettaWsConnection *connection, uint64_t position);
 /* Sends a close frame once queued frames are written, then waits up to five

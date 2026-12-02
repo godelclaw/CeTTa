@@ -21,7 +21,9 @@ server observed are both checked:
   queue limited to 16 KiB, so reading paused and resumed without loss.
 """
 import argparse
+import errno
 import hashlib
+import os
 import re
 import shutil
 import socket
@@ -257,10 +259,90 @@ class RawBytesServer:
                 connection.sendall(b"peer-saw-eof")
                 time.sleep(0.08)
                 connection.shutdown(socket.SHUT_WR)
+            elif behavior == "rst":
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                connection.close()
+                return
+            elif behavior == "ping":
+                connection.sendall(b"pong")
+                connection.shutdown(socket.SHUT_WR)
+                connection.recv(16)
         except OSError:
             pass
         finally:
-            connection.close()
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def stop(self):
+        self.socket.close()
+
+
+class BackpressureServer:
+    """Listening socket with a tiny SO_RCVBUF so client sends deterministically hit EAGAIN."""
+
+    def __init__(self):
+        self.observed = {}
+        self.socket = socket.socket()
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(16)
+        self.port = self.socket.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
+
+    def _serve(self, connection):
+        try:
+            mode = bytearray()
+            while len(mode) < 64:
+                b = connection.recv(1)
+                if not b:
+                    return
+                if b == b"\n":
+                    break
+                mode.extend(b)
+            behavior = mode.decode("ascii")
+            # Signal readiness after consuming the mode line, then stall reads so
+            # kernel send+recv buffers saturate under the client's 8 MiB send.
+            connection.sendall(b"!")
+            time.sleep(0.60)
+            total = 0
+            tail = bytearray()
+            all_prefix_a = True
+            while True:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if behavior == "cancel_bp":
+                    combined = bytes(tail) + chunk
+                    if len(combined) > 8:
+                        prefix = combined[:-8]
+                        if any(byte != ord("A") for byte in prefix):
+                            all_prefix_a = False
+                        tail = bytearray(combined[-8:])
+                    else:
+                        tail = bytearray(combined)
+            if behavior == "timed_bp":
+                self.observed[behavior] = total
+            elif behavior == "cancel_bp":
+                self.observed[behavior] = (total, bytes(tail), all_prefix_a)
+        except OSError:
+            pass
+        finally:
+            try:
+                connection.close()
+            except OSError:
+                pass
 
     def stop(self):
         self.socket.close()
@@ -365,11 +447,12 @@ def shape(text):
     return re.sub(r"\(io:event [A-Z] \((tcp:[a-z-]+) [A-Z]", lambda m: "(io:event ? (%s ?" % m.group(1), text)
 
 
-def run(binary, directory, body):
+def run(binary, directory, body, env=None):
     program = Path(directory) / "case.metta"
     program.write_text(PROGRAM_HEAD + body + "\n", encoding="utf-8")
     result = subprocess.run([str(binary), "--lang", "petta", str(program)],
-                            capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+                            capture_output=True, encoding="utf-8", errors="replace",
+                            timeout=120, env=env)
     return result, [normalize(line) for line in result.stdout.split("\n") if line.startswith("(RESULT")]
 
 
@@ -401,7 +484,7 @@ def tls_cases(binary, directory):
              [shape('(RESULT (io:event C (tcp:connected C)) (io:event R (tcp:received C "secret")))')]),
             ("a malformed connection option", malformed,
              ['(RESULT (Error (io:submit) "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes), '
-              'optionally followed by ((ca-file path))"))'])]
+              'optionally followed by ((ca-file path) (proxy none) (error-detail structured))"))'])]
 
 
 def framed_cases(url):
@@ -614,21 +697,230 @@ def bytes_cases(url, text_url):
          " ($e2 (io:submit (tcp:receive $c -5)))"
          " ($e3 (io:submit (tcp:send $c \"plain\")))"
          " ($e4 (io:submit (tcp:shutdown $c bogus)))"
+         " ($e5 (io:submit (tcp:send $c (binary:utf8 \"a\") 0)))"
+         " ($e6 (io:submit (tcp:send $c (binary:utf8 \"a\") -1)))"
          " ((io:pending $x) (io:submit (tcp:close $c))) ($cx %s))"
-         " (println! (RESULT $e1 $e2 $e3 $e4)))\n"
+         " (println! (RESULT $e1 $e2 $e3 $e4 $e5 $e6)))\n"
          "!(let* (%s ($o %s)"
-         " ($e5 (io:submit (tcp:receive $c 4)))"
+         " ($e7 (io:submit (tcp:receive $c 4)))"
+         " ($e8 (io:submit (tcp:send $c \"hi\" 100)))"
          " ((io:pending $x) (io:submit (tcp:close $c))) ($cx %s))"
-         " (println! (RESULT $e5)))"
+         " (println! (RESULT $e7 $e8)))\n"
+         "!(println! (RESULT"
+         " (io:submit (tcp:connect \"%s\" 5000 4096 bytes ((proxy none) (proxy none))))"
+         " (io:submit (tcp:connect \"%s\" 5000 4096 bytes ((proxy http))))"
+         " (io:submit (tcp:connect \"%s\" 5000 4096 bytes ((error-detail bogus))))))"
          % (connect(url, "bytes"), WAIT % "$c", WAIT % "$x",
-            connect(text_url, "pieces"), WAIT % "$c", WAIT % "$x"),
+            connect(text_url, "pieces"), WAIT % "$c", WAIT % "$x",
+            url, url, url),
          ['(RESULT (Error (io:submit) "expected (tcp:receive connection [max-bytes])")'
           ' (Error (io:submit) "expected (tcp:receive connection [max-bytes])")'
-          ' (Error (io:submit) "expected (tcp:send connection bytes)")'
-          ' (Error (io:submit) "expected (tcp:shutdown connection rd|wr|rdwr)"))',
-          '(RESULT (Error (io:submit) "expected (tcp:receive connection)"))'],
+          ' (Error (io:submit) "expected (tcp:send connection bytes [timeout-ms])")'
+          ' (Error (io:submit) "expected (tcp:shutdown connection rd|wr|rdwr)")'
+          ' (Error (io:submit) "expected (tcp:send connection bytes [timeout-ms])")'
+          ' (Error (io:submit) "expected (tcp:send connection bytes [timeout-ms])"))',
+          '(RESULT (Error (io:submit) "expected (tcp:receive connection)")'
+          ' (Error (io:submit) "expected (tcp:send connection text)"))',
+          '(RESULT (Error (io:submit) "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes),'
+          ' optionally followed by ((ca-file path) (proxy none) (error-detail structured))")'
+          ' (Error (io:submit) "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes),'
+          ' optionally followed by ((ca-file path) (proxy none) (error-detail structured))")'
+          ' (Error (io:submit) "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes),'
+          ' optionally followed by ((ca-file path) (proxy none) (error-detail structured))"))'],
          {}),
     ]
+
+
+def structured_proxy_and_backpressure_checks(binary, directory, raw_url, bp_url, bp_server):
+    """Verify structured OS errors, no-proxy isolation, and controlled backpressure cancel/deadline."""
+    results = []
+    # 1. Structured ECONNREFUSED: exact POSIX errno + non-empty detail, while default stays 4-element.
+    res_refused, got_refused = run(
+        binary, directory,
+        '!(let* (((io:pending $c) (io:submit (tcp:connect "tcp://127.0.0.1:1" 5000 4096 bytes ((proxy none) (error-detail structured)))))'
+        ' ((io:event $c (tcp:failed $c $code $text (tcp:os-error $errnum $detail))) (io:wait $c 5000)))'
+        ' (println! (RESULT $code $errnum $detail)))'
+    )
+    ok_refused = (
+        res_refused.returncode == 0
+        and len(got_refused) == 1
+        and got_refused[0].startswith(f'(RESULT 7 {errno.ECONNREFUSED} "')
+        and "127.0.0.1" in got_refused[0]
+    )
+    results.append((
+        "structured error on ECONNREFUSED reports exact POSIX errno",
+        ok_refused,
+        res_refused.returncode, got_refused, [f'(RESULT 7 {errno.ECONNREFUSED} "...127.0.0.1...")'], res_refused.stderr[-600:]
+    ))
+
+    # 2. Structured peer RST (ECONNRESET) during receive.
+    res_rst, got_rst = run(
+        binary, directory,
+        '!(let* (((io:pending $c) (io:submit (tcp:connect "%s" 5000 4096 bytes ((proxy none) (error-detail structured)))))'
+        ' ((io:event $c (tcp:connected $c)) (io:wait $c 5000))'
+        ' ((io:pending $s) (io:submit (tcp:send $c (binary:utf8 "rst\\n"))))'
+        ' ((io:event $s (tcp:sent $c)) (io:wait $s 5000))'
+        ' ((io:pending $r) (io:submit (tcp:receive $c 64)))'
+        ' ((io:event $r (tcp:failed $c $code $text (tcp:os-error $errnum $detail))) (io:wait $r 5000))'
+        ' ((io:pending $x) (io:submit (tcp:close $c))) ($cx (io:wait $x 5000)))'
+        ' (println! (RESULT $code $errnum $detail)))' % raw_url
+    )
+    ok_rst = (
+        res_rst.returncode == 0
+        and len(got_rst) == 1
+        and got_rst[0].startswith(f'(RESULT 56 {errno.ECONNRESET} "')
+        and not got_rst[0].endswith(' "")')
+    )
+    results.append((
+        "structured error on peer RST reports exact ECONNRESET",
+        ok_rst,
+        res_rst.returncode, got_rst, [f'(RESULT 56 {errno.ECONNRESET} "<non-empty detail>")'], res_rst.stderr[-600:]
+    ))
+
+    # 3. Structured DNS failure: explicit uncertainty (errno=0, never invented) + curl code 6 + detail.
+    res_dns, got_dns = run(
+        binary, directory,
+        '!(let* (((io:pending $c) (io:submit (tcp:connect "tcp://nonexistent.invalid:6667" 3000 4096 bytes ((proxy none) (error-detail structured)))))'
+        ' ((io:event $c (tcp:failed $c $code $text (tcp:os-error $errnum $detail))) (io:wait $c 5000)))'
+        ' (println! (RESULT $code $errnum $detail)))'
+    )
+    ok_dns = (
+        res_dns.returncode == 0
+        and len(got_dns) == 1
+        and got_dns[0].startswith('(RESULT 6 0 "')
+        and "nonexistent.invalid" in got_dns[0]
+    )
+    results.append((
+        "structured error on DNS failure keeps errno 0 with curl code 6",
+        ok_dns,
+        res_dns.returncode, got_dns, ['(RESULT 6 0 "...nonexistent.invalid...")'], res_dns.stderr[-600:]
+    ))
+
+    # 4. (proxy none) bypasses dead http_proxy / ALL_PROXY while default env proxy intercepts.
+    proxy_env = dict(os.environ)
+    proxy_env["http_proxy"] = "http://127.0.0.1:1"
+    proxy_env["HTTP_PROXY"] = "http://127.0.0.1:1"
+    proxy_env["ALL_PROXY"] = "socks5://127.0.0.1:1"
+    proxy_env.pop("no_proxy", None)
+    proxy_env.pop("NO_PROXY", None)
+    res_noproxy, got_noproxy = run(
+        binary, directory,
+        '!(let* (((io:pending $c) (io:submit (tcp:connect "%s" 5000 4096 bytes ((proxy none) (error-detail structured)))))'
+        ' ((io:event $c (tcp:connected $c)) (io:wait $c 5000))'
+        ' ((io:pending $s) (io:submit (tcp:send $c (binary:utf8 "ping\\n"))))'
+        ' ((io:event $s (tcp:sent $c)) (io:wait $s 5000))'
+        ' ((io:pending $r) (io:submit (tcp:receive $c 64)))'
+        ' ((io:event $r (tcp:received $c $b)) (io:wait $r 5000))'
+        ' ((io:pending $x) (io:submit (tcp:close $c))) ($cx (io:wait $x 5000)))'
+        ' (println! (RESULT (binary:from-utf8 $b))))' % raw_url,
+        env=proxy_env
+    )
+    results.append((
+        "(proxy none) bypasses dead http_proxy and ALL_PROXY env vars",
+        res_noproxy.returncode == 0 and got_noproxy == ['(RESULT "pong")'],
+        res_noproxy.returncode, got_noproxy, ['(RESULT "pong")'], res_noproxy.stderr[-600:]
+    ))
+    res_withproxy, got_withproxy = run(
+        binary, directory,
+        '!(let* (((io:pending $c) (io:submit (tcp:connect "%s" 5000 4096 bytes)))'
+        ' ((io:event $c (tcp:failed $c $code $text)) (io:wait $c 5000)))'
+        ' (println! (RESULT $code)))' % raw_url,
+        env=proxy_env
+    )
+    results.append((
+        "default without (proxy none) honors env proxy (control check)",
+        res_withproxy.returncode == 0 and got_withproxy == ["(RESULT 7)"],
+        res_withproxy.returncode, got_withproxy, ["(RESULT 7)"], res_withproxy.stderr[-600:]
+    ))
+
+    # 5. Controlled backpressure: native send deadline drops unsent tail exactly.
+    t0 = time.monotonic()
+    res_bp_timed, got_bp_timed = run(
+        binary, directory,
+        '(= (dup-t $t $n) (if (<= $n 0) $t (dup-t (tensor:concatenate $t $t 0) (- $n 1))))\n'
+        '!(let* (($big (dup-t (binary:utf8 "AAAAAAAAAAAAAAAA") 19))'
+        ' ((io:pending $c) (io:submit (tcp:connect "%s" 5000 4096 bytes ((proxy none) (error-detail structured)))))'
+        ' ((io:event $c (tcp:connected $c)) (io:wait $c 5000))'
+        ' ((io:pending $m) (io:submit (tcp:send $c (binary:utf8 "timed_bp\\n"))))'
+        ' ((io:event $m (tcp:sent $c)) (io:wait $m 5000))'
+        ' ((io:pending $ack) (io:submit (tcp:receive $c 1)))'
+        ' ((io:event $ack (tcp:received $c $bang)) (io:wait $ack 5000))'
+        ' ((io:pending $s) (io:submit (tcp:send $c $big 80)))'
+        ' ((io:event $s (tcp:timed-out $c $sent)) (io:wait $s 5000))'
+        ' ((io:pending $x) (io:submit (tcp:close $c)))'
+        ' ((io:event $x (tcp:closed $c $r)) (io:wait $x 5000)))'
+        ' (println! (RESULT $sent)))' % bp_url
+    )
+    elapsed_bp_timed = time.monotonic() - t0
+    reported_sent = None
+    if res_bp_timed.returncode == 0 and len(got_bp_timed) == 1:
+        m = re.fullmatch(r"\(RESULT (\d+)\)", got_bp_timed[0])
+        if m:
+            reported_sent = int(m.group(1))
+    for _ in range(60):
+        if "timed_bp" in bp_server.observed:
+            break
+        time.sleep(0.05)
+    peer_timed_bytes = bp_server.observed.get("timed_bp")
+    ok_bp_timed = (
+        reported_sent is not None
+        and 0 < reported_sent < 8388608
+        and peer_timed_bytes == reported_sent
+        and elapsed_bp_timed < 3.0
+    )
+    results.append((
+        "controlled backpressure: timed tcp:send drops unsent tail byte-exactly",
+        ok_bp_timed,
+        res_bp_timed.returncode,
+        [f"reported={reported_sent} peer={peer_timed_bytes} elapsed={elapsed_bp_timed:.3f}s"],
+        ["0 < reported == peer < 8388608 and elapsed < 3.0s"],
+        res_bp_timed.stderr[-600:]
+    ))
+
+    # 6. Controlled backpressure: io:cancel on untimed tcp:send synchronously drops unsent tail.
+    res_bp_cancel, got_bp_cancel = run(
+        binary, directory,
+        '(= (dup-t $t $n) (if (<= $n 0) $t (dup-t (tensor:concatenate $t $t 0) (- $n 1))))\n'
+        '!(let* (($big (dup-t (binary:utf8 "AAAAAAAAAAAAAAAA") 19))'
+        ' ((io:pending $c) (io:submit (tcp:connect "%s" 5000 4096 bytes ((proxy none) (error-detail structured)))))'
+        ' ((io:event $c (tcp:connected $c)) (io:wait $c 5000))'
+        ' ((io:pending $m) (io:submit (tcp:send $c (binary:utf8 "cancel_bp\\n"))))'
+        ' ((io:event $m (tcp:sent $c)) (io:wait $m 5000))'
+        ' ((io:pending $ack) (io:submit (tcp:receive $c 1)))'
+        ' ((io:event $ack (tcp:received $c $bang)) (io:wait $ack 5000))'
+        ' ((io:pending $s) (io:submit (tcp:send $c $big)))'
+        ' ((io:pending $t) (io:submit (timer:after 60)))'
+        ' ((io:event $winner $ev) (io:wait 5000))'
+        ' ($timer-won (== $winner $t))'
+        ' ($cancelled (io:cancel $s))'
+        ' ((io:pending $end) (io:submit (tcp:send $c (binary:utf8 "ENDMARK!"))))'
+        ' ((io:event $end (tcp:sent $c)) (io:wait $end 5000))'
+        ' ((io:pending $x) (io:submit (tcp:close $c)))'
+        ' ((io:event $x (tcp:closed $c $r)) (io:wait $x 5000)))'
+        ' (println! (RESULT $timer-won $cancelled)))' % bp_url
+    )
+    for _ in range(60):
+        if "cancel_bp" in bp_server.observed:
+            break
+        time.sleep(0.05)
+    peer_cancel = bp_server.observed.get("cancel_bp")
+    ok_bp_cancel = (
+        res_bp_cancel.returncode == 0
+        and got_bp_cancel == ["(RESULT true ())"]
+        and peer_cancel is not None
+        and 8 < peer_cancel[0] < 8388608
+        and peer_cancel[1] == b"ENDMARK!"
+        and peer_cancel[2] is True
+    )
+    results.append((
+        "controlled backpressure: io:cancel on tcp:send drops unsent tail and keeps conn live",
+        ok_bp_cancel,
+        res_bp_cancel.returncode,
+        [f"got={got_bp_cancel} peer={peer_cancel}"],
+        ["got=['(RESULT true ())'], 8 < total < 8388608, tail=b'ENDMARK!', prefix_all_A=True"],
+        res_bp_cancel.stderr[-600:]
+    ))
+    return results
 
 
 def main():
@@ -644,9 +936,11 @@ def main():
     server = Server()
     framed_server = FramedServer()
     raw_server = RawBytesServer()
+    bp_server = BackpressureServer()
     url = "tcp://127.0.0.1:%d" % server.port
     framed_url = "tcp://127.0.0.1:%d" % framed_server.port
     raw_url = "tcp://127.0.0.1:%d" % raw_server.port
+    bp_url = "tcp://127.0.0.1:%d" % bp_server.port
     failures, total = [], 0
     with tempfile.TemporaryDirectory() as directory:
         for name, body, want, observed in cases(url):
@@ -692,6 +986,11 @@ def main():
                     time.sleep(0.05)
                 if raw_server.observed.get(behavior) != facts:
                     failures.append((name + " (server)", 0, raw_server.observed.get(behavior), facts, ""))
+        for name, ok, code, got, want, err in structured_proxy_and_backpressure_checks(
+                binary, directory, raw_url, bp_url, bp_server):
+            total += 1
+            if not ok:
+                failures.append((name, code, got, want, err))
         for name, (result, got), want in tls_cases(binary, directory) or []:
             total += 1
             if got != want:
@@ -699,6 +998,7 @@ def main():
     server.stop()
     framed_server.stop()
     raw_server.stop()
+    bp_server.stop()
     for name, code, got, want, err in failures:
         print("FAIL %s (exit %s):\n  got  %s\n  want %s\n  %s" % (name, code, str(got)[:600], want, err.strip()[:300]))
     print("io tcp: %d checks, %d failures" % (total, len(failures)))
