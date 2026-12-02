@@ -409,6 +409,7 @@
     cesta_table_apply_0(lib_fs_next_entry, "__cetta_lib_fs_next_entry") \
     cesta_table_apply_0(lib_fs_open_read, "__cetta_lib_fs_open_read") \
     cesta_table_apply_0(lib_fs_read_chunk, "__cetta_lib_fs_read_chunk") \
+    cesta_table_apply_0(lib_fs_seek, "__cetta_lib_fs_seek") \
     cesta_table_apply_0(lib_fs_close, "__cetta_lib_fs_close") \
     cesta_table_apply_0(lib_fs_open_write, "__cetta_lib_fs_open_write") \
     cesta_table_apply_0(lib_fs_write_all, "__cetta_lib_fs_write_all") \

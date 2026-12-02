@@ -212,7 +212,8 @@ static Atom *landlock_apply(Arena *arena, Atom *mask, Atom *paths) {
 }
 
 static Atom *open_cursor(CettaLibraryContext *ctx, Arena *arena, const char *path,
-                          const char *kind, int flags, mode_t mode) {
+                          const char *kind, int flags, mode_t mode,
+                          bool reject_directory) {
     bool directory = kind == directory_kind;
     const char *operation = directory ? "open-directory" :
         kind == writer_kind ? "open-write" : "open-read";
@@ -226,6 +227,14 @@ static Atom *open_cursor(CettaLibraryContext *ctx, Arena *arena, const char *pat
     }
     cursor->fd = open_owned(path, flags, mode);
     if (cursor->fd < 0) goto refused;
+    if (reject_directory) {
+        struct stat info;
+        if (fstat(cursor->fd, &info) < 0) goto refused;
+        if (S_ISDIR(info.st_mode)) {
+            errno = EISDIR;
+            goto refused;
+        }
+    }
     if (directory) {
         cursor->directory = fdopendir(cursor->fd);
         if (!cursor->directory) goto refused;
@@ -662,6 +671,38 @@ static Atom *read_chunk_at(Arena *arena, FsCursor *cursor,
     return result;
 }
 
+static bool seek_whence(Atom *atom, int *whence) {
+    if (atom_is_symbol(atom, "set")) { *whence = SEEK_SET; return true; }
+    if (atom_is_symbol(atom, "current")) { *whence = SEEK_CUR; return true; }
+    if (atom_is_symbol(atom, "end")) { *whence = SEEK_END; return true; }
+    return false;
+}
+
+/* Reposition an owned reader or writer atomically via lseek(2). A refused seek
+ * leaves both the kernel file offset and cursor state unchanged and does not
+ * poison a healthy owner. A successful reader seek updates cursor->observed so
+ * sequential reads through any alias immediately observe the new offset. */
+static Atom *seek_cursor(Arena *arena, FsCursor *cursor, const char *kind,
+                         int64_t offset, int whence) {
+    if (cursor->fault)
+        return os_failed(arena, "seek", cursor->path, cursor->fault,
+                         cursor->observed, false);
+    if ((int64_t)(off_t)offset != offset)
+        return os_failed(arena, "seek", cursor->path, EOVERFLOW,
+                         cursor->observed, true);
+    off_t pos = lseek(cursor->fd, (off_t)offset, whence);
+    if (pos < 0)
+        return os_failed(arena, "seek", cursor->path, errno,
+                         cursor->observed, true);
+    if ((uintmax_t)pos > (uint64_t)INT64_MAX)
+        return os_failed(arena, "seek", cursor->path, EOVERFLOW,
+                         cursor->observed, false);
+    if (kind == file_kind)
+        cursor->observed = (uint64_t)pos;
+    return atom_expr2(arena, atom_symbol(arena, "fs:offset"),
+                      atom_int(arena, (int64_t)pos));
+}
+
 /* Every byte of a text, as a buffered Python stream's write and flush leave
  * it: short writes continue and signals resume. A fault keeps the owner open
  * and reports how many bytes the owner has written in all. */
@@ -867,6 +908,7 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         op == g_builtin_syms.lib_fs_next_entry ? "next-entry" :
         op == g_builtin_syms.lib_fs_open_read ? "open-read" :
         op == g_builtin_syms.lib_fs_read_chunk ? "read-chunk" :
+        op == g_builtin_syms.lib_fs_seek ? "seek" :
         op == g_builtin_syms.lib_fs_open_write ? "open-write" :
         op == g_builtin_syms.lib_fs_write_all ? "write-all" :
         op == g_builtin_syms.lib_fs_sync ? "sync" :
@@ -893,12 +935,14 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
     }
     if (eval_native_interrupted()) { *out = cetta_call_interrupted(); return true; }
     Atom *value;
-    uint32_t arity = op == g_builtin_syms.lib_fs_open_write ? 3u :
+    uint32_t arity = op == g_builtin_syms.lib_fs_open_write ||
+        op == g_builtin_syms.lib_fs_seek ? 3u :
         op == g_builtin_syms.lib_fs_metadata || op == g_builtin_syms.lib_fs_rename ||
         op == g_builtin_syms.lib_fs_read_chunk || op == g_builtin_syms.lib_fs_walk_step ||
         op == g_builtin_syms.lib_fs_walk_metadata || op == g_builtin_syms.lib_fs_write_all ||
         op == g_builtin_syms.lib_fs_lock || op == g_builtin_syms.lib_fs_make_directories ||
         op == g_builtin_syms.lib_fs_set_mode || op == g_builtin_syms.lib_fs_access ? 2u : 1u;
+    if (op == g_builtin_syms.lib_fs_open_read && nargs == 2u) arity = 2u;
     if (op == g_builtin_syms.lib_fs_read_chunk && nargs == 3u) arity = 3u;
     const char *path = nargs ? path_arg(args[0]) : NULL;
     uint64_t observed = 0u;
@@ -943,7 +987,7 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         bool writer = op == g_builtin_syms.lib_fs_open_write;
         if (!path || (writer && !writer_flags(args[1], &flags)) ||
             !mode_arg(args[writer ? 2 : 1], &mode)) goto argument;
-        value = writer ? open_cursor(ctx, arena, path, writer_kind, flags, mode)
+        value = writer ? open_cursor(ctx, arena, path, writer_kind, flags, mode, false)
                        : make_directories(arena, path, mode);
         goto completed;
     }
@@ -963,8 +1007,15 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
             value = metadata(arena, path, follow, extra);
         } else if (op == g_builtin_syms.lib_fs_walk_open) value = open_walk(ctx, arena, path);
         else if (op == g_builtin_syms.lib_fs_open_directory)
-            value = open_cursor(ctx, arena, path, directory_kind, O_RDONLY | O_DIRECTORY, 0);
-        else value = open_cursor(ctx, arena, path, file_kind, O_RDONLY, 0);
+            value = open_cursor(ctx, arena, path, directory_kind, O_RDONLY | O_DIRECTORY, 0, false);
+        else {
+            bool reject_directory = false;
+            if (nargs == 2u) {
+                if (!atom_is_symbol(args[1], "file")) goto argument;
+                reject_directory = true;
+            }
+            value = open_cursor(ctx, arena, path, file_kind, O_RDONLY, 0, reject_directory);
+        }
         goto completed;
     }
     uint64_t id;
@@ -988,9 +1039,9 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
     }
     const char *kind = op == g_builtin_syms.lib_fs_next_entry ? directory_kind :
         op == g_builtin_syms.lib_fs_write_all ? writer_kind : file_kind;
-    /* Closing, syncing, mode setting and locking take a reader or a writer alike. */
-    if ((op == g_builtin_syms.lib_fs_close || op == g_builtin_syms.lib_fs_sync ||
-         op == g_builtin_syms.lib_fs_set_mode ||
+    /* Closing, seeking, syncing, mode setting and locking take a reader or a writer alike. */
+    if ((op == g_builtin_syms.lib_fs_close || op == g_builtin_syms.lib_fs_seek ||
+         op == g_builtin_syms.lib_fs_sync || op == g_builtin_syms.lib_fs_set_mode ||
          op == g_builtin_syms.lib_fs_lock || op == g_builtin_syms.lib_fs_unlock) &&
         cetta_native_handle_arg(args[0], writer_kind, &id))
         kind = writer_kind;
@@ -1035,7 +1086,17 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         if (!exclusive && !nowait && !atom_is_symbol(args[1], "shared")) goto argument;
         value = lock_cursor(arena, cursor, (exclusive ? LOCK_EX : LOCK_SH) | (nowait ? LOCK_NB : 0));
     } else if (op == g_builtin_syms.lib_fs_unlock) value = lock_cursor(arena, cursor, LOCK_UN);
-    else {
+    else if (op == g_builtin_syms.lib_fs_seek) {
+        int whence;
+        if (!seek_whence(args[2], &whence)) goto argument;
+        if (args[1]->kind == ATOM_GROUNDED && args[1]->ground.gkind == GV_BIGINT) {
+            value = cursor->fault
+                ? os_failed(arena, "seek", cursor->path, cursor->fault, cursor->observed, false)
+                : os_failed(arena, "seek", cursor->path, EOVERFLOW, cursor->observed, true);
+        } else if (args[1]->kind == ATOM_GROUNDED && args[1]->ground.gkind == GV_INT) {
+            value = seek_cursor(arena, cursor, kind, args[1]->ground.ival, whence);
+        } else goto argument;
+    } else {
         if (args[1]->kind != ATOM_GROUNDED || args[1]->ground.gkind != GV_INT ||
             args[1]->ground.ival < 0) goto argument;
         if (nargs == 3u) {
@@ -1051,8 +1112,9 @@ handle:
     goto completed;
 argument:
     value = failed(arena, "fs:invalid-argument", name, path, 0, observed, position_known,
-                   "expected a path, owner, nonnegative byte count, text, write flags, "
-                   "access permissions, mode, lock mode or follow/no-follow (or -modified, -permissions) policy");
+                   "expected a path, owner, file policy, nonnegative byte count, signed offset, "
+                   "seek whence (set/current/end), text, write flags, access permissions, mode, "
+                   "lock mode or follow/no-follow (or -modified, -permissions) policy");
 completed:
     *out = cetta_call_completed_value(value);
     return true;

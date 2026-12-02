@@ -145,15 +145,19 @@
 (: __cetta_lib_fs_open_directory (-> Atom Atom))
 (: __cetta_lib_fs_next_entry (-> Atom Atom))
 (: __cetta_lib_fs_open_read (-> Atom Atom))
+(: __cetta_lib_fs_open_read (-> Atom Atom Atom))
 (: __cetta_lib_fs_read_chunk (-> Atom Atom Atom))
 (: __cetta_lib_fs_read_chunk (-> Atom Atom Atom Atom))
+(: __cetta_lib_fs_seek (-> Atom Atom Atom Atom))
 (: __cetta_lib_fs_close (-> Atom Atom))
 (: fs:metadata (-> %Undefined% %Undefined% Atom))
 (: fs:open-directory (-> %Undefined% Atom))
 (: fs:next-entry (-> %Undefined% Atom))
 (: fs:open-read (-> %Undefined% Atom))
+(: fs:open-read (-> %Undefined% %Undefined% Atom))
 (: fs:read-chunk (-> %Undefined% %Undefined% Atom))
 (: fs:read-chunk (-> %Undefined% %Undefined% %Undefined% Atom))
+(: fs:seek (-> %Undefined% %Undefined% %Undefined% Atom))
 (: fs:close (-> %Undefined% Atom))
 (= (fs:metadata $path $links)
    (function (chain (eval (__cetta_lib_fs_metadata $path $links)) $result
@@ -179,6 +183,12 @@
    (function (chain (eval (__cetta_lib_fs_open_read $path)) $result
      (return $result))))
 
+; Passing file as a second argument checks the opened descriptor with fstat(2)
+; and rejects directories with EISDIR without altering the one-argument form.
+(= (fs:open-read $path $kind)
+   (function (chain (eval (__cetta_lib_fs_open_read $path $kind)) $result
+     (return $result))))
+
 ; A zero-size request is an empty chunk, not an end observation. Aliases share
 ; position; independently opened owners do not. Faults retain known progress.
 (= (fs:read-chunk $owner $count)
@@ -190,6 +200,14 @@
 ; progress, not EOF. Counts and offsets must be nonnegative integers.
 (= (fs:read-chunk $owner $count $offset)
    (function (chain (eval (__cetta_lib_fs_read_chunk $owner $count $offset)) $result
+     (return $result))))
+
+; Reposition an owned reader or writer atomically via lseek(2). whence is set,
+; current or end; offset is a signed integer. Answers (fs:offset new-offset) on
+; success or (fs:failed ...) leaving the file position unchanged. Aliases share
+; the descriptor and updated cursor immediately.
+(= (fs:seek $owner $offset $whence)
+   (function (chain (eval (__cetta_lib_fs_seek $owner $offset $whence)) $result
      (return $result))))
 
 (= (fs:close $owner)

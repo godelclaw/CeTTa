@@ -449,6 +449,7 @@
             (Row lib_fs_next_entry "__cetta_lib_fs_next_entry" false false false false false false false)
             (Row lib_fs_open_read "__cetta_lib_fs_open_read" false false false false false false false)
             (Row lib_fs_read_chunk "__cetta_lib_fs_read_chunk" false false false false false false false)
+            (Row lib_fs_seek "__cetta_lib_fs_seek" false false false false false false false)
             (Row lib_fs_close "__cetta_lib_fs_close" false false false false false false false)
             (Row lib_fs_open_write "__cetta_lib_fs_open_write" false false false false false false false)
             (Row lib_fs_write_all "__cetta_lib_fs_write_all" false false false false false false false)

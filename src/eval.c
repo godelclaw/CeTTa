@@ -19611,6 +19611,7 @@ static bool hyperpose_external_unsafe_head(Atom *head) {
            symbol_name_equals(head, "fs:metadata") ||
            symbol_name_equals(head, "fs:open-read") ||
            symbol_name_equals(head, "fs:read-chunk") ||
+           symbol_name_equals(head, "fs:seek") ||
            symbol_name_equals(head, "fs:open-directory") ||
            symbol_name_equals(head, "fs:next-entry") ||
            symbol_name_equals(head, "fs:walk-open") ||
