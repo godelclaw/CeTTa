@@ -482,7 +482,64 @@ def main() -> int:
                   p.returncode == 0 and "(ws:closed " in out and '"peer-late-ack"' in out and dt >= 0.22,
                   (dt, out))
 
-        # 10. PeTTa-specific option validation + untake binary preservation on io:cancel
+            # 10. ws:send UTF-8 text containing embedded NUL -> opcode 0x1 TEXT exact bytes + ws:close 1011!
+            srv.reset()
+            nul_text = b"alpha\x00beta\x00\xe2\x9c\x93"
+            nul_in = Path(td) / f"nul_text_in_{dialect}.txt"
+            nul_out = Path(td) / f"nul_text_out_{dialect}.txt"
+            nul_in.write_bytes(nul_text)
+            if nul_out.exists():
+                nul_out.unlink()
+            p = run_cetta(binary, dialect, preamble + f"""
+!(case (await (ws:connect "{url}" 5000 65536))
+   (((io:event $eid (ws:connected $c))
+     (case (fs:open-read "{nul_in}" file)
+       (((NativeHandle $rk $ri)
+         (case (fs:read-chunk (NativeHandle $rk $ri) 64)
+           (((fs:chunk $txt $rn)
+             (case (fs:close (NativeHandle $rk $ri))
+               (($rc
+                 (case (await (ws:send $c $txt))
+                   (((io:event $sid (ws:sent $cs))
+                     (case (await (ws:receive $c))
+                       (((io:event $rid (ws:message $cm $echo))
+                         (case (fs:open-write "{nul_out}" ("create" "truncate") 420)
+                           (((NativeHandle $wk $wi)
+                             (case (fs:write-all (NativeHandle $wk $wi) $echo)
+                               (($wr (case (fs:close (NativeHandle $wk $wi))
+                                       (($wc
+                                         (case (await (ws:close $c 1011 "body-exception"))
+                                           (((io:event $cid (ws:closed $cc $code $reason))
+                                             (NulTextAnd1011 (str:byte-length $echo) $code))
+                                            ($ec (ErrC $ec)))))))))))
+                            ($ew (ErrW $ew)))))
+                        ($er (ErrRecv $er)))))
+                    ($es (ErrSend $es))))))))
+            ($erd (ErrRd $erd)))))
+        ($eo (ErrOpen $eo)))))
+    ($o $o)))
+""")
+            lines10 = parse_lines(dialect, p.stdout)
+            out = lines10[-1] if lines10 else p.stderr.strip()
+            with srv.lock:
+                got_texts = list(srv.texts)
+                got_bins = list(srv.binaries)
+                got_closes = list(srv.closes)
+            check(f"{dialect} ws:send NUL UTF-8 text + ws:close 1011 result",
+                  p.returncode == 0 and out == f"(NulTextAnd1011 {len(nul_text) + 5} 1011)",
+                  out)
+            check(f"{dialect} ws:send NUL UTF-8 observed on wire as opcode 0x1 TEXT (not binary)",
+                  got_texts == [nul_text.decode("utf-8")] and got_bins == [],
+                  (got_texts, got_bins))
+            check(f"{dialect} ws:message echoed NUL UTF-8 exact bytes on disk",
+                  nul_out.exists() and nul_out.read_bytes() == b"echo:" + nul_text,
+                  nul_out.read_bytes() if nul_out.exists() else "missing")
+            check(f"{dialect} ws:close 1011 observed on wire as opcode 0x8 CLOSE",
+                  (1011, "body-exception") in got_closes,
+                  got_closes)
+
+        # 11. PeTTa-specific option validation, reserved close-code refusals (without leaking conn),
+        #     and untake binary preservation on io:cancel
         srv.reset()
         srv.initial_frames = [(0x2, raw_bin_payload)]
         cancel_code = f"""
@@ -502,9 +559,19 @@ def main() -> int:
                 ($canc (io:cancel $r1))
                 ((io:pending $r2) (io:submit (ws:receive $c)))
                 ($ev2 (io:wait $r2 5000))
+                ($bad999 (io:try-submit (ws:close $c 999 "bad")))
+                ($bad1004 (io:try-submit (ws:close $c 1004 "bad")))
+                ($bad1005 (io:try-submit (ws:close $c 1005 "bad")))
+                ($bad1006 (io:try-submit (ws:close $c 1006 "bad")))
+                ($bad1015 (io:try-submit (ws:close $c 1015 "bad")))
+                ($bad2999 (io:try-submit (ws:close $c 2999 "bad")))
+                ($bad5000 (io:try-submit (ws:close $c 5000 "bad")))
                 ((io:pending $clid) (io:submit (ws:close $c 1000 "ok")))
-                ($_ (io:wait $clid 5000)))
-           ($canc (case $ev2 (((io:event $_ (ws:binary $_ $b)) (UntakeBinOk (str:byte-length $b))) ($o $o))))))
+                ($cl-ev (io:wait $clid 5000)))
+           ($canc
+            (case $ev2 (((io:event $_ (ws:binary $_ $b)) (UntakeBinOk (str:byte-length $b))) ($o $o)))
+            (BadCloseRefusals $bad999 $bad1004 $bad1005 $bad1006 $bad1015 $bad2999 $bad5000)
+            (CleanCloseAfterRefusal (case $cl-ev (((io:event $_ (ws:closed $_ $cc $cr)) ($cc $cr)) ($o $o)))))))
         ($o $o))))
     ($o $o)))
 """
@@ -516,6 +583,11 @@ def main() -> int:
         check("petta duplicate close-timeout refused", res[3] == "(io:failed)", res)
         check("petta io:cancel untake preserves ws:binary",
               f"(UntakeBinOk {len(raw_bin_payload)})" in res[4], res[4])
+        check("petta invalid/reserved close codes 999/1004/1005/1006/1015/2999/5000 all refused",
+              "(BadCloseRefusals (io:failed) (io:failed) (io:failed) (io:failed) (io:failed) (io:failed) (io:failed))" in res[4],
+              res[4])
+        check("petta connection still closes cleanly after invalid close-code refusals",
+              '(CleanCloseAfterRefusal (1000 ""))' in res[4], res[4])
 
     print(f"ws keepalive+binary: {checks} checks, {failures} failures")
     return 0 if failures == 0 else 1

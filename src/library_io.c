@@ -1989,15 +1989,18 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         return NULL;
     }
     const char *text = NULL, *reason = NULL;
+    size_t text_len = 0u;
     size_t bin_len = 0u;
     size_t ping_len = 0u;
     if (atom_is_symbol(x[0], "ws:receive") && n != 2) {
         snprintf(error, error_size, "expected (ws:receive connection)");
         return NULL;
     }
-    if (atom_is_symbol(x[0], "ws:send") && (n != 3 || !(text = io_text_arg(x[2])))) {
-        snprintf(error, error_size, "expected (ws:send connection text)");
-        return NULL;
+    if (atom_is_symbol(x[0], "ws:send")) {
+        if (n != 3 || !io_raw_bytes_arg(x[2], &text, &text_len)) {
+            snprintf(error, error_size, "expected (ws:send connection text)");
+            return NULL;
+        }
     }
     if (atom_is_symbol(x[0], "ws:send-binary")) {
         if (n != 3 || !io_raw_bytes_arg(x[2], &text, &bin_len)) {
@@ -2022,8 +2025,9 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     if (atom_is_symbol(x[0], "ws:close") &&
         (n != 4 || !io_nonnegative_int_arg(x[2], &second) || !(reason = io_text_arg(x[3])) ||
          strlen(reason) > 123u ||
-         !(second == 1000 || second == 1001 || (second >= 3000 && second <= 4999)))) {
-        snprintf(error, error_size, "expected (ws:close connection code reason): code 1000, 1001 or 3000 to 4999, "
+         !((second >= 1000 && second <= 1003) || (second >= 1007 && second <= 1014) ||
+           (second >= 3000 && second <= 4999)))) {
+        snprintf(error, error_size, "expected (ws:close connection code reason): code 1000-1003, 1007-1014 or 3000-4999, "
                  "reason at most 123 bytes");
         return NULL;
     }
@@ -2050,7 +2054,7 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         request->ws_operation = WS_RECEIVE;
     } else if (atom_is_symbol(x[0], "ws:send")) {
         request->ws_operation = WS_SEND;
-        request->ws_position = cetta_ws_send(entry->connection, text, strlen(text));
+        request->ws_position = cetta_ws_send(entry->connection, text, text_len);
     } else if (atom_is_symbol(x[0], "ws:send-binary")) {
         request->ws_operation = WS_SEND;
         request->ws_position = cetta_ws_send_binary(entry->connection, text, bin_len);
