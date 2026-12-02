@@ -1661,8 +1661,8 @@ static Atom *io_ipc_result(Arena *arena, CettaIoRequest *request) {
  * CONNECTION TEXT) and (ws:close CONNECTION CODE REASON) act on it.  ws:close
  * releases the connection when its completion is consumed, also after the
  * peer closed. */
-/* The options of a connection: ((ca-file PATH)) names the only certificates
- * TLS trusts for it, in place of the default store. */
+/* The options of a raw TCP connection: ((ca-file PATH)) names the only
+ * certificates TLS trusts for it, in place of the default store. */
 static bool io_connect_options(Atom *options, char **ca_file) {
     if (!options || options->kind != ATOM_EXPR) return false;
     for (size_t i = 0; i < options->expr.len; i++) {
@@ -1672,6 +1672,114 @@ static bool io_connect_options(Atom *options, char **ca_file) {
                            ? io_text_arg(entry->expr.elems[1]) : NULL;
         if (!path || !*path || *ca_file) { free(*ca_file); *ca_file = NULL; return false; }
         if (!(*ca_file = io_strdup(path))) return false;
+    }
+    return true;
+}
+
+static bool io_valid_ws_header_name(const char *name) {
+    if (!name || !name[0]) return false;
+    size_t len = 0u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p, ++len) {
+        if (len >= 256u || *p <= 32u || *p >= 127u || strchr("()<>@,;:\\\"/[]?={}", *p))
+            return false;
+    }
+    return true;
+}
+
+static bool io_valid_ws_header_value(const char *value) {
+    if (!value) return false;
+    for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
+        if (*p == '\r' || *p == '\n' || *p == 0x7fu || (*p < 0x20u && *p != '\t'))
+            return false;
+    }
+    return true;
+}
+
+static bool io_ws_managed_header(const char *name) {
+    return !strcasecmp(name, "upgrade") ||
+           !strcasecmp(name, "connection") ||
+           !strcasecmp(name, "sec-websocket-key") ||
+           !strcasecmp(name, "sec-websocket-version") ||
+           !strcasecmp(name, "sec-websocket-accept") ||
+           !strcasecmp(name, "content-length") ||
+           !strcasecmp(name, "transfer-encoding");
+}
+
+static bool io_parse_ws_headers(Atom *atom, CettaIoHeader **headers_out,
+                                char *error, size_t error_size) {
+    CettaIoHeader *head = NULL;
+    CettaIoHeader *tail = NULL;
+    if (!atom || atom->kind != ATOM_EXPR || atom->expr.len > 256u) {
+        snprintf(error, error_size, "expected at most 256 http:header values");
+        return false;
+    }
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
+        Atom *item = atom->expr.elems[i];
+        const char *key;
+        const char *value;
+        if (!item || item->kind != ATOM_EXPR || item->expr.len != 3u ||
+            !atom_is_symbol(item->expr.elems[0], "http:header") ||
+            !(key = io_text_arg(item->expr.elems[1])) ||
+            !(value = io_text_arg(item->expr.elems[2])) ||
+            !io_valid_ws_header_name(key) || !io_valid_ws_header_value(value) ||
+            strlen(key) + strlen(value) + 2u > 8192u) {
+            io_header_list_free(head);
+            snprintf(error, error_size,
+                     "expected (http:header key value) entries without control characters");
+            return false;
+        }
+        if (io_ws_managed_header(key)) {
+            io_header_list_free(head);
+            snprintf(error, error_size,
+                     "custom WebSocket headers may not override Upgrade, Connection, "
+                     "Sec-WebSocket-Key, Sec-WebSocket-Version, Sec-WebSocket-Accept, "
+                     "Content-Length or Transfer-Encoding");
+            return false;
+        }
+        CettaIoHeader *copy = cetta_malloc(sizeof(*copy));
+        memset(copy, 0, sizeof(*copy));
+        copy->key = io_strdup(key);
+        copy->value = io_strdup(value);
+        if (tail) tail->next = copy;
+        else head = copy;
+        tail = copy;
+    }
+    *headers_out = head;
+    return true;
+}
+
+/* The options of a WebSocket connection: each at most once, in either order:
+ * (ca-file PATH) and (headers ((http:header NAME VALUE) ...)). */
+static bool io_ws_connect_options(Atom *options, char **ca_file, CettaIoHeader **headers_out,
+                                  char *error, size_t error_size) {
+    bool seen_headers = false;
+    if (!options || options->kind != ATOM_EXPR) return false;
+    for (size_t i = 0; i < options->expr.len; i++) {
+        Atom *entry = options->expr.elems[i];
+        if (!entry || entry->kind != ATOM_EXPR || entry->expr.len != 2u) {
+            free(*ca_file); *ca_file = NULL;
+            io_header_list_free(*headers_out); *headers_out = NULL;
+            return false;
+        }
+        if (atom_is_symbol(entry->expr.elems[0], "ca-file")) {
+            const char *path = io_text_arg(entry->expr.elems[1]);
+            if (!path || !*path || *ca_file || !(*ca_file = io_strdup(path))) {
+                free(*ca_file); *ca_file = NULL;
+                io_header_list_free(*headers_out); *headers_out = NULL;
+                return false;
+            }
+        } else if (atom_is_symbol(entry->expr.elems[0], "headers")) {
+            if (seen_headers || !io_parse_ws_headers(entry->expr.elems[1], headers_out, error, error_size)) {
+                free(*ca_file); *ca_file = NULL;
+                io_header_list_free(*headers_out); *headers_out = NULL;
+                return false;
+            }
+            seen_headers = true;
+        } else {
+            free(*ca_file); *ca_file = NULL;
+            io_header_list_free(*headers_out); *headers_out = NULL;
+            return false;
+        }
     }
     return true;
 }
@@ -1715,17 +1823,23 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         return request;
     }
     char *ca_file = NULL;
+    CettaIoHeader *headers = NULL;
     if (atom_is_symbol(x[0], "ws:connect")) {
         const char *url = n == 4 || n == 5 ? io_text_arg(x[1]) : NULL;
         if (!url || !io_nonnegative_int_arg(x[2], &first) || first > (int64_t)UINT32_MAX ||
             !io_nonnegative_int_arg(x[3], &second) || !second ||
-            (n == 5 && !io_connect_options(x[4], &ca_file))) {
-            snprintf(error, error_size, "expected (ws:connect url connect-timeout-ms max-message-bytes), "
-                     "optionally followed by ((ca-file path))");
+            (n == 5 && !io_ws_connect_options(x[4], &ca_file, &headers, error, error_size))) {
+            free(ca_file);
+            io_header_list_free(headers);
+            if (!error[0]) {
+                snprintf(error, error_size, "expected (ws:connect url connect-timeout-ms max-message-bytes), "
+                         "optionally followed by ((ca-file path) (headers ((http:header key value) ...)))");
+            }
             return NULL;
         }
         if (strncmp(url, "ws://", 5) && strncmp(url, "wss://", 6)) {
             free(ca_file);
+            io_header_list_free(headers);
             snprintf(error, error_size, "a WebSocket URL begins with ws:// or wss://");
             return NULL;
         }
@@ -1753,6 +1867,8 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     }
     CettaIoRequest *request = calloc(1, sizeof(*request));
     if (!request) {
+        free(ca_file);
+        io_header_list_free(headers);
         snprintf(error, error_size, "WebSocket request allocation failed");
         return NULL;
     }
@@ -1761,6 +1877,7 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         request->ws_operation = WS_CONNECT;
         request->url = io_strdup(io_text_arg(x[1]));
         request->ca_file = ca_file;
+        request->headers = headers;
         request->timeout_ms = first;
         request->max_bytes = (size_t)second;
         return request;
@@ -2134,11 +2251,48 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
         io_ws_listener_drop(runtime, request->ws_id);
     if (request->provider == IO_WS && request->ws_operation == WS_CONNECT) {
         CettaIoWs *entry = calloc(1, sizeof(*entry));
-        CettaWsConnection *connection = !entry ? NULL
-            : request->ws_tcp ? cetta_tcp_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
-                                               request->ws_tcp_framing, request->ca_file, runtime->wakeup[1])
-            : cetta_ws_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes, request->ca_file,
-                            runtime->wakeup[1]);
+        CettaWsConnection *connection = NULL;
+        if (entry) {
+            if (request->ws_tcp) {
+                connection = cetta_tcp_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
+                                            request->ws_tcp_framing, request->ca_file, runtime->wakeup[1]);
+            } else {
+                size_t header_count = 0u;
+                for (CettaIoHeader *h = request->headers; h; h = h->next) header_count++;
+                char **formatted = header_count ? calloc(header_count, sizeof(*formatted)) : NULL;
+                bool ok = !header_count || formatted != NULL;
+                size_t idx = 0u;
+                for (CettaIoHeader *h = request->headers; ok && h; h = h->next, ++idx) {
+                    size_t klen = strlen(h->key);
+                    size_t vlen = strlen(h->value);
+                    /* libcurl sends an empty header value only with "Name;";
+                     * "Name:" suppresses the header instead. */
+                    size_t sz = vlen ? (klen + 2u + vlen + 1u) : (klen + 2u);
+                    formatted[idx] = malloc(sz);
+                    if (!formatted[idx]) {
+                        ok = false;
+                        break;
+                    }
+                    if (vlen) snprintf(formatted[idx], sz, "%s: %s", h->key, h->value);
+                    else snprintf(formatted[idx], sz, "%s;", h->key);
+                }
+                if (ok) {
+                    connection = cetta_ws_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
+                                               request->ca_file, (const char *const *)formatted, header_count,
+                                               runtime->wakeup[1]);
+                }
+                if (formatted) {
+                    for (size_t i = 0u; i < header_count; ++i) {
+                        if (formatted[i]) {
+                            volatile char *p = formatted[i];
+                            while (*p) *p++ = 0;
+                            free(formatted[i]);
+                        }
+                    }
+                    free(formatted);
+                }
+            }
+        }
         if (!connection) {
             bool raw = request->ws_tcp;
             free(entry);

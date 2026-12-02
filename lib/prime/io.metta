@@ -177,10 +177,15 @@
 ; (tcp:failed CONN CURLCODE TEXT). While max-bytes of received items wait,
 ; nothing more is read.
 ;
-; ws:connect and tcp:connect take an optional last argument of options. Its
-; one option, (ca-file PATH), names the only certificates TLS trusts for that
-; connection, in place of the default store, as for a private server or a test
-; fixture. Verification itself is never turned off.
+; ws:connect and tcp:connect take an optional last argument of options.
+; Both accept (ca-file PATH), which names the only certificates TLS trusts for
+; that connection, in place of the default store, as for a private server or a
+; test fixture. Verification itself is never turned off. ws:connect also
+; accepts (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade
+; headers (each option at most once, in either order); control characters and
+; protocol-managed upgrade/framing headers (Upgrade, Connection,
+; Sec-WebSocket-Key, Sec-WebSocket-Version, Sec-WebSocket-Accept,
+; Content-Length, Transfer-Encoding) are refused.
 
 (= (http:get $url)
    (io:submit (http:request "GET" $url () "" 30000 8388608)))

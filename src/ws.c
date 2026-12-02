@@ -55,6 +55,8 @@ struct CettaWsConnection {
     char *url;              /* a client's */
     char *unix_path;        /* a raw local connection's endpoint, else NULL */
     char *ca_file;          /* a client's trust anchors for TLS, else the default store */
+    char **headers;         /* a WebSocket client's custom upgrade headers */
+    size_t header_count;
     uint32_t connect_timeout_ms;
     size_t max_message_bytes;
     unsigned references;    /* the evaluator's and the worker's */
@@ -124,6 +126,17 @@ static void connection_free(CettaWsConnection *c) {
         free(c->url);
     }
     free(c->ca_file);
+    if (c->headers) {
+        for (size_t i = 0u; i < c->header_count; ++i) {
+            if (c->headers[i]) {
+                /* Upgrade headers may carry bearer tokens or cookies. */
+                volatile char *p = c->headers[i];
+                while (*p) *p++ = 0;
+                free(c->headers[i]);
+            }
+        }
+        free(c->headers);
+    }
     free(c->unix_path);
     free(c->request_text);
     free(c->request_fields);
@@ -291,6 +304,7 @@ static void *client_worker(void *argument) {
     size_t pong_length = 0;
     bool pong_due = false;
     curl_socket_t fd = CURL_SOCKET_BAD;
+    struct curl_slist *ws_headers = NULL;
     CURL *easy = buffer ? curl_easy_init() : NULL;
     if (!easy) {
         finish(c, 1006, "", 0, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
@@ -298,6 +312,17 @@ static void *client_worker(void *argument) {
     }
     curl_easy_setopt(easy, CURLOPT_URL, c->url);
     CURLcode code = connection_trust(easy, c->ca_file);
+    if (code == CURLE_OK && c->header_count) {
+        for (size_t i = 0u; i < c->header_count; ++i) {
+            struct curl_slist *next = curl_slist_append(ws_headers, c->headers[i]);
+            if (!next) {
+                code = CURLE_OUT_OF_MEMORY;
+                break;
+            }
+            ws_headers = next;
+        }
+        if (code == CURLE_OK) code = curl_easy_setopt(easy, CURLOPT_HTTPHEADER, ws_headers);
+    }
     if (code != CURLE_OK) {
         finish(c, 1006, "", 0, code, curl_easy_strerror(code));
         goto done;
@@ -482,20 +507,38 @@ done:
     free(message);
     free(buffer);
     if (easy) curl_easy_cleanup(easy);
+    if (ws_headers) curl_slist_free_all(ws_headers);
     unreference(c);
     return NULL;
 }
 
 CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
-                                 size_t max_message_bytes, const char *ca_file, int wakeup_fd) {
+                                 size_t max_message_bytes, const char *ca_file,
+                                 const char *const *headers, size_t header_count,
+                                 int wakeup_fd) {
     pthread_once(&ws_curl_once, ws_init_curl);
     if (!ws_curl_ready || !url || max_message_bytes == 0u ||
+        (header_count && !headers) ||
         (strncmp(url, "ws://", 5) && strncmp(url, "wss://", 6)))
         return NULL;
     CettaWsConnection *c = connection_new(max_message_bytes, wakeup_fd);
     if (!c) return NULL;
     c->url = strdup(url);
     c->ca_file = ca_file ? strdup(ca_file) : NULL;
+    if (header_count) {
+        c->headers = calloc(header_count, sizeof(*c->headers));
+        if (!c->headers) {
+            connection_free(c);
+            return NULL;
+        }
+        c->header_count = header_count;
+        for (size_t i = 0u; i < header_count; ++i) {
+            if (!headers[i] || !(c->headers[i] = strdup(headers[i]))) {
+                connection_free(c);
+                return NULL;
+            }
+        }
+    }
     c->connect_timeout_ms = connect_timeout_ms;
     if (!c->url || (ca_file && !c->ca_file) || !start_worker(c, client_worker)) {
         connection_free(c);
@@ -782,8 +825,11 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
 #else
 
 CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
-                                 size_t max_message_bytes, const char *ca_file, int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file; (void)wakeup_fd;
+                                 size_t max_message_bytes, const char *ca_file,
+                                 const char *const *headers, size_t header_count,
+                                 int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file;
+    (void)headers; (void)header_count; (void)wakeup_fd;
     return NULL;
 }
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
@@ -1761,8 +1807,11 @@ void cetta_ws_release(CettaWsConnection *c) {
 #else
 
 CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
-                                 size_t max_message_bytes, const char *ca_file, int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file; (void)wakeup_fd;
+                                 size_t max_message_bytes, const char *ca_file,
+                                 const char *const *headers, size_t header_count,
+                                 int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file;
+    (void)headers; (void)header_count; (void)wakeup_fd;
     return NULL;
 }
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,

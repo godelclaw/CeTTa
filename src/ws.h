@@ -36,9 +36,12 @@ typedef struct {
 
 /* Starts connecting.  NULL when the provider is unavailable or out of memory.
  * A ca_file names the only certificates TLS trusts, in place of the default
- * store; NULL keeps the default. */
+ * store; NULL keeps the default.  headers[0..header_count) are preformatted
+ * HTTP header lines added to the opening WebSocket upgrade request. */
 CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
-                                 size_t max_message_bytes, const char *ca_file, int wakeup_fd);
+                                 size_t max_message_bytes, const char *ca_file,
+                                 const char *const *headers, size_t header_count,
+                                 int wakeup_fd);
 typedef enum {
     CETTA_TCP_PIECES = 0,
     CETTA_TCP_LINES = 1,
