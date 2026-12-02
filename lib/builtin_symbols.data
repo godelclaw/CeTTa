@@ -793,6 +793,10 @@
             (Row lib_system_redact_secrets "__cetta_lib_system_redact_secrets" false false false false false false false)
             (Row lib_io_http_head "__cetta_lib_io_http_head" false false false false false false false)
             (Row lib_host_io "__cetta_lib_host_io" false false false false false false false)
+            (Row lib_chroma_info "__cetta_lib_chroma_info" false false false false false false false)
+            (Row lib_chroma_open "__cetta_lib_chroma_open" false false false false false false false)
+            (Row lib_chroma_request "__cetta_lib_chroma_request" false false false false false false false)
+            (Row lib_chroma_close "__cetta_lib_chroma_close" false false false false false false false)
             ; Standard tensor files (src/tensor_files_v1.c); declared for their effects.
             (Row lib_tensor_file_info "__cetta_lib_tensor_file_info" false false false false false false false)
             (Row lib_tensor_load "__cetta_lib_tensor_load" false false false false false false false)

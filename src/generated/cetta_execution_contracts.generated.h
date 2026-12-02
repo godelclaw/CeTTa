@@ -2,7 +2,7 @@
 #define CETTA_EXECUTION_CONTRACTS_GENERATED_H
 
 /* Generated from lib/gslt_execution_contracts.metta.
- * Source SHA-256: a6deae500e8448fa4e49f98dd9c5474da998655d9ddabfdd545735f4e8fb3a03
+ * Source SHA-256: cd5c78a8f56fc269ed0dc22a4d2dcb1e72a451e969aef455b4865dd958308fa6
  */
 
 #include <stdbool.h>
@@ -257,6 +257,10 @@ static inline bool cetta_gslt_progress_inline(CettaGsltProgressAdvice progress) 
     X(lib_fs_set_mode, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_remove, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_access, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
+    X(lib_chroma_info, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
+    X(lib_chroma_open, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
+    X(lib_chroma_request, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
+    X(lib_chroma_close, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_io_submit, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_io_poll, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_io_http_read, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \

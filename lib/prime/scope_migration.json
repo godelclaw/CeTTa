@@ -86,8 +86,8 @@
     {
       "source": "gslt_execution_contracts.metta",
       "output": "gslt_execution_contracts.metta",
-      "source_sha256": "a6deae500e8448fa4e49f98dd9c5474da998655d9ddabfdd545735f4e8fb3a03",
-      "output_sha256": "0f4c08300ae9a2c51838a0c272dcc6ee32bfeb099969dc08ea3a826e616ccc07",
+      "source_sha256": "cd5c78a8f56fc269ed0dc22a4d2dcb1e72a451e969aef455b4865dd958308fa6",
+      "output_sha256": "75f9cd245ea86e899859a95469f7758fb35445502a3594b1cffe9d8615d0d3dc",
       "edits": 4,
       "code_diagnostics": 0
     },

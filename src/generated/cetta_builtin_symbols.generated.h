@@ -750,6 +750,10 @@
     cesta_table_apply_0(lib_system_redact_secrets, "__cetta_lib_system_redact_secrets") \
     cesta_table_apply_0(lib_io_http_head, "__cetta_lib_io_http_head") \
     cesta_table_apply_0(lib_host_io, "__cetta_lib_host_io") \
+    cesta_table_apply_0(lib_chroma_info, "__cetta_lib_chroma_info") \
+    cesta_table_apply_0(lib_chroma_open, "__cetta_lib_chroma_open") \
+    cesta_table_apply_0(lib_chroma_request, "__cetta_lib_chroma_request") \
+    cesta_table_apply_0(lib_chroma_close, "__cetta_lib_chroma_close") \
     cesta_table_apply_0(lib_tensor_file_info, "__cetta_lib_tensor_file_info") \
     cesta_table_apply_0(lib_tensor_load, "__cetta_lib_tensor_load") \
     cesta_table_apply_0(lib_tensor_map, "__cetta_lib_tensor_map") \
