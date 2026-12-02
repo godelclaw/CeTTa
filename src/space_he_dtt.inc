@@ -1958,6 +1958,12 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
             dtt_atoms_push(&pattern_type_vars, dtt_variable_type(a, vars.items[i]));
         dtt_atoms_free(&vars);
     }
+    /* The pattern's parts are unknown when the value's type is a meta-type. */
+    DttValues unknown_parts = {0};
+    if (pattern->kind != ATOM_VAR)
+        for (uint32_t i = 0u; i < pattern_type_vars.len; i++)
+            dtt_values_push(&unknown_parts, pattern_type_vars.items[i],
+                            atom_undefined_type(a));
     DttTypings value_types = {0}, pattern_types = {0}, body_types = {0};
     dtt_term_types(d, value, &value_types);
     dtt_pattern_types(d, pattern, &pattern_types);
@@ -1969,12 +1975,24 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
     for (uint32_t v = 0u; v < value_types.len; v++) {
         DttTyping *value_type = &value_types.items[v];
         if (!dtt_valid(value_type)) continue;
+        /* A meta-typed value is known by its kind only, which says nothing of
+         * its parts: a pattern of that kind fits it, and the pattern's
+         * variables stay unknown. */
+        bool by_kind = pattern->kind != ATOM_VAR && dtt_is_meta_type(value_type->type);
+        bool fits_kind = dtt_is_atom_type(value_type->type) ||
+            atom_eq(value_type->type, dtt_meta_type(a, pattern));
         for (uint32_t p = 0u; p < pattern_types.len; p++) {
             DttTyping *pattern_type = &pattern_types.items[p];
             if (!dtt_valid(pattern_type)) continue;
             Bindings joined, bound;
             bool ok = dtt_merge(d, &value_type->vars, &pattern_type->vars, &joined);
-            if (ok) {
+            if (ok && by_kind) {
+                ok = fits_kind;
+                if (ok)
+                    bindings_move(&bound, &joined);
+                else
+                    bindings_free(&joined);
+            } else if (ok) {
                 ok = dtt_match_types_conv(d, pattern_type->type, value_type->type,
                                           &joined, &bound);
                 bindings_free(&joined);
@@ -2025,6 +2043,9 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                                               pattern_values.vars,
                                               pattern_values.values,
                                               pattern_values.len);
+                if (by_kind)
+                    type = dtt_replace_vars(a, type, unknown_parts.vars,
+                                            unknown_parts.values, unknown_parts.len);
                 Bindings vars;
                 dtt_resolved_variable_types(a, &merged, &typed, &vars);
                 heads = dtt_project_tuple_heads(a, heads, &merged);
@@ -2070,6 +2091,7 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
     dtt_typings_free(&pattern_types);
     dtt_typings_free(&body_types);
     dtt_values_free(&pattern_values);
+    dtt_values_free(&unknown_parts);
     dtt_atoms_free(&pattern_type_vars);
     dtt_atoms_free(&typed);
 }

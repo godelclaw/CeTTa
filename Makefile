@@ -26629,7 +26629,8 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		module_names:"an illegal module name" \
 		bound_expected:"a bound expected type" \
 		equation_message:"an equation error shows the computed type" \
-		grounded_numbers:"grounded arithmetic as HE-fixed answers it"; do \
+		grounded_numbers:"grounded arithmetic as HE-fixed answers it" \
+		let_kind:"a let pattern fits a meta-typed value by its kind"; do \
 		fixture=tests/profile_he_dtt_$${case%%:*}; name=$${case#*:}; \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-dtt --lang he "$$fixture.metta" 2>&1); \
 		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \
