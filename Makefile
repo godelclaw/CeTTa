@@ -36908,12 +36908,14 @@ test-he-type-policy: $(BIN) test-he-source-demand-discriminator \
 .PHONY: test-he-type-conversion
 test-he-type-conversion: $(BIN) tests/he/type_conversion_v1.metta tests/he/type_conversion_v1.expected
 	@set -euo pipefail; \
-	for canonical in 0 1; do \
-		CETTA_HE_CANONICAL_EXECUTION=$$canonical \
-			$(CETTA_BIN_INVOKE) --lang he --profile he tests/he/type_conversion_v1.metta \
-			| diff -u tests/he/type_conversion_v1.expected -; \
+	for profile in he extended; do \
+		for canonical in 0 1; do \
+			CETTA_HE_CANONICAL_EXECUTION=$$canonical \
+				$(CETTA_BIN_INVOKE) --lang he --profile $$profile tests/he/type_conversion_v1.metta \
+				| diff -u tests/he/type_conversion_v1.expected -; \
+		done; \
 	done; \
-	echo 'PASS: plain HE compares types up to bounded, pure conversion'
+	echo 'PASS: he and extended compare types up to bounded, pure conversion of their closed parts'
 
 test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards test-he-outcome-list-contracts test-he-nik-typed-applicability-pruning test-eval-in-space-profiles test-he-guarded-equation-plan test-he-type-conversion
 	@pass=0; fail=0; \

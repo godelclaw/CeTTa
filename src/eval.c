@@ -4191,10 +4191,14 @@ bool space_session_he_dtt(void) {
     return session && session->language_id == CETTA_LANGUAGE_HE;
 }
 
+/* he and its extensions compare types up to evaluation; he-compat keeps
+ * Rust's release behavior and he-dtt converts through its own checker. */
 bool space_session_he_type_conversion(void) {
     const CettaEvalSession *session = active_eval_session();
-    return session && session->language_id == CETTA_LANGUAGE_HE &&
-        session->profile == cetta_profile_he_formal();
+    if (!session || session->language_id != CETTA_LANGUAGE_HE) return false;
+    const CettaProfile *profile = cetta_profile_base(session->profile);
+    return profile == cetta_profile_he_formal() ||
+        profile == cetta_profile_he_extended();
 }
 
 /* The interpreter steps a type may take to reach its normal form. */
@@ -4209,6 +4213,9 @@ bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
     (void)space_he_dtt_conversion_take_blocked();
     EvalOutcome outcome;
     eval_outcome_init(&outcome);
+    /* A conversion that does not finish leaves the type as written; that
+     * is its own answer, not an incompleteness of the enclosing query. */
+    outcome.completion_consumed = true;
     /* Plain HE's caller can have borrowed types and a binding trail. */
     bool borrowed_types = space_session_he_type_conversion();
     if (borrowed_types) eval_gc_external_owner_enter();

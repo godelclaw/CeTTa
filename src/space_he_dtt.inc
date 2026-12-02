@@ -852,22 +852,56 @@ static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
     return dtt_match_under(a, left_normal, right_normal, bindings, out);
 }
 
-/* The normal form of a type: its result when evaluated in the space, its
- * variables held fixed. Only a deterministic evaluation gives a normal form:
- * a type whose evaluation has no result, several results, only errors or
- * exceeds the step budget is its own normal form. */
+/* A held variable is open: evaluation may not decide anything about it. */
+static bool dtt_is_held_symbol(const Atom *atom) {
+    return atom->kind == ATOM_SYMBOL && atom_symbol_length(atom) > 5u &&
+        memcmp(atom_symbol_bytes(atom), "held:", 5u) == 0;
+}
+
+/* A closed part has no variables, held or not, so its value does not depend
+ * on what they become. */
+static bool dtt_is_closed(Atom *atom) {
+    if (!atom || atom_has_vars(atom)) return false;
+    if (atom->kind == ATOM_SYMBOL) return !dtt_is_held_symbol(atom);
+    if (atom->kind != ATOM_EXPR) return true;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (!dtt_is_closed(atom->expr.elems[i])) return false;
+    return true;
+}
+
+static Atom *dtt_reduce_parts(Dtt *d, Atom *type) {
+    if (!dtt_is_reducible(type)) return type;
+    Atom *normal = NULL;
+    if (dtt_is_closed(type) &&
+        space_session_type_normal_form(d->space, d->arena, type, &normal) && normal)
+        return normal;
+    Atom **elems = NULL;
+    for (CettaExprIndex i = 0u; i < type->expr.len; i++) {
+        Atom *part = type->expr.elems[i];
+        Atom *next = dtt_reduce_parts(d, part);
+        if (next != part && !elems) {
+            elems = arena_alloc(d->arena, sizeof(Atom *) * type->expr.len);
+            if (!elems) return type;
+            memcpy(elems, type->expr.elems, sizeof(Atom *) * i);
+        }
+        if (elems) elems[i] = next;
+    }
+    return elems ? atom_expr(d->arena, elems, type->expr.len) : type;
+}
+
+/* The normal form of a type: each largest closed part of it is replaced by
+ * its result when evaluated in the space. A part with variables is left as
+ * written, because its value depends on what the variables become: with
+ * (= (F $x) (if (== $x True) Nat Bool)), (F $b) is not Bool, since (F True)
+ * is Nat. Only a deterministic evaluation gives a result: a part whose
+ * evaluation has no result, several results, only errors or exceeds the step
+ * budget is left as written, and its own parts are reduced in the same way. */
 static Atom *dtt_type_normal_form(Dtt *d, Atom *type) {
     if (!dtt_is_reducible(type) || g_dtt_converting ||
         !space_session_type_normal_form)
         return type;
     g_dtt_converting = true;
-    DttHeld held;
-    dtt_held_all(d->arena, &held, type);
-    Atom *normal = NULL;
-    bool ok = space_session_type_normal_form(
-        d->space, d->arena, dtt_hold(d->arena, &held, type), &normal);
-    Atom *result = ok && normal ? dtt_release(d->arena, &held, normal) : type;
-    dtt_held_free(&held);
+    Atom *result = dtt_reduce_parts(d, type);
     g_dtt_converting = false;
     return result;
 }
