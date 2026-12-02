@@ -1,6 +1,8 @@
 ; Arithmetic as Rust's Hyperon answers it: a float is printed in Rust's
 ; shortest form, an integer power is taken by repeated squaring, division
-; refuses a symbol, a float index is truncated, and a space is typed SpaceType.
+; refuses a non-number that the other arithmetic and comparisons leave as
+; written, a non-number index is refused, a float index is truncated, and a
+; space is typed SpaceType.
 !(+ 0.1 0.2)
 !(sqrt-math 2)
 !(* 1.0 1e300)
@@ -21,3 +23,7 @@
 !(collapse (unique-atom a))
 !(get-type get-type)
 !(get-type &self)
+!(collapse (/ 1 (car-atom ("s"))))
+!(collapse (+ 1 (car-atom ("s"))))
+!(collapse (< (car-atom (True)) 1))
+!(collapse (index-atom (a b c) (car-atom ("s"))))

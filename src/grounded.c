@@ -4435,7 +4435,9 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
         } else if (args[1]->kind != ATOM_GROUNDED || args[1]->ground.gkind != GV_INT) {
             if (grounded_current_language_is_petta())
                 return atom_petta_no_result(a);
-            if (args[1]->kind == ATOM_GROUNDED)
+            /* Rust's Hyperon refuses every index that is not a number alike. */
+            if (args[1]->kind == ATOM_GROUNDED &&
+                !eval_current_uses_rust_he_compat_semantics())
                 return grounded_bad_arg_type(a, head, args, nargs, 2,
                                              atom_symbol(a, "Number"), args[1]);
             /* Hyperon refuses an index that is no number, as it refuses a
@@ -4714,17 +4716,22 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
                 g_grounded_raised = true;
             return error;
         }
+        /* Rust's Hyperon leaves an arithmetic call on any non-number as it
+         * is. Its unrepaired division alone refuses one; HE-fixed's leaves
+         * it as the others do (#1144), and he-dtt follows HE-fixed. */
+        if (rust_compat) {
+            if (head_id == g_builtin_syms.op_div &&
+                !(space_session_he_dtt && space_session_he_dtt()))
+                return grounded_string_error(a, head, args, nargs,
+                                             "Divide expects two numbers: dividend and divisor");
+            return NULL;
+        }
         if (bad_arg->kind == ATOM_GROUNDED) {
             return grounded_bad_arg_type(a, head, args, nargs,
                                          !na_ok ? 1 : 2,
                                          atom_symbol(a, "Number"),
                                          bad_arg);
         }
-        /* Hyperon's division alone refuses a symbol or variable operand,
-         * where its other arithmetic leaves the call as it is. */
-        if (rust_compat && head_id == g_builtin_syms.op_div)
-            return grounded_string_error(a, head, args, nargs,
-                                         "Divide expects two numbers: dividend and divisor");
         return NULL; /* Symbol/variable args → return unchanged */
     }
     if (!na_ok || !nb_ok)

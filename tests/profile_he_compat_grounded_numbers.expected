@@ -18,3 +18,7 @@
 [((Error (unique-atom a) Atom is not an ExpressionAtom))]
 [(-> Atom %Undefined%)]
 [SpaceType]
+[((Error (/ 1 "s") Divide expects two numbers: dividend and divisor))]
+[((+ 1 "s"))]
+[((< True 1))]
+[((Error (index-atom (a b c) "s") index-atom expects two arguments: expression and atom))]

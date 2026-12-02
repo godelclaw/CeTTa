@@ -1,7 +1,8 @@
 ; Arithmetic as HE-fixed answers it: an integer is exact at any size, also
 ; where it is read or unified with an equal float, a float is printed in
 ; Rust's shortest form, an integer power is taken by repeated squaring,
-; division refuses a symbol, a float index is truncated, and a space is
+; an arithmetic call or comparison on a non-number stays as written, a
+; non-number index is refused, a float index is truncated, and a space is
 ; typed SpaceType. The dependent-types edition types get-type
 ; (-> Atom Atom).
 !(collapse (+ 9223372036854775807 1))
@@ -33,3 +34,7 @@
 !(collapse 340282366920938463463374607431768211456)
 !(collapse (unify 9223372036854775808 9223372036854775808.0 yes no))
 !(collapse (unify 9223372036854775809 9223372036854775808.0 yes no))
+!(collapse (/ 1 (car-atom ("s"))))
+!(collapse (+ 1 (car-atom ("s"))))
+!(collapse (< (car-atom (True)) 1))
+!(collapse (index-atom (a b c) (car-atom ("s"))))
