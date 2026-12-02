@@ -86,6 +86,12 @@ enum {
     CETTA_TCP_OPT_DIRECT   = 1u << 2
 };
 
+typedef enum {
+    CETTA_TCP_FAMILY_UNSPEC = 0,
+    CETTA_TCP_FAMILY_IPV4 = 1,
+    CETTA_TCP_FAMILY_IPV6 = 2
+} CettaTcpFamily;
+
 /* A raw TCP client connection, tcp://host:port, or one over TLS,
  * tls://host:port, through libcurl's connect-only mode, or a direct POSIX
  * getaddrinfo/socket/connect stream for plain tcp:// when CETTA_TCP_OPT_POSIX
@@ -96,6 +102,15 @@ enum {
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
                                   const char *ca_file, unsigned options, int wakeup_fd);
+/* Direct POSIX getaddrinfo/socket/connect stream from raw host/port without URL
+ * parsing.  host == NULL passes NULL to getaddrinfo(3) without AI_PASSIVE
+ * (matching CPython socket.create_connection((None, port))).  Empty "" and
+ * literal host bytes are passed verbatim. */
+CettaWsConnection *cetta_tcp_open_host_port(const char *host, uint16_t port,
+                                            CettaTcpFamily family,
+                                            uint32_t connect_timeout_ms,
+                                            size_t max_bytes, CettaTcpFraming framing,
+                                            unsigned options, int wakeup_fd);
 int cetta_tcp_take_handoff_fd(CettaWsConnection *connection);
 bool cetta_tcp_valid_posix_url(const char *url);
 CettaWsState cetta_ws_state(CettaWsConnection *connection, CettaWsClosed *closed);

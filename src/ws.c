@@ -97,6 +97,7 @@ struct CettaWsConnection {
     int handoff_fd;
     char *posix_host;
     char posix_port[8];
+    int posix_family;
     CettaTcpFraming framing;
     unsigned shut_requested;
     unsigned shut_done;
@@ -1239,7 +1240,7 @@ static void *tcp_posix_worker(void *argument) {
 
     struct addrinfo hints, *found = NULL;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = c->posix_family;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICSERV;
     errno = 0;
@@ -1483,6 +1484,7 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
         c->direct_handoff = use_direct;
         c->framing = framing;
         c->posix_host = host;
+        c->posix_family = AF_UNSPEC;
         snprintf(c->posix_port, sizeof(c->posix_port), "%s", port);
         c->connect_timeout_ms = connect_timeout_ms;
         if (!start_worker(c, tcp_posix_worker)) {
@@ -1519,6 +1521,44 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
     (void)connect_timeout_ms; (void)framing; (void)ca_file; (void)wakeup_fd;
     return NULL;
 #endif
+}
+
+CettaWsConnection *cetta_tcp_open_host_port(const char *host, uint16_t port,
+                                            CettaTcpFamily family,
+                                            uint32_t connect_timeout_ms,
+                                            size_t max_bytes, CettaTcpFraming framing,
+                                            unsigned options, int wakeup_fd) {
+    bool use_direct = (options & CETTA_TCP_OPT_DIRECT) != 0u;
+    if (max_bytes == 0u) return NULL;
+    if (use_direct && framing != CETTA_TCP_BYTES) return NULL;
+    int ai_family = AF_UNSPEC;
+    if (family == CETTA_TCP_FAMILY_IPV4) ai_family = AF_INET;
+    else if (family == CETTA_TCP_FAMILY_IPV6) ai_family = AF_INET6;
+    else if (family != CETTA_TCP_FAMILY_UNSPEC) return NULL;
+    char *host_copy = NULL;
+    if (host != NULL) {
+        host_copy = strdup(host);
+        if (!host_copy) return NULL;
+    }
+    CettaWsConnection *c = connection_new(max_bytes, wakeup_fd);
+    if (!c) {
+        free(host_copy);
+        return NULL;
+    }
+    c->raw = true;
+    c->no_proxy = true;
+    c->transport_posix = true;
+    c->direct_handoff = use_direct;
+    c->framing = framing;
+    c->posix_host = host_copy;
+    c->posix_family = ai_family;
+    snprintf(c->posix_port, sizeof(c->posix_port), "%u", (unsigned)port);
+    c->connect_timeout_ms = connect_timeout_ms;
+    if (!start_worker(c, tcp_posix_worker)) {
+        connection_free(c);
+        return NULL;
+    }
+    return c;
 }
 
 /* ------------------------------------------------------------------------
@@ -2772,6 +2812,15 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
 bool cetta_tcp_valid_posix_url(const char *url) {
     (void)url;
     return false;
+}
+CettaWsConnection *cetta_tcp_open_host_port(const char *host, uint16_t port,
+                                            CettaTcpFamily family,
+                                            uint32_t connect_timeout_ms,
+                                            size_t max_bytes, CettaTcpFraming framing,
+                                            unsigned options, int wakeup_fd) {
+    (void)host; (void)port; (void)family; (void)connect_timeout_ms;
+    (void)max_bytes; (void)framing; (void)options; (void)wakeup_fd;
+    return NULL;
 }
 int cetta_tcp_take_handoff_fd(CettaWsConnection *c) {
     (void)c;

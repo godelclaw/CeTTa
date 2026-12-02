@@ -109,6 +109,9 @@ typedef struct CettaIoRequest {
     bool ws_transport_posix;
     bool ws_transport_posix_direct;
     bool ws_direct_connected;
+    bool ws_connect_host_port;
+    bool ws_host_is_none;
+    CettaTcpFamily ws_tcp_family;
     CettaTcpFraming ws_tcp_framing;
     CettaTcpShutdownHow ws_shutdown_how;
     uint64_t ws_id, ws_position;
@@ -2194,6 +2197,94 @@ static bool io_tcp_connect_options(Atom *options, char **ca_file, bool *no_proxy
     return true;
 }
 
+static bool io_tcp_connect_host_options(Atom *options, bool *structured_errors,
+                                        bool *transport_posix_direct, CettaTcpFamily *family) {
+    bool seen_proxy = false, seen_error = false, seen_transport = false, seen_family = false;
+    if (!options || options->kind != ATOM_EXPR) return false;
+    for (size_t i = 0; i < options->expr.len; ++i) {
+        Atom *entry = options->expr.elems[i];
+        if (!entry || entry->kind != ATOM_EXPR || entry->expr.len != 2u) return false;
+        if (atom_is_symbol(entry->expr.elems[0], "proxy")) {
+            if (seen_proxy || !atom_is_symbol(entry->expr.elems[1], "none")) return false;
+            seen_proxy = true;
+        } else if (atom_is_symbol(entry->expr.elems[0], "error-detail")) {
+            if (seen_error || !atom_is_symbol(entry->expr.elems[1], "structured")) return false;
+            seen_error = true;
+            *structured_errors = true;
+        } else if (atom_is_symbol(entry->expr.elems[0], "transport")) {
+            if (seen_transport) return false;
+            if (atom_is_symbol(entry->expr.elems[1], "posix")) {
+                seen_transport = true;
+                *transport_posix_direct = false;
+            } else if (atom_is_symbol(entry->expr.elems[1], "posix-direct")) {
+                seen_transport = true;
+                *transport_posix_direct = true;
+            } else {
+                return false;
+            }
+        } else if (atom_is_symbol(entry->expr.elems[0], "family")) {
+            if (seen_family) return false;
+            if (atom_is_symbol(entry->expr.elems[1], "ipv4")) *family = CETTA_TCP_FAMILY_IPV4;
+            else if (atom_is_symbol(entry->expr.elems[1], "ipv6")) *family = CETTA_TCP_FAMILY_IPV6;
+            else if (atom_is_symbol(entry->expr.elems[1], "unspec")) *family = CETTA_TCP_FAMILY_UNSPEC;
+            else return false;
+            seen_family = true;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Raw host argument for tcp:connect-host: symbol `none` (C NULL for
+ * getaddrinfo without AI_PASSIVE), a NUL-free GV_STRING (including empty ""
+ * and arbitrary raw bytes), or a NUL-free dense rank-1 U8 byte vector. */
+static bool io_tcp_host_arg(Atom *arg, bool *is_none_out, char **host_out, bool *has_nul_out) {
+    *is_none_out = false;
+    *host_out = NULL;
+    *has_nul_out = false;
+    if (!arg) return false;
+    arg = atom_prime_held_payload(arg);
+    if (!arg) return false;
+    if (atom_is_symbol(arg, "none")) {
+        *is_none_out = true;
+        return true;
+    }
+    if (arg->kind == ATOM_GROUNDED && arg->ground.gkind == GV_STRING) {
+        size_t len = atom_string_len(arg);
+        if (len > 0u && memchr(arg->ground.sval, '\0', len)) {
+            *has_nul_out = true;
+            return false;
+        }
+        char *copy = malloc(len + 1u);
+        if (!copy) return false;
+        if (len) memcpy(copy, arg->ground.sval, len);
+        copy[len] = '\0';
+        *host_out = copy;
+        return true;
+    }
+    uint8_t *raw = NULL;
+    size_t raw_len = 0u;
+    if (io_bytes_arg(arg, &raw, &raw_len)) {
+        if (raw_len > 0u && memchr(raw, '\0', raw_len)) {
+            free(raw);
+            *has_nul_out = true;
+            return false;
+        }
+        char *copy = malloc(raw_len + 1u);
+        if (!copy) {
+            free(raw);
+            return false;
+        }
+        if (raw_len) memcpy(copy, raw, raw_len);
+        copy[raw_len] = '\0';
+        free(raw);
+        *host_out = copy;
+        return true;
+    }
+    return false;
+}
+
 #ifndef __EMSCRIPTEN__
 static bool io_direct_listen_options(Atom *options, bool *structured_errors,
                                      int *family, bool *reuse_addr) {
@@ -2550,6 +2641,7 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     uint8_t *bytes = NULL;
     size_t bytes_len = 0u;
     bool connect = atom_is_symbol(x[0], "tcp:connect");
+    bool connect_host = atom_is_symbol(x[0], "tcp:connect-host");
     bool listen_op = atom_is_symbol(x[0], "tcp:listen");
     bool accept_op = atom_is_symbol(x[0], "tcp:accept");
     bool stop_op = atom_is_symbol(x[0], "tcp:stop");
@@ -2838,11 +2930,72 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
         }
     }
 #else
-    if (listen_op || accept_op || stop_op || watch_op || receive_into_op || send_from_op) {
+    if (connect_host || listen_op || accept_op || stop_op || watch_op || receive_into_op || send_from_op) {
         snprintf(error, error_size, "direct raw TCP operations require a native host");
         return NULL;
     }
 #endif
+    if (connect_host) {
+        bool host_is_none = false, host_has_nul = false;
+        char *host_copy = NULL;
+        int64_t port = 0;
+        CettaTcpFamily host_family = CETTA_TCP_FAMILY_UNSPEC;
+        bool valid_framing = (n == 6 || n == 7) &&
+            (atom_is_symbol(x[5], "lines") || atom_is_symbol(x[5], "pieces") ||
+             atom_is_symbol(x[5], "frames-be32") || atom_is_symbol(x[5], "bytes"));
+        if ((n != 6 && n != 7) || !io_tcp_host_arg(x[1], &host_is_none, &host_copy, &host_has_nul)) {
+            free(host_copy);
+            if (host_has_nul)
+                snprintf(error, error_size, "tcp:connect-host host must not contain NUL bytes");
+            else
+                snprintf(error, error_size,
+                         "expected (tcp:connect-host none|host-string|host-bytes port connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes), "
+                         "optionally followed by ((error-detail structured) (proxy none) (transport posix|posix-direct) (family ipv4|ipv6|unspec))");
+            return NULL;
+        }
+        if (!io_nonnegative_int_arg(x[2], &port) || port > 65535 ||
+            !io_nonnegative_int_arg(x[3], &first) || first > (int64_t)UINT32_MAX ||
+            !io_nonnegative_int_arg(x[4], &second) || !second || !valid_framing ||
+            (n == 7 && !io_tcp_connect_host_options(x[6], &structured_errors,
+                                                    &transport_posix_direct, &host_family))) {
+            free(host_copy);
+            snprintf(error, error_size,
+                     "expected (tcp:connect-host none|host-string|host-bytes port connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes), "
+                     "optionally followed by ((error-detail structured) (proxy none) (transport posix|posix-direct) (family ipv4|ipv6|unspec))");
+            return NULL;
+        }
+        if (transport_posix_direct && !atom_is_symbol(x[5], "bytes")) {
+            free(host_copy);
+            snprintf(error, error_size, "transport posix-direct requires bytes framing");
+            return NULL;
+        }
+        framing = atom_is_symbol(x[5], "lines") ? CETTA_TCP_LINES
+                : atom_is_symbol(x[5], "frames-be32") ? CETTA_TCP_FRAMES_BE32
+                : atom_is_symbol(x[5], "bytes") ? CETTA_TCP_BYTES : CETTA_TCP_PIECES;
+        CettaIoRequest *req = calloc(1, sizeof(*req));
+        if (!req) {
+            free(host_copy);
+            snprintf(error, error_size, "TCP request allocation failed");
+            return NULL;
+        }
+        req->provider = IO_WS;
+        req->ws_tcp = true;
+        req->direct_accepted_fd = -1;
+        req->ws_operation = WS_CONNECT;
+        req->ws_connect_host_port = true;
+        req->ws_host_is_none = host_is_none;
+        req->url = host_copy;
+        req->ws_port = (unsigned)port;
+        req->ws_tcp_family = host_family;
+        req->ws_no_proxy = true;
+        req->ws_structured_errors = structured_errors;
+        req->ws_transport_posix = true;
+        req->ws_transport_posix_direct = transport_posix_direct;
+        req->timeout_ms = first;
+        req->max_bytes = (size_t)second;
+        req->ws_tcp_framing = framing;
+        return req;
+    }
     if (connect) {
         const char *url = n == 5 || n == 6 ? io_text_arg(x[1]) : NULL;
         bool valid_framing = n >= 5 && (atom_is_symbol(x[4], "lines") || atom_is_symbol(x[4], "pieces") ||
@@ -3453,7 +3606,8 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
          atom_is_symbol(input->expr.elems[0], "ws:stop"))) {
         request = io_parse_ws(runtime, input, error, sizeof(error));
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
-        (atom_is_symbol(input->expr.elems[0], "tcp:connect") || atom_is_symbol(input->expr.elems[0], "tcp:receive") ||
+        (atom_is_symbol(input->expr.elems[0], "tcp:connect") || atom_is_symbol(input->expr.elems[0], "tcp:connect-host") ||
+         atom_is_symbol(input->expr.elems[0], "tcp:receive") ||
          atom_is_symbol(input->expr.elems[0], "tcp:receive-into") || atom_is_symbol(input->expr.elems[0], "tcp:send-from") ||
          atom_is_symbol(input->expr.elems[0], "tcp:send") || atom_is_symbol(input->expr.elems[0], "tcp:shutdown") ||
          atom_is_symbol(input->expr.elems[0], "tcp:close") || atom_is_symbol(input->expr.elems[0], "tcp:listen") ||
@@ -3590,9 +3744,17 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
                 unsigned tcp_opts = (request->ws_no_proxy ? CETTA_TCP_OPT_NO_PROXY : 0u) |
                                     (request->ws_transport_posix ? CETTA_TCP_OPT_POSIX : 0u) |
                                     (request->ws_transport_posix_direct ? CETTA_TCP_OPT_DIRECT : 0u);
-                connection = cetta_tcp_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
-                                            request->ws_tcp_framing, request->ca_file, tcp_opts,
-                                            runtime->wakeup[1]);
+                if (request->ws_connect_host_port) {
+                    connection = cetta_tcp_open_host_port(
+                        request->ws_host_is_none ? NULL : request->url,
+                        (uint16_t)request->ws_port, request->ws_tcp_family,
+                        (uint32_t)request->timeout_ms, request->max_bytes,
+                        request->ws_tcp_framing, tcp_opts, runtime->wakeup[1]);
+                } else {
+                    connection = cetta_tcp_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
+                                                request->ws_tcp_framing, request->ca_file, tcp_opts,
+                                                runtime->wakeup[1]);
+                }
             } else {
                 size_t header_count = 0u;
                 for (CettaIoHeader *h = request->headers; h; h = h->next) header_count++;

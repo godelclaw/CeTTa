@@ -219,6 +219,16 @@
 ; thread or userspace queues (each option at most once, in any order;
 ; (transport posix|posix-direct) refuses tls://, unix://, and ca-file).
 ;
+; Raw host/port POSIX TCP client connect (no URL parsing):
+; (tcp:connect-host none|host-string|host-bytes port connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes
+;   [((error-detail structured) (proxy none) (transport posix|posix-direct) (family ipv4|ipv6|unspec))])
+; resolves host/port directly via POSIX getaddrinfo(3) without AI_PASSIVE
+; (host none passes NULL to resolve local loopback addresses; empty "" and
+; literal host strings or rank-1 U8 byte vectors are passed verbatim without
+; URL parsing; embedded NUL bytes are refused), connects sequentially with
+; per-address connect-timeout-ms, defaults to (transport posix), and completes
+; (tcp:connected CONN) or (tcp:failed CONN CODE TEXT [(tcp:os-error ...)|(tcp:gai-error ...)]).
+;
 ; Direct owned raw TCP listeners, kernel partial I/O, and readiness watch:
 ; (tcp:listen host port backlog [((error-detail structured) (family ipv4|ipv6|unspec) (reuse-addr true|false))])
 ; binds and listens immediately (host "" uses wildcard AI_PASSIVE; port 0 picks
