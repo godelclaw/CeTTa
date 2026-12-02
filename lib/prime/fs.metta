@@ -426,3 +426,41 @@
    (function (chain (eval (__cetta_lib_fs_glob $pattern $recursive $include-hidden)) $result (return $result)){$result}))
 (= (fs:glob $pattern $recursive $include-hidden $root-dir)
    (function (chain (eval (__cetta_lib_fs_glob $pattern $recursive $include-hidden $root-dir)) $result (return $result)){$result}))
+
+; Pure POSIX UTF-8 surrogateescape path codec (matching CPython 3.12
+; os.fsencode / os.fsdecode on UTF-8 POSIX locales). Embedded NUL is accepted
+; as ordinary data; syscall NUL refusal stays at each OS operation boundary.
+;
+; (fs:os-encode TEXT-OR-U8-BYTES) encodes surrogatepass UTF-8 Python text into
+; raw POSIX bytes (or passes a dense rank-1 U8 byte tensor through unchanged):
+;   - (fs:encoded RAW-BYTES-STRING) on success,
+;   - (fs:unicode-encode-error START END CODEPOINT "surrogates not allowed")
+;     when TEXT contains a non-PEP-383 surrogate (U+D800..U+DC7F or
+;     U+DD00..U+DFFF), with CPython's exact codepoint run span [START, END),
+;   - (fs:failed fs:invalid-utf8 os-encode "" BYTE-OFFSET
+;       (fs:progress CP-OFFSET known-position) "malformed surrogatepass UTF-8")
+;     when a string input is not valid surrogatepass UTF-8, or
+;   - (fs:failed fs:invalid-argument|fs:capacity os-encode ...) on bad type/overflow.
+;
+; (fs:os-decode RAW-BYTES-OR-U8-BYTES) decodes raw POSIX bytes (string or dense
+; rank-1 U8 byte tensor) via UTF-8 surrogateescape (PEP 383 1-byte-at-a-time
+; mapping of ill-formed bytes 0x80..0xFF to U+DC80..U+DCFF in surrogatepass UTF-8):
+;   - (fs:decoded TEXT-STRING) on success, or
+;   - (fs:failed fs:invalid-argument|fs:capacity os-decode ...) on bad type/overflow.
+(: __cetta_lib_fs_os_encode (-> Atom Atom))
+(: __cetta_lib_fs_os_decode (-> Atom Atom))
+(: fs:os-encode (-> %Undefined% Atom))
+(: fs:os-decode (-> %Undefined% Atom))
+(= (fs:os-encode $value)
+   (function (chain (eval (__cetta_lib_fs_os_encode $value)) $result (return $result)){$result}))
+(= (fs:os-decode $value)
+   (function (chain (eval (__cetta_lib_fs_os_decode $value)) $result (return $result)){$result}))
+
+; Raw single-directory mkdir(2) syscall without pathlib spelling normalization
+; or parent/exist-ok handling, matching POSIX os.mkdir(path, mode). MODE is an
+; integer in 0..07777 (narrowed by the process umask). Returns () on success or
+; structured (fs:failed ...) carrying the exact kernel errno and raw path.
+(: __cetta_lib_fs_make_directory (-> Atom Atom Atom))
+(: fs:make-directory (-> %Undefined% %Undefined% Atom))
+(= (fs:make-directory $path $mode)
+   (function (chain (eval (__cetta_lib_fs_make_directory $path $mode)) $result (return $result)){$result}))

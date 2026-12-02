@@ -3,6 +3,7 @@
 #include "library.h"
 #include "eval.h"
 #include "native_sha256.h"
+#include "tensor.h"
 #include "utf8.h"
 #include <dirent.h>
 #include <errno.h>
@@ -1743,6 +1744,296 @@ static Atom *fs_glob(Arena *arena, Atom **args, uint32_t nargs) {
     return atom_expr2(arena, atom_symbol(arena, "fs:glob-matches"), list);
 }
 
+/* ── Pure POSIX UTF-8 surrogateescape codec (PEP 383) ─────────────────────── */
+
+CettaFsCodecStatus cetta_fs_os_encode(const char *in, size_t in_len,
+                                      char **out_buf, size_t *out_len,
+                                      CettaFsCodecError *err_out) {
+    if (!out_buf || !out_len) return CETTA_FS_CODEC_NOMEM;
+    *out_buf = NULL;
+    *out_len = 0u;
+    if (err_out) memset(err_out, 0, sizeof(*err_out));
+    if (in_len > 0u && !in) return CETTA_FS_CODEC_INVALID_UTF8;
+
+    const uint8_t *bytes = (const uint8_t *)in;
+    size_t pos = 0u;
+    size_t cp_index = 0u;
+    size_t out_size = 0u;
+    bool have_bad_surr = false;
+    bool in_bad_run = false;
+    CettaFsCodecError first_surr = {0};
+
+    /* Pass 1: validate surrogatepass UTF-8 across the full input, capture the
+     * exact CPython 3.12 surrogateescape_handler [start, end) codepoint run for
+     * the first rejected surrogate, and compute exact output byte length. */
+    while (pos < in_len) {
+        uint32_t cp = 0u, w = 0u;
+        if (!cetta_utf8_decode_surrogatepass(bytes, in_len, pos, &cp, &w)) {
+            if (err_out) {
+                err_out->byte_offset = pos;
+                err_out->cp_start = cp_index;
+                err_out->cp_end = cp_index;
+                err_out->codepoint = (uint32_t)bytes[pos];
+            }
+            return CETTA_FS_CODEC_INVALID_UTF8;
+        }
+        bool is_surr = (cp >= 0xD800u && cp <= 0xDFFFu);
+        if (is_surr) {
+            if (in_bad_run) {
+                first_surr.cp_end = cp_index + 1u;
+            } else if (cp < 0xDC80u || cp > 0xDCFFu) {
+                if (!have_bad_surr) {
+                    have_bad_surr = true;
+                    in_bad_run = true;
+                    first_surr.byte_offset = pos;
+                    first_surr.cp_start = cp_index;
+                    first_surr.cp_end = cp_index + 1u;
+                    first_surr.codepoint = cp;
+                }
+            } else {
+                out_size += 1u;
+            }
+        } else {
+            in_bad_run = false;
+            out_size += (size_t)w;
+        }
+        pos += (size_t)w;
+        cp_index++;
+    }
+
+    if (have_bad_surr) {
+        if (err_out) *err_out = first_surr;
+        return CETTA_FS_CODEC_SURROGATE_ERROR;
+    }
+    if (out_size > (size_t)CETTA_STRING_BYTES_MAX)
+        return CETTA_FS_CODEC_OVERFLOW;
+
+    char *buf = malloc(out_size + 1u);
+    if (!buf) return CETTA_FS_CODEC_NOMEM;
+
+    /* Pass 2: emit raw POSIX bytes (valid UTF-8 verbatim; U+DC80..U+DCFF -> 1 byte). */
+    size_t dst = 0u;
+    pos = 0u;
+    while (pos < in_len) {
+        uint32_t cp = 0u, w = 0u;
+        (void)cetta_utf8_decode_surrogatepass(bytes, in_len, pos, &cp, &w);
+        if (cp >= 0xDC80u && cp <= 0xDCFFu) {
+            buf[dst++] = (char)(uint8_t)(cp - 0xDC00u);
+        } else {
+            memcpy(buf + dst, in + pos, (size_t)w);
+            dst += (size_t)w;
+        }
+        pos += (size_t)w;
+    }
+    buf[dst] = '\0';
+    *out_buf = buf;
+    *out_len = dst;
+    return CETTA_FS_CODEC_OK;
+}
+
+CettaFsCodecStatus cetta_fs_os_decode(const char *in, size_t in_len,
+                                      char **out_buf, size_t *out_len) {
+    if (!out_buf || !out_len) return CETTA_FS_CODEC_NOMEM;
+    *out_buf = NULL;
+    *out_len = 0u;
+    if (in_len > 0u && !in) return CETTA_FS_CODEC_INVALID_UTF8;
+
+    const uint8_t *bytes = (const uint8_t *)in;
+    size_t pos = 0u;
+    size_t out_size = 0u;
+
+    /* Pass 1: exact output length in surrogatepass UTF-8 (strict UTF-8 verbatim;
+     * each ill-formed byte b in 0x80..0xFF maps 1-by-1 to 3-byte U+DC00+b). */
+    while (pos < in_len) {
+        uint32_t scalar = 0u, w = 0u;
+        size_t add;
+        if (cetta_utf8_decode_one(bytes, in_len, pos, &scalar, &w)) {
+            add = (size_t)w;
+            pos += (size_t)w;
+        } else {
+            add = 3u;
+            pos += 1u;
+        }
+        if (out_size > (size_t)CETTA_STRING_BYTES_MAX - add)
+            return CETTA_FS_CODEC_OVERFLOW;
+        out_size += add;
+    }
+
+    char *buf = malloc(out_size + 1u);
+    if (!buf) return CETTA_FS_CODEC_NOMEM;
+
+    /* Pass 2: emit surrogatepass UTF-8. */
+    size_t dst = 0u;
+    pos = 0u;
+    while (pos < in_len) {
+        uint32_t scalar = 0u, w = 0u;
+        if (cetta_utf8_decode_one(bytes, in_len, pos, &scalar, &w)) {
+            memcpy(buf + dst, in + pos, (size_t)w);
+            dst += (size_t)w;
+            pos += (size_t)w;
+        } else {
+            uint8_t enc[4];
+            size_t n = cetta_utf8_encode(0xDC00u + (uint32_t)bytes[pos], enc);
+            memcpy(buf + dst, enc, n);
+            dst += n;
+            pos += 1u;
+        }
+    }
+    buf[dst] = '\0';
+    *out_buf = buf;
+    *out_len = dst;
+    return CETTA_FS_CODEC_OK;
+}
+
+/* Extract raw bytes from a dense rank-1 U8 CettaTensor.
+ * Returns 1 on success, 0 if arg is not such a tensor, or -errno on overflow/OOM. */
+static int fs_codec_tensor_u8(Atom *arg, uint8_t **out, size_t *out_len) {
+    CettaTensor *tensor = arg ? cetta_tensor_from_atom(arg) : NULL;
+    if (!tensor || cetta_tensor_dtype(tensor) != CETTA_TENSOR_U8 ||
+        cetta_tensor_rank(tensor) != 1u ||
+        cetta_tensor_stored(tensor) != cetta_tensor_count(tensor))
+        return 0;
+    size_t size = cetta_tensor_count(tensor);
+    if (size > (size_t)CETTA_STRING_BYTES_MAX)
+        return -EOVERFLOW;
+    uint8_t *buf = size ? malloc(size) : NULL;
+    if (size && !buf) return -ENOMEM;
+    CettaTensorStatus status = size ? cetta_tensor_copy_values(tensor, buf, size) : CETTA_TENSOR_OK;
+    if (status == CETTA_TENSOR_ENCODING) {
+        for (size_t i = 0u; i < size; ++i) {
+            bool present = false;
+            CettaTensorScalar value;
+            status = cetta_tensor_get(tensor, i, &present, &value);
+            if (status != CETTA_TENSOR_OK || !present) {
+                status = CETTA_TENSOR_VALUE;
+                break;
+            }
+            buf[i] = value.u8;
+        }
+    }
+    if (status != CETTA_TENSOR_OK) {
+        free(buf);
+        return 0;
+    }
+    *out = buf;
+    *out_len = size;
+    return 1;
+}
+
+static Atom *fs_os_encode_op(Arena *arena, Atom **args, uint32_t nargs) {
+    if (nargs != 1u || !args[0])
+        return failed(arena, "fs:invalid-argument", "os-encode", "", 0, 0u, true,
+                      "expected (fs:os-encode text-or-u8-bytes)");
+    Atom *arg = atom_prime_held_payload(args[0]);
+    if (!arg)
+        return failed(arena, "fs:invalid-argument", "os-encode", "", 0, 0u, true,
+                      "expected a surrogatepass UTF-8 string or dense rank-1 U8 byte tensor");
+    if (arg->kind == ATOM_GROUNDED && arg->ground.gkind == GV_STRING) {
+        const char *text = arg->ground.sval;
+        size_t len = atom_string_len(arg);
+        char *encoded = NULL;
+        size_t encoded_len = 0u;
+        CettaFsCodecError err = {0};
+        CettaFsCodecStatus st = cetta_fs_os_encode(text, len, &encoded, &encoded_len, &err);
+        if (st == CETTA_FS_CODEC_OK) {
+            Atom *res = atom_expr2(arena, atom_symbol(arena, "fs:encoded"),
+                                   atom_string_n(arena, encoded ? encoded : "", encoded_len));
+            free(encoded);
+            return res;
+        }
+        if (st == CETTA_FS_CODEC_SURROGATE_ERROR) {
+            return atom_expr(arena, (Atom *[]){
+                atom_symbol(arena, "fs:unicode-encode-error"),
+                atom_int(arena, (int64_t)err.cp_start),
+                atom_int(arena, (int64_t)err.cp_end),
+                atom_int(arena, (int64_t)err.codepoint),
+                atom_string(arena, "surrogates not allowed")
+            }, 5u);
+        }
+        if (st == CETTA_FS_CODEC_INVALID_UTF8) {
+            return failed(arena, "fs:invalid-utf8", "os-encode", "",
+                          (int)err.byte_offset, (uint64_t)err.cp_start, true,
+                          "malformed surrogatepass UTF-8");
+        }
+        return os_failed(arena, "os-encode", "",
+                         st == CETTA_FS_CODEC_OVERFLOW ? EOVERFLOW : ENOMEM, 0u, true);
+    }
+    uint8_t *raw = NULL;
+    size_t raw_len = 0u;
+    int trc = fs_codec_tensor_u8(arg, &raw, &raw_len);
+    if (trc == 1) {
+        Atom *res = atom_expr2(arena, atom_symbol(arena, "fs:encoded"),
+                               atom_string_n(arena, raw ? (const char *)raw : "", raw_len));
+        free(raw);
+        return res;
+    }
+    if (trc < 0)
+        return os_failed(arena, "os-encode", "", -trc, 0u, true);
+    return failed(arena, "fs:invalid-argument", "os-encode", "", 0, 0u, true,
+                  "expected a surrogatepass UTF-8 string or dense rank-1 U8 byte tensor");
+}
+
+static Atom *fs_os_decode_op(Arena *arena, Atom **args, uint32_t nargs) {
+    if (nargs != 1u || !args[0])
+        return failed(arena, "fs:invalid-argument", "os-decode", "", 0, 0u, true,
+                      "expected (fs:os-decode raw-bytes-or-u8-bytes)");
+    Atom *arg = atom_prime_held_payload(args[0]);
+    if (!arg)
+        return failed(arena, "fs:invalid-argument", "os-decode", "", 0, 0u, true,
+                      "expected a raw byte string or dense rank-1 U8 byte tensor");
+    const char *src = NULL;
+    size_t src_len = 0u;
+    uint8_t *owned = NULL;
+    if (arg->kind == ATOM_GROUNDED && arg->ground.gkind == GV_STRING) {
+        src = arg->ground.sval;
+        src_len = atom_string_len(arg);
+    } else {
+        int trc = fs_codec_tensor_u8(arg, &owned, &src_len);
+        if (trc == 1) {
+            src = owned ? (const char *)owned : "";
+        } else if (trc < 0) {
+            return os_failed(arena, "os-decode", "", -trc, 0u, true);
+        } else {
+            return failed(arena, "fs:invalid-argument", "os-decode", "", 0, 0u, true,
+                          "expected a raw byte string or dense rank-1 U8 byte tensor");
+        }
+    }
+    char *decoded = NULL;
+    size_t decoded_len = 0u;
+    CettaFsCodecStatus st = cetta_fs_os_decode(src, src_len, &decoded, &decoded_len);
+    free(owned);
+    if (st == CETTA_FS_CODEC_OK) {
+        Atom *res = atom_expr2(arena, atom_symbol(arena, "fs:decoded"),
+                               atom_string_n(arena, decoded ? decoded : "", decoded_len));
+        free(decoded);
+        return res;
+    }
+    return os_failed(arena, "os-decode", "",
+                     st == CETTA_FS_CODEC_OVERFLOW ? EOVERFLOW : ENOMEM, 0u, true);
+}
+
+/* Raw single-directory mkdir(2) syscall without pathlib spelling normalization
+ * or parent/exist_ok handling, matching POSIX os.mkdir(path, mode). */
+static Atom *fs_make_directory_op(Arena *arena, Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "make-directory", "", 0, 0u, true,
+                      "expected (fs:make-directory path mode)");
+    const char *path = path_arg(atom_prime_held_payload(args[0]));
+    mode_t mode = 0;
+    if (!path || !mode_arg(atom_prime_held_payload(args[1]), &mode))
+        return failed(arena, "fs:invalid-argument", "make-directory",
+                      path ? path : "", 0, 0u, true,
+                      "expected a NUL-free path and mode integer 0..07777");
+    int status;
+    do status = mkdir(path, mode);
+    while (status < 0 && errno == EINTR && !eval_native_interrupted());
+    if (status < 0) {
+        if (errno == EINTR && eval_native_interrupted()) return NULL;
+        return os_failed(arena, "make-directory", path, errno, 0u, true);
+    }
+    return atom_unit(arena);
+}
+
 bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
                    Atom **args, uint32_t nargs, CettaCallOutcome *out) {
     if (!head || head->kind != ATOM_SYMBOL) return false;
@@ -1773,12 +2064,18 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         bool abi = atom_is_symbol(head, "__cetta_lib_fs_landlock_abi");
         bool apply = atom_is_symbol(head, "__cetta_lib_fs_landlock_apply");
         bool glob_op = atom_is_symbol(head, "__cetta_lib_fs_glob");
-        if (!abi && !apply && !glob_op) return false;
+        bool os_encode_op = atom_is_symbol(head, "__cetta_lib_fs_os_encode");
+        bool os_decode_op = atom_is_symbol(head, "__cetta_lib_fs_os_decode");
+        bool make_dir_op = atom_is_symbol(head, "__cetta_lib_fs_make_directory");
+        if (!abi && !apply && !glob_op && !os_encode_op && !os_decode_op && !make_dir_op) return false;
         if (eval_native_interrupted()) {
             *out = cetta_call_interrupted();
             return true;
         }
         Atom *result = glob_op ? fs_glob(arena, args, nargs) :
+            os_encode_op ? fs_os_encode_op(arena, args, nargs) :
+            os_decode_op ? fs_os_decode_op(arena, args, nargs) :
+            make_dir_op ? fs_make_directory_op(arena, args, nargs) :
             abi && nargs == 1u ? landlock_abi(arena) :
             apply && nargs == 2u ? landlock_apply(arena, args[0], args[1]) :
             os_failed(arena, "landlock-arguments", "", EINVAL, 0, true);
