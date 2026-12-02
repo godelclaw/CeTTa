@@ -36905,7 +36905,17 @@ test-he-type-policy: $(BIN) test-he-source-demand-discriminator \
 		| diff -u tests/he/library_declarations_v1.expected -; \
 	echo 'PASS: HE type demand, interpreter wildcards, the library module and its declarations, and module imports match upstream HE'
 
-test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards test-he-outcome-list-contracts test-he-nik-typed-applicability-pruning test-eval-in-space-profiles test-he-guarded-equation-plan
+.PHONY: test-he-type-conversion
+test-he-type-conversion: $(BIN) tests/he/type_conversion_v1.metta tests/he/type_conversion_v1.expected
+	@set -euo pipefail; \
+	for canonical in 0 1; do \
+		CETTA_HE_CANONICAL_EXECUTION=$$canonical \
+			$(CETTA_BIN_INVOKE) --lang he --profile he tests/he/type_conversion_v1.metta \
+			| diff -u tests/he/type_conversion_v1.expected -; \
+	done; \
+	echo 'PASS: plain HE compares types up to bounded, pure conversion'
+
+test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards test-he-outcome-list-contracts test-he-nik-typed-applicability-pruning test-eval-in-space-profiles test-he-guarded-equation-plan test-he-type-conversion
 	@pass=0; fail=0; \
 	files=($(HE_CONTRACT_GENERATED_DIR)/*.metta); \
 	if [ ! -e "$${files[0]}" ]; then \

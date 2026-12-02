@@ -20811,10 +20811,21 @@ static void he_check_arguments(HeApplication *app, CettaExprLen index,
             continue;
         Bindings next;
         bindings_init(&next);
-        if (bindings_copy(&next, bindings) &&
-            match_types(actual->items[i].type, wanted, &next, app->arena)) {
-            matched = true;
-            he_check_arguments(app, index + 1u, &next);
+        if (bindings_copy(&next, bindings)) {
+            Atom *given = actual->items[i].type;
+            Atom *formal = wanted;
+            bool fits = match_types(given, formal, &next, app->arena);
+            if (!fits && space_he_convert_types(
+                    app->space, app->arena, &given, &formal, bindings)) {
+                bindings_free(&next);
+                bindings_init(&next);
+                fits = bindings_copy(&next, bindings) &&
+                    match_types(given, formal, &next, app->arena);
+            }
+            if (fits) {
+                matched = true;
+                he_check_arguments(app, index + 1u, &next);
+            }
         }
         bindings_free(&next);
     }

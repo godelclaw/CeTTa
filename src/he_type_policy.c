@@ -883,8 +883,16 @@ static bool apply_bind_domain(const HeTypeApplicationServices *services,
 static bool apply_refine(const HeTypeApplicationServices *services,
                           Atom *actual, Atom *expected, BindingsBuilder *builder,
                           Arena *arena) {
-    return services->refine ? services->refine(actual, expected, builder, arena)
-        : he_type_refine_builder(actual, expected, builder, arena);
+    bool (*refine)(Atom *, Atom *, BindingsBuilder *, Arena *) =
+        services->refine ? services->refine : he_type_refine_builder;
+    if (!services->convert)
+        return refine(actual, expected, builder, arena);
+    uint32_t mark = bindings_builder_save(builder);
+    if (refine(actual, expected, builder, arena)) return true;
+    bindings_builder_rollback(builder, mark);
+    return services->convert(services->context, &actual, &expected,
+                             bindings_builder_bindings(builder)) &&
+        refine(actual, expected, builder, arena);
 }
 
 static Atom *argument_error(Arena *arena, Atom *expression, CettaExprIndex index,

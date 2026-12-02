@@ -158,6 +158,9 @@ typedef struct {
     /* NULL uses HE interpreter refinement. Non-HE clients of the shared
      * applicability mechanism supply their own relation explicitly. */
     bool (*refine)(Atom *actual, Atom *expected, BindingsBuilder *, Arena *);
+    /* Optional normal forms for a retry after syntactic refinement fails. */
+    bool (*convert)(void *context, Atom **actual, Atom **expected,
+                    const Bindings *bindings);
     /* The remaining services are optional; NULL keeps HE's reading. They
      * serve a client whose telescope and type equality are richer. */
     /* Reads one domain. A binder that is not a variable is a name: it is

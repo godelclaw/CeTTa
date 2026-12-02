@@ -13,6 +13,9 @@ Unversioned language names retain their existing defaults.
                  dependent-types edition: the repaired release with
                  dependent typing), and he-compat, deprecated (Rust's
                  release behavior where he differs).
+                 In he, a failed type match retries after bounded, pure
+                 evaluation of both types with their variables held fixed.
+                 A type reduces only when evaluation has one valid result.
   petta          Corrected stable PeTTa; extended remains an explicit profile.
                  petta@stable-fixed names this same current contract. The
                  historical 1.0.6 endpoint is no longer registered. Imports

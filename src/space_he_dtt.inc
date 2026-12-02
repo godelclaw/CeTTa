@@ -2363,3 +2363,25 @@ Atom *space_he_dtt_normal_form(Space *s, Arena *a, Atom *type) {
     dtt_query_end();
     return normal;
 }
+
+bool space_he_convert_types(Space *s, Arena *a, Atom **left, Atom **right,
+                            const Bindings *bindings) {
+    if (!space_session_he_type_conversion ||
+        !space_session_he_type_conversion() || g_dtt_converting ||
+        !*left || !*right ||
+        (!dtt_is_reducible(*left) && (*left)->kind != ATOM_VAR &&
+         !dtt_is_reducible(*right) && (*right)->kind != ATOM_VAR))
+        return false;
+    Atom *l = bindings ? bindings_apply_if_vars(bindings, a, *left) : *left;
+    Atom *r = bindings ? bindings_apply_if_vars(bindings, a, *right) : *right;
+    if (!l || !r) return false;
+    dtt_query_begin();
+    Dtt d = {.space = s, .arena = a, .budget = NULL};
+    l = dtt_type_normal_form(&d, l);
+    r = dtt_type_normal_form(&d, r);
+    dtt_query_end();
+    if (atom_eq(l, *left) && atom_eq(r, *right)) return false;
+    *left = l;
+    *right = r;
+    return true;
+}

@@ -556,8 +556,12 @@ bool space_session_curried_arrows(void) __attribute__((weak));
  * form: false when the type has no unique result. Weak: without the
  * evaluator, HE is not dependently typed. */
 bool space_session_he_dtt(void) __attribute__((weak));
+bool space_session_he_type_conversion(void) __attribute__((weak));
 bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
                                     Atom **normal) __attribute__((weak));
+/* Prepare normal forms for a retry of the same type comparison. */
+bool space_he_convert_types(Space *s, Arena *a, Atom **left, Atom **right,
+                            const Bindings *bindings);
 
 /* HE's dependent typing (space_he_dtt.inc). */
 struct CettaTypeInferenceBudget;

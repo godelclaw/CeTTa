@@ -4191,6 +4191,12 @@ bool space_session_he_dtt(void) {
     return session && session->language_id == CETTA_LANGUAGE_HE;
 }
 
+bool space_session_he_type_conversion(void) {
+    const CettaEvalSession *session = active_eval_session();
+    return session && session->language_id == CETTA_LANGUAGE_HE &&
+        session->profile == cetta_profile_he_formal();
+}
+
 /* The interpreter steps a type may take to reach its normal form. */
 #define HE_DTT_CONVERSION_FUEL 100000
 
@@ -4203,7 +4209,11 @@ bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
     (void)space_he_dtt_conversion_take_blocked();
     EvalOutcome outcome;
     eval_outcome_init(&outcome);
+    /* Plain HE's caller can have borrowed types and a binding trail. */
+    bool borrowed_types = space_session_he_type_conversion();
+    if (borrowed_types) eval_gc_external_owner_enter();
     metta_eval_outcome(s, a, NULL, type, HE_DTT_CONVERSION_FUEL, &outcome);
+    if (borrowed_types) eval_gc_external_owner_leave();
     bool blocked = space_he_dtt_conversion_take_blocked();
     Atom *unique = NULL;
     bool single = outcome.results.len == 1u;
@@ -31579,7 +31589,16 @@ static bool type_cast_outcomes(Space *s, Arena *a, Atom *atom,
             eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
             return true;
         }
-        if (eval_type_refine(types[i], expectedType, &mb, a) ||
+        Atom *actual = types[i];
+        Atom *expected = expectedType;
+        bool fits = eval_type_refine(actual, expected, &mb, a);
+        if (!fits && space_he_convert_types(s, a, &actual, &expected, prefix)) {
+            bindings_free(&mb);
+            bindings_init(&mb);
+            fits = (!prefix || bindings_copy(&mb, prefix)) &&
+                eval_type_refine(actual, expected, &mb, a);
+        }
+        if (fits ||
             (eval_current_language_id() == CETTA_LANGUAGE_PRIME &&
              prime_runtime_type_fits(s, a, types[i], expectedType))) {
             outcome_set_add(outcomes, atom, &mb);
@@ -32648,6 +32667,13 @@ static bool prime_type_eval_equivalent(void *context, Atom *actual, Atom *expect
                                    actual, expected);
 }
 
+static bool he_type_eval_convert(void *context, Atom **actual, Atom **expected,
+                                 const Bindings *bindings) {
+    HeTypeEvalApplication *application = context;
+    return space_he_convert_types(application->space, application->arena,
+                                  actual, expected, bindings);
+}
+
 static bool he_type_eval_accepted(void *context, Atom *codomain,
                                  const Bindings *refinement) {
     HeTypeEvalApplication *application = context;
@@ -32729,6 +32755,7 @@ static bool check_function_applicable(
             ? (he_curried_arrows_enabled() ? he_curried_refine
                : space_session_he_dtt() ? he_dtt_refine : NULL)
             : match_types_builder,
+        .convert = space_session_he_type_conversion() ? he_type_eval_convert : NULL,
         .domain = dependent ? dependent_type_eval_domain : NULL,
         .instantiate = dependent ? dependent_type_eval_instantiate : NULL,
         .takes_source = language == CETTA_LANGUAGE_PRIME
