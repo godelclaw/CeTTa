@@ -49,6 +49,7 @@ typedef struct WsText {
     uint64_t position;
     uint64_t deadline_ms;
     bool cancelled;
+    bool is_ping;
     WsSendOutcome *outcome;
 } WsText;
 
@@ -433,14 +434,15 @@ static void *client_worker(void *argument) {
             pthread_mutex_unlock(&c->lock);
             if (frame) {
                 size_t sent = 0;
-                code = curl_ws_send(easy, frame->bytes + offset, frame->length - offset, &sent, 0, CURLWS_TEXT);
+                unsigned int ws_flags = frame->is_ping ? CURLWS_PING : CURLWS_TEXT;
+                code = curl_ws_send(easy, frame->bytes + offset, frame->length - offset, &sent, 0, ws_flags);
                 if (code == CURLE_AGAIN) { want_write = true; break; }
                 if (code != CURLE_OK) {
                     finish(c, 1006, "", 0, code, curl_easy_strerror(code));
                     goto done;
                 }
                 offset += sent;
-                if (offset < frame->length) continue;
+                if (!frame->is_ping && offset < frame->length) continue;
                 pthread_mutex_lock(&c->lock);
                 c->outbox = frame->next;
                 if (!c->outbox) c->outbox_tail = NULL;
@@ -1401,7 +1403,7 @@ static void gate_drop(WsGate *gate, bool connection) {
     }
 }
 
-typedef enum { WIRE_NONE, WIRE_TEXT, WIRE_PONG, WIRE_PING, WIRE_CLOSE } WsWireKind;
+typedef enum { WIRE_NONE, WIRE_TEXT, WIRE_PONG, WIRE_PING, WIRE_QUEUED_PING, WIRE_CLOSE } WsWireKind;
 
 /* The frame being written: its header, then its payload, which is a queued
  * text's bytes or a control payload copied here.  Server frames are not
@@ -1881,7 +1883,9 @@ static void server_serve(CettaWsConnection *c, WsServer *s) {
                     wire_start(&s->wire, WIRE_PONG, 10u, s->pong, s->pong_length);
                     s->pong_due = false;
                 } else if (frame) {
-                    wire_start(&s->wire, WIRE_TEXT, 1u, (const uint8_t *)frame->bytes, frame->length);
+                    wire_start(&s->wire, frame->is_ping ? WIRE_QUEUED_PING : WIRE_TEXT,
+                               frame->is_ping ? 9u : 1u,
+                               (const uint8_t *)frame->bytes, frame->length);
                 } else if (close_due) {
                     char payload[125];
                     size_t n = close_payload(payload, close_code, close_reason);
@@ -1907,7 +1911,7 @@ static void server_serve(CettaWsConnection *c, WsServer *s) {
                 }
                 return;
             }
-            if (s->wire.kind == WIRE_TEXT) {
+            if (s->wire.kind == WIRE_TEXT || s->wire.kind == WIRE_QUEUED_PING) {
                 pthread_mutex_lock(&c->lock);
                 WsText *frame = c->outbox;
                 c->outbox = frame->next;
@@ -2415,6 +2419,40 @@ uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
     return cetta_tcp_send(c, bytes, length, 0u);
 }
 
+uint64_t cetta_ws_ping(CettaWsConnection *c, const char *payload, size_t length) {
+    if (!c || c->raw || length > 125u) return 0;
+    WsText *frame = malloc(sizeof(*frame));
+    char *copy = malloc(length + 1u);
+    if (!frame || !copy) {
+        free(frame);
+        free(copy);
+        return 0;
+    }
+    if (length && payload) memcpy(copy, payload, length);
+    copy[length] = '\0';
+    *frame = (WsText){
+        .bytes = copy,
+        .length = length,
+        .is_ping = true,
+    };
+    uint64_t position = 0;
+    pthread_mutex_lock(&c->lock);
+    if (c->state != CETTA_WS_CLOSED && !c->close_requested) {
+        position = ++c->queued;
+        frame->position = position;
+        if (c->outbox_tail) c->outbox_tail->next = frame; else c->outbox = frame;
+        c->outbox_tail = frame;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (!position) {
+        free(copy);
+        free(frame);
+        return 0;
+    }
+    poke(c);
+    return position;
+}
+
 static CettaTcpSendStatus tcp_send_lookup(CettaWsConnection *c, uint64_t position,
                                           size_t *bytes_sent, bool consume) {
     if (bytes_sent) *bytes_sent = 0u;
@@ -2568,6 +2606,10 @@ bool cetta_tcp_shutdown_done(CettaWsConnection *c, CettaTcpShutdownHow how) {
 }
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *text, size_t length) {
     (void)c; (void)text; (void)length;
+    return 0;
+}
+uint64_t cetta_ws_ping(CettaWsConnection *c, const char *payload, size_t length) {
+    (void)c; (void)payload; (void)length;
     return 0;
 }
 uint64_t cetta_tcp_send(CettaWsConnection *c, const char *bytes,

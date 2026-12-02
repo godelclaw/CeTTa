@@ -48,6 +48,11 @@
 ; without the option, and leaves PATH as it was.
 (: http:save (-> String Atom))
 (: http:saved (-> Number Expression String Number Atom))
+; (http:binary) opts into raw in-memory bytes (including embedded NUL) for a
+; response body without changing request routing or credential reflection
+; checks; the answer is (http:bytes-response STATUS BYTES).
+(: http:binary (-> Atom))
+(: http:bytes-response (-> Number String Atom))
 (: http:response (-> Number String Atom))
 (: http:chunk (-> Number String Atom Atom))
 ; Add retry-after after the three http:timeouts values to request metadata.
@@ -128,6 +133,8 @@
 ; connection, named by this request's ID, and completes (ws:connected CONN);
 ; (ws:receive CONN) completes with the next text message, (ws:message CONN TEXT);
 ; (ws:send CONN TEXT) completes (ws:sent CONN) once the frame is written;
+; (ws:ping CONN [PAYLOAD]) writes an RFC 6455 Ping frame (payload at most 125
+; bytes) and completes (ws:ping-sent CONN) once the frame is written;
 ; (ws:close CONN CODE REASON) completes (ws:closed CONN CODE REASON) and releases
 ; the connection, also after the peer closed. An operation on a closed
 ; connection completes (ws:closed CONN CODE REASON), or (ws:failed CONN

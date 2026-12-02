@@ -10,6 +10,8 @@
  * test share these. */
 
 void cetta_crypto_wipe(void *bytes, size_t length);
+bool cetta_crypto_compare_digest(const uint8_t *a, size_t a_len,
+                                 const uint8_t *b, size_t b_len);
 bool cetta_crypto_entropy(uint8_t *out, size_t length);
 
 /* HMAC-SHA256 (RFC 2104) of the concatenation of `count` message parts. */

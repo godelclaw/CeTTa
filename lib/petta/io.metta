@@ -14,6 +14,8 @@
 (: http:file (-> String String String String Atom))
 (: http:save (-> String Atom))
 (: http:saved (-> Number Expression String Number Atom))
+(: http:binary (-> Atom))
+(: http:bytes-response (-> Number String Atom))
 (: http:response (-> Number String Atom))
 (: http:chunk (-> Number String Atom Atom))
 (: http:response-with-metadata (-> Number String Atom Atom))

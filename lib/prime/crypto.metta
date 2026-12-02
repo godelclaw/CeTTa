@@ -9,3 +9,6 @@
 (= (crypto:nip44-encrypt $key $plaintext $nonce) (function (case (__cetta_lib_crypto nip44-encrypt ($key $plaintext $nonce)) (($result (return $result))))))
 (= (crypto:nip44-decrypt $key $payload) (function (case (__cetta_lib_crypto nip44-decrypt ($key $payload)) (($result (return $result))))))
 (= (crypto:random-hex $count) (function (case (__cetta_lib_crypto random-hex ($count)) (($result (return $result))))))
+(= (crypto:compare-digest $left $right) (function (case (__cetta_lib_crypto compare-digest ($left $right)) (($result (return $result))))))
+(= (crypto:env-trimmed-nonempty? $name) (function (case (__cetta_lib_crypto env-trimmed-nonempty ($name)) (($result (return $result))))))
+(= (crypto:env-trimmed-compare-digest $name $candidate) (function (case (__cetta_lib_crypto env-trimmed-compare-digest ($name $candidate)) (($result (return $result))))))

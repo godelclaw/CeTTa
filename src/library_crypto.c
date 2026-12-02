@@ -301,6 +301,91 @@ static Atom *nip44_decrypt(Arena *a, Atom **x) {
     return value;
 }
 
+static bool strict_string_bytes(Atom *x, const uint8_t **bytes, size_t *length) {
+    if (!x || x->kind != ATOM_GROUNDED || x->ground.gkind != GV_STRING)
+        return false;
+    *bytes = (const uint8_t *)x->ground.sval;
+    *length = atom_string_len(x);
+    return true;
+}
+
+/* Unicode 15 Python str.isspace set (identical to str:strip-python). */
+static bool crypto_python_space(uint32_t c) {
+    return (c >= 9u && c <= 13u) || (c >= 0x1cu && c <= 0x20u) ||
+        c == 0x85u || c == 0xa0u || c == 0x1680u ||
+        (c >= 0x2000u && c <= 0x200au) || c == 0x2028u ||
+        c == 0x2029u || c == 0x202fu || c == 0x205fu || c == 0x3000u;
+}
+
+/* Host-only lookup and Python-whitespace trim of an environment variable.
+ * Secret bytes remain strictly on the host side and never enter any Atom. */
+static bool env_trimmed_slice(const char *name, const uint8_t **start_out, size_t *len_out) {
+    *start_out = NULL;
+    *len_out = 0u;
+    if (!name || !*name || strchr(name, '=')) return false;
+    const char *raw = getenv(name);
+    if (!raw || !*raw) return false;
+    size_t len = strlen(raw);
+    size_t first = len, last = len;
+    for (size_t at = 0u; at < len;) {
+        uint32_t c = 0u, width = 1u;
+        bool valid = cetta_utf8_decode_one((const uint8_t *)raw, len, at, &c, &width);
+        bool space = valid && crypto_python_space(c);
+        if (!valid) width = 1u;
+        if (!space) {
+            if (first == len) first = at;
+            last = at + width;
+        }
+        at += width;
+    }
+    if (first >= len || last <= first) return false;
+    *start_out = (const uint8_t *)raw + first;
+    *len_out = last - first;
+    return true;
+}
+
+static bool valid_env_name_arg(Atom *x, const char **name_out) {
+    const uint8_t *bytes;
+    size_t length;
+    if (!strict_string_bytes(x, &bytes, &length)) return false;
+    if (length > 0u && memchr(bytes, '\0', length)) return false;
+    *name_out = (const char *)bytes;
+    return true;
+}
+
+static Atom *compare_digest(const CettaLibraryContext *ctx, Arena *a, Atom **x) {
+    const uint8_t *left, *right;
+    size_t left_len, right_len;
+    if (!strict_string_bytes(x[0], &left, &left_len) ||
+        !strict_string_bytes(x[1], &right, &right_len))
+        return failure(a, "crypto:invalid-argument", "expected two string or byte operands");
+    return boolean_value(ctx, a, cetta_crypto_compare_digest(left, left_len, right, right_len));
+}
+
+static Atom *env_trimmed_nonempty(const CettaLibraryContext *ctx, Arena *a, Atom *name_atom) {
+    const char *name;
+    if (!valid_env_name_arg(name_atom, &name))
+        return failure(a, "crypto:invalid-argument", "expected an environment variable name without NUL");
+    const uint8_t *secret;
+    size_t secret_len;
+    return boolean_value(ctx, a, env_trimmed_slice(name, &secret, &secret_len));
+}
+
+static Atom *env_trimmed_compare_digest(const CettaLibraryContext *ctx, Arena *a, Atom **x) {
+    const char *name;
+    const uint8_t *candidate;
+    size_t candidate_len;
+    if (!valid_env_name_arg(x[0], &name) ||
+        !strict_string_bytes(x[1], &candidate, &candidate_len))
+        return failure(a, "crypto:invalid-argument",
+                       "expected an environment variable name without NUL and a string or byte candidate");
+    const uint8_t *secret;
+    size_t secret_len;
+    if (!env_trimmed_slice(name, &secret, &secret_len))
+        return boolean_value(ctx, a, false);
+    return boolean_value(ctx, a, cetta_crypto_compare_digest(candidate, candidate_len, secret, secret_len));
+}
+
 static Atom *random_hex(Arena *a, Atom *count) {
     if (!count || count->kind != ATOM_GROUNDED || count->ground.gkind != GV_INT ||
         count->ground.ival < 0 || count->ground.ival > (int64_t)RANDOM_BYTES_MAX)
@@ -328,6 +413,12 @@ bool cetta_crypto_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **ar
         value = failure(a, "crypto:invalid-argument", "expected a crypto operation and inert operand tuple");
     else if (!strcmp(operation, "random-hex") && count == 1u)
         value = random_hex(a, x[0]);
+    else if (!strcmp(operation, "compare-digest") && count == 2u)
+        value = compare_digest(ctx, a, x);
+    else if (!strcmp(operation, "env-trimmed-nonempty") && count == 1u)
+        value = env_trimmed_nonempty(ctx, a, x[0]);
+    else if (!strcmp(operation, "env-trimmed-compare-digest") && count == 2u)
+        value = env_trimmed_compare_digest(ctx, a, x);
     else if (!curve())
         value = failure(a, "crypto:unavailable", "the curve context could not be created");
     else if (!strcmp(operation, "xonly-public-key") && count == 1u)

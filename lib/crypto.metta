@@ -11,6 +11,9 @@
 (: crypto:nip44-encrypt (-> %Undefined% %Undefined% %Undefined% Atom))
 (: crypto:nip44-decrypt (-> %Undefined% %Undefined% Atom))
 (: crypto:random-hex (-> %Undefined% Atom))
+(: crypto:compare-digest (-> %Undefined% %Undefined% Atom))
+(: crypto:env-trimmed-nonempty? (-> %Undefined% Atom))
+(: crypto:env-trimmed-compare-digest (-> %Undefined% %Undefined% Atom))
 
 ; The x-only public key of a 32-byte secret key.
 (= (crypto:xonly-public-key $secret)
@@ -46,3 +49,18 @@
 ; COUNT bytes from the operating system's random source, in hex.
 (= (crypto:random-hex $count)
    (function (chain (eval (__cetta_lib_crypto random-hex ($count))) $value (return $value))))
+
+; Constant-time byte comparison of two string or raw-byte operands.
+(= (crypto:compare-digest $left $right)
+   (function (chain (eval (__cetta_lib_crypto compare-digest ($left $right))) $value (return $value))))
+
+; True when environment variable NAME is set and non-empty after Python
+; Unicode whitespace trimming. Secret bytes never leave the host.
+(= (crypto:env-trimmed-nonempty? $name)
+   (function (chain (eval (__cetta_lib_crypto env-trimmed-nonempty ($name))) $value (return $value))))
+
+; Constant-time comparison of CANDIDATE against the host-owned,
+; Python-whitespace-trimmed value of environment variable NAME; False when
+; unset or empty after trimming. Secret bytes never leave the host.
+(= (crypto:env-trimmed-compare-digest $name $candidate)
+   (function (chain (eval (__cetta_lib_crypto env-trimmed-compare-digest ($name $candidate))) $value (return $value))))

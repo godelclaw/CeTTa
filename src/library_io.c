@@ -69,7 +69,7 @@ typedef struct CettaIoRequest {
      * to one receive, an accepted connection to one accept.  The tcp:
      * operations are the same on a raw TCP connection (ws_tcp), received in
      * lines, pieces, 4-byte big-endian frames, or raw bytes (ws_tcp_framing). */
-    enum { WS_CONNECT, WS_RECEIVE, WS_SEND, WS_SHUTDOWN, WS_CLOSE, WS_LISTEN, WS_ACCEPT, WS_STOP } ws_operation;
+    enum { WS_CONNECT, WS_RECEIVE, WS_SEND, WS_PING, WS_SHUTDOWN, WS_CLOSE, WS_LISTEN, WS_ACCEPT, WS_STOP } ws_operation;
     bool ws_tcp;
     bool ws_no_proxy;
     bool ws_structured_errors;
@@ -123,6 +123,7 @@ typedef struct CettaIoRequest {
     long status;
     int64_t retry_after;
     bool response_metadata;
+    bool binary_response;
     int transport_code;
     char transport_message[256];
     bool response_too_large;
@@ -803,13 +804,20 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
         return NULL;
     }
 #endif
-    /* After follow-redirects, each of (http:timeouts ...) and (http:save
-     * PATH) at most once, in either order. */
+    /* After follow-redirects, each of (http:timeouts ...) and either
+     * (http:save PATH) or (http:binary) at most once, in either order. */
     bool timeouts = false;
     for (CettaExprIndex index = 8u; index < atom->expr.len; index++) {
         Atom *options = atom->expr.elems[index];
+        if (options && options->kind == ATOM_EXPR && options->expr.len == 1u &&
+            atom_is_symbol(options->expr.elems[0], "http:binary") &&
+            !request->binary_response && !request->save_path) {
+            request->binary_response = true;
+            continue;
+        }
         if (options && options->kind == ATOM_EXPR && options->expr.len == 2u &&
-            atom_is_symbol(options->expr.elems[0], "http:save") && !request->save_path) {
+            atom_is_symbol(options->expr.elems[0], "http:save") &&
+            !request->save_path && !request->binary_response) {
 #if CETTA_BUILD_HTTP_PROVIDER_CURL
             if (!(request->save_path = io_parse_save_path(options))) {
                 snprintf(error, error_size,
@@ -831,7 +839,7 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
             !io_nonnegative_int_arg(options->expr.elems[3],&idle) ||
             connect>INT_MAX || first>INT_MAX || idle>INT_MAX) {
             snprintf(error,error_size,
-                     "expected (http:timeouts connect-ms first-byte-ms idle-ms) and (http:save PATH), each at most once");
+                     "expected (http:timeouts connect-ms first-byte-ms idle-ms) and (http:save PATH) or (http:binary), each at most once");
             io_request_free(NULL,request); return NULL;
         }
         timeouts = true;
@@ -907,7 +915,7 @@ static bool io_response_has_credential(const CettaIoRequest *request,
 #if CETTA_BUILD_HTTP_PROVIDER_EMSCRIPTEN
 static bool io_response_append(CettaIoRequest *request,
                                const char *data, size_t total) {
-    if (total > 0u && memchr(data, '\0', total)) {
+    if (!request->binary_response && total > 0u && memchr(data, '\0', total)) {
         request->response_has_nul = true;
         return false;
     }
@@ -1492,6 +1500,10 @@ static void io_ws_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
                 state == CETTA_WS_CLOSED;
         }
         break;
+    case WS_PING:
+        ready = !r->ws_position || cetta_ws_sent(entry->connection, r->ws_position) ||
+            state == CETTA_WS_CLOSED;
+        break;
     case WS_SHUTDOWN:
         ready = cetta_tcp_shutdown_done(entry->connection, r->ws_shutdown_how) ||
             state == CETTA_WS_CLOSED;
@@ -1909,6 +1921,7 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         return NULL;
     }
     const char *text = NULL, *reason = NULL;
+    size_t ping_len = 0u;
     if (atom_is_symbol(x[0], "ws:receive") && n != 2) {
         snprintf(error, error_size, "expected (ws:receive connection)");
         return NULL;
@@ -1916,6 +1929,22 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     if (atom_is_symbol(x[0], "ws:send") && (n != 3 || !(text = io_text_arg(x[2])))) {
         snprintf(error, error_size, "expected (ws:send connection text)");
         return NULL;
+    }
+    if (atom_is_symbol(x[0], "ws:ping")) {
+        if (n == 2) {
+            text = "";
+            ping_len = 0u;
+        } else if (n == 3 && (text = io_text_arg(x[2]))) {
+            ping_len = (x[2]->kind == ATOM_GROUNDED && x[2]->ground.gkind == GV_STRING)
+                ? atom_string_len(x[2]) : strlen(text);
+            if (ping_len > 125u) {
+                snprintf(error, error_size, "expected (ws:ping connection [payload]): payload at most 125 bytes");
+                return NULL;
+            }
+        } else {
+            snprintf(error, error_size, "expected (ws:ping connection [payload]): payload at most 125 bytes");
+            return NULL;
+        }
     }
     if (atom_is_symbol(x[0], "ws:close") &&
         (n != 4 || !io_nonnegative_int_arg(x[2], &second) || !(reason = io_text_arg(x[3])) ||
@@ -1948,6 +1977,9 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     } else if (atom_is_symbol(x[0], "ws:send")) {
         request->ws_operation = WS_SEND;
         request->ws_position = cetta_ws_send(entry->connection, text, strlen(text));
+    } else if (atom_is_symbol(x[0], "ws:ping")) {
+        request->ws_operation = WS_PING;
+        request->ws_position = cetta_ws_ping(entry->connection, text, ping_len);
     } else {
         request->ws_operation = WS_CLOSE;
         cetta_ws_close(entry->connection, (int)second, reason);
@@ -2216,6 +2248,13 @@ static Atom *io_ws_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest 
             return atom_expr2(arena, atom_symbol(arena, "ws:sent"), connection);
         }
     }
+    if (r->ws_operation == WS_PING) {
+        uint64_t pos = r->ws_position;
+        r->ws_position = 0u;
+        if (entry && pos && cetta_ws_sent(entry->connection, pos)) {
+            return atom_expr2(arena, atom_symbol(arena, "ws:ping-sent"), connection);
+        }
+    }
     if (r->ws_operation == WS_SHUTDOWN && entry && !closed.transport_code &&
         cetta_tcp_shutdown_done(entry->connection, r->ws_shutdown_how))
         return atom_expr2(arena, atom_symbol(arena, "tcp:shut-down"), connection);
@@ -2329,7 +2368,8 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
         request = io_parse_ipc(input, runtime->value_byte_limit, error, sizeof(error));
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
         (atom_is_symbol(input->expr.elems[0], "ws:connect") || atom_is_symbol(input->expr.elems[0], "ws:receive") ||
-         atom_is_symbol(input->expr.elems[0], "ws:send") || atom_is_symbol(input->expr.elems[0], "ws:close") ||
+         atom_is_symbol(input->expr.elems[0], "ws:send") || atom_is_symbol(input->expr.elems[0], "ws:ping") ||
+         atom_is_symbol(input->expr.elems[0], "ws:close") ||
          atom_is_symbol(input->expr.elems[0], "ws:listen") || atom_is_symbol(input->expr.elems[0], "ws:accept") ||
          atom_is_symbol(input->expr.elems[0], "ws:stop"))) {
         request = io_parse_ws(runtime, input, error, sizeof(error));
@@ -2580,7 +2620,7 @@ static Atom *io_http_result(Arena *arena, CettaIoRequest *request) {
             atom_int(arena, (int64_t)request->max_bytes));
         return atom_error(arena, io_http_source(arena, request), reason);
     }
-    if (request->response_has_nul) {
+    if (request->response_has_nul && !request->binary_response) {
         Atom *reason = atom_expr2(
             arena, atom_symbol(arena, "http:error"),
             atom_symbol(arena, "non-text-response"));
@@ -2601,6 +2641,11 @@ static Atom *io_http_result(Arena *arena, CettaIoRequest *request) {
             atom_int(arena, request->status), io_http_header_items(arena, request),
             atom_string(arena, request->save_path),
             atom_int(arena, (int64_t)request->saved_bytes)}, 5u);
+    if (request->binary_response)
+        return atom_expr3(
+            arena, atom_symbol(arena, "http:bytes-response"),
+            atom_int(arena, request->status),
+            atom_string_n(arena, request->response ? request->response : "", request->response_len));
     if (request->response_metadata) {
         Atom *items[] = {atom_symbol(arena,"http:response-with-metadata"), atom_int(arena,request->status),
             atom_string(arena,request->response?request->response:""),

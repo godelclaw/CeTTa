@@ -9,3 +9,6 @@
 (= (crypto:nip44-encrypt $key $plaintext $nonce) (__cetta_lib_crypto nip44-encrypt ($key $plaintext $nonce)))
 (= (crypto:nip44-decrypt $key $payload) (__cetta_lib_crypto nip44-decrypt ($key $payload)))
 (= (crypto:random-hex $count) (__cetta_lib_crypto random-hex ($count)))
+(= (crypto:compare-digest $left $right) (__cetta_lib_crypto compare-digest ($left $right)))
+(= (crypto:env-trimmed-nonempty? $name) (__cetta_lib_crypto env-trimmed-nonempty ($name)))
+(= (crypto:env-trimmed-compare-digest $name $candidate) (__cetta_lib_crypto env-trimmed-compare-digest ($name $candidate)))

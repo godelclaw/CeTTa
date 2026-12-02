@@ -15,6 +15,24 @@ void cetta_crypto_wipe(void *bytes, size_t length) {
     while (length--) *at++ = 0u;
 }
 
+/* Constant-time byte comparison matching CPython's _operator._tscmp:
+ * volatile reads and a volatile accumulator prevent short-circuiting, and a
+ * length mismatch still runs the same loop over b_len bytes. */
+bool cetta_crypto_compare_digest(const uint8_t *a, size_t a_len,
+                                 const uint8_t *b, size_t b_len) {
+    const volatile uint8_t *left = (const volatile uint8_t *)a;
+    const volatile uint8_t *right = (const volatile uint8_t *)b;
+    volatile uint8_t diff = 0u;
+    if (a_len != b_len) {
+        left = right;
+        diff = 1u;
+    }
+    for (size_t i = 0u; i < b_len; i++) {
+        diff |= (uint8_t)(left[i] ^ right[i]);
+    }
+    return diff == 0u;
+}
+
 bool cetta_crypto_entropy(uint8_t *out, size_t length) {
 #if defined(_WIN32)
     while (length) {
@@ -259,9 +277,7 @@ static void nip44_mac(const uint8_t keys[76], const uint8_t nonce[32],
 }
 
 static bool equal_in_constant_time(const uint8_t *a, const uint8_t *b, size_t length) {
-    uint8_t difference = 0u;
-    for (size_t i = 0u; i < length; i++) difference |= (uint8_t)(a[i] ^ b[i]);
-    return difference == 0u;
+    return cetta_crypto_compare_digest(a, length, b, length);
 }
 
 CettaNip44Status cetta_crypto_nip44_encrypt(const uint8_t conversation[32],

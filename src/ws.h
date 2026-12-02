@@ -101,6 +101,9 @@ bool cetta_tcp_shutdown_done(CettaWsConnection *connection, CettaTcpShutdownHow 
 /* Queues one text frame and returns its position in the send order, or 0
  * when the connection is closed or memory is exhausted. */
 uint64_t cetta_ws_send(CettaWsConnection *connection, const char *text, size_t length);
+/* Queues one RFC 6455 Ping control frame (payload at most 125 bytes) and
+ * returns its position in the send order, or 0 on refusal/closed/OOM. */
+uint64_t cetta_ws_ping(CettaWsConnection *connection, const char *payload, size_t length);
 /* Queues a raw TCP send with an optional positive timeout in milliseconds
  * (0 means no deadline).  Returns its send-order position, or 0 on refusal/OOM. */
 uint64_t cetta_tcp_send(CettaWsConnection *connection, const char *bytes,
