@@ -1216,10 +1216,41 @@ static bool glob_is_recursive(const char *s, size_t len) {
     return len == 2u && s[0] == '*' && s[1] == '*';
 }
 
-static void glob_decode_unit(const char *s, size_t len, size_t pos,
+typedef enum {
+    FS_GLOB_MODE_RAW = 0,
+    FS_GLOB_MODE_SURROGATEPASS = 1,
+    FS_GLOB_MODE_BYTES = 2
+} FsGlobMode;
+
+typedef enum {
+    FS_GLOB_ERR_NONE = 0,
+    FS_GLOB_ERR_INTERRUPTED,
+    FS_GLOB_ERR_NOMEM,
+    FS_GLOB_ERR_OVERFLOW,
+    FS_GLOB_ERR_NUL_PATH,
+    FS_GLOB_ERR_SURROGATE
+} FsGlobErrKind;
+
+typedef struct {
+    FsGlobMode mode;
+    FsGlobErrKind err_kind;
+    CettaFsCodecError codec_err;
+} FsGlobCtx;
+
+static int fs_codec_tensor_u8(Atom *arg, uint8_t **out, size_t *out_len);
+
+static void glob_decode_unit(FsGlobMode mode, const char *s, size_t len, size_t pos,
                              uint32_t *scalar_out, uint32_t *width_out) {
+    if (mode == FS_GLOB_MODE_BYTES) {
+        *scalar_out = (uint32_t)(uint8_t)s[pos];
+        *width_out = 1u;
+        return;
+    }
     uint32_t scalar = 0u, width = 1u;
-    if (cetta_utf8_decode_one((const uint8_t *)s, len, pos, &scalar, &width)) {
+    bool ok = (mode == FS_GLOB_MODE_SURROGATEPASS)
+        ? cetta_utf8_decode_surrogatepass((const uint8_t *)s, len, pos, &scalar, &width)
+        : cetta_utf8_decode_one((const uint8_t *)s, len, pos, &scalar, &width);
+    if (ok) {
         *scalar_out = scalar;
         *width_out = width;
     } else {
@@ -1237,17 +1268,18 @@ static size_t glob_bracket_close(const char *pat, size_t pat_len, size_t start) 
     return j < pat_len ? j : SIZE_MAX;
 }
 
-static bool glob_bracket_match(const char *pat, size_t start, size_t close_j, uint32_t target) {
+static bool glob_bracket_match(FsGlobMode mode, const char *pat, size_t start,
+                               size_t close_j, uint32_t target) {
     bool negate = (start < close_j && pat[start] == '!');
     size_t p = negate ? start + 1u : start;
     bool in_set = false;
     while (p < close_j) {
         uint32_t c1 = 0u, w1 = 1u;
-        glob_decode_unit(pat, close_j, p, &c1, &w1);
+        glob_decode_unit(mode, pat, close_j, p, &c1, &w1);
         size_t next = p + (size_t)w1;
         if (next < close_j && pat[next] == '-' && next + 1u < close_j) {
             uint32_t c2 = 0u, w2 = 1u;
-            glob_decode_unit(pat, close_j, next + 1u, &c2, &w2);
+            glob_decode_unit(mode, pat, close_j, next + 1u, &c2, &w2);
             if (c1 <= target && target <= c2) in_set = true;
             p = next + 1u + (size_t)w2;
         } else {
@@ -1258,8 +1290,8 @@ static bool glob_bracket_match(const char *pat, size_t start, size_t close_j, ui
     return negate ? !in_set : in_set;
 }
 
-/* Linear-stack, O(|pat| * |str|) CPython fnmatchcase over UTF-8/POSIX bytes. */
-static bool glob_fnmatch(const char *pat, size_t pat_len,
+/* Linear-stack, O(|pat| * |str|) CPython fnmatchcase across raw/surrogatepass/bytes modes. */
+static bool glob_fnmatch(FsGlobMode mode, const char *pat, size_t pat_len,
                          const char *str, size_t str_len) {
     size_t pi = 0u, si = 0u;
     size_t star_pi = SIZE_MAX, star_si = 0u;
@@ -1270,13 +1302,13 @@ static bool glob_fnmatch(const char *pat, size_t pat_len,
             star_si = si;
         } else if (pi < pat_len && pat[pi] == '?') {
             uint32_t sc = 0u, sw = 1u;
-            glob_decode_unit(str, str_len, si, &sc, &sw);
+            glob_decode_unit(mode, str, str_len, si, &sc, &sw);
             pi++;
             si += (size_t)sw;
         } else if (pi < pat_len && pat[pi] == '[') {
             size_t close_j = glob_bracket_close(pat, pat_len, pi + 1u);
             uint32_t sc = 0u, sw = 1u;
-            glob_decode_unit(str, str_len, si, &sc, &sw);
+            glob_decode_unit(mode, str, str_len, si, &sc, &sw);
             if (close_j == SIZE_MAX) {
                 if (sc == (uint32_t)'[') {
                     pi++;
@@ -1285,7 +1317,7 @@ static bool glob_fnmatch(const char *pat, size_t pat_len,
                 }
                 goto backtrack;
             }
-            if (glob_bracket_match(pat, pi + 1u, close_j, sc)) {
+            if (glob_bracket_match(mode, pat, pi + 1u, close_j, sc)) {
                 pi = close_j + 1u;
                 si += (size_t)sw;
                 continue;
@@ -1293,9 +1325,9 @@ static bool glob_fnmatch(const char *pat, size_t pat_len,
             goto backtrack;
         } else if (pi < pat_len) {
             uint32_t pc = 0u, pw = 1u, sc = 0u, sw = 1u;
-            glob_decode_unit(pat, pat_len, pi, &pc, &pw);
-            glob_decode_unit(str, str_len, si, &sc, &sw);
-            if (pw == sw && memcmp(pat + pi, str + si, (size_t)pw) == 0) {
+            glob_decode_unit(mode, pat, pat_len, pi, &pc, &pw);
+            glob_decode_unit(mode, str, str_len, si, &sc, &sw);
+            if (pc == sc) {
                 pi += (size_t)pw;
                 si += (size_t)sw;
                 continue;
@@ -1305,7 +1337,7 @@ static bool glob_fnmatch(const char *pat, size_t pat_len,
         backtrack:
             if (star_pi == SIZE_MAX) return false;
             uint32_t sc = 0u, sw = 1u;
-            glob_decode_unit(str, str_len, star_si, &sc, &sw);
+            glob_decode_unit(mode, str, str_len, star_si, &sc, &sw);
             star_si += (size_t)sw;
             si = star_si;
             pi = star_pi;
@@ -1396,26 +1428,107 @@ static char *glob_join_nonempty(const char *a, size_t a_len,
     return glob_posix_join(a, a_len, b, b_len, out_len);
 }
 
-static bool glob_lexists(const char *path) {
-    struct stat st;
-    return path && path[0] != '\0' && lstat(path, &st) == 0;
+/* Encode a traversal path to a NUL-free C string for an OS syscall.
+ * Returns 1 with *path_out ready (free *owned_out if non-NULL),
+ *         0 if path cannot exist (NUL/non-PEP-383 surrogate with fail_on_error=false),
+ *        -1 on fatal error (gctx->err_kind populated). */
+static int glob_encode_syscall_path(FsGlobCtx *gctx, const char *path, size_t path_len,
+                                    bool fail_on_error, const char **path_out,
+                                    char **owned_out) {
+    *path_out = NULL;
+    *owned_out = NULL;
+    if (gctx->mode == FS_GLOB_MODE_RAW) {
+        *path_out = path;
+        return 1;
+    }
+    if (gctx->mode == FS_GLOB_MODE_BYTES) {
+        if (path_len > 0u && memchr(path, 0, path_len) != NULL) {
+            if (fail_on_error) {
+                gctx->err_kind = FS_GLOB_ERR_NUL_PATH;
+                return -1;
+            }
+            return 0;
+        }
+        *path_out = path;
+        return 1;
+    }
+    char *enc = NULL;
+    size_t enc_len = 0u;
+    CettaFsCodecError err = {0};
+    CettaFsCodecStatus st = cetta_fs_os_encode(path, path_len, &enc, &enc_len, &err);
+    if (st == CETTA_FS_CODEC_SURROGATE_ERROR) {
+        if (fail_on_error) {
+            gctx->err_kind = FS_GLOB_ERR_SURROGATE;
+            gctx->codec_err = err;
+            return -1;
+        }
+        return 0;
+    }
+    if (st == CETTA_FS_CODEC_OVERFLOW) {
+        gctx->err_kind = FS_GLOB_ERR_OVERFLOW;
+        return -1;
+    }
+    if (st != CETTA_FS_CODEC_OK) {
+        gctx->err_kind = FS_GLOB_ERR_NOMEM;
+        return -1;
+    }
+    if (enc_len > 0u && memchr(enc, 0, enc_len) != NULL) {
+        free(enc);
+        if (fail_on_error) {
+            gctx->err_kind = FS_GLOB_ERR_NUL_PATH;
+            return -1;
+        }
+        return 0;
+    }
+    *path_out = enc;
+    *owned_out = enc;
+    return 1;
 }
 
-static bool glob_isdir(const char *path) {
+static bool glob_lexists(FsGlobCtx *gctx, const char *path, size_t path_len, bool *exists_out) {
+    *exists_out = false;
+    if (!path || path_len == 0u) return true;
+    const char *sys_path = NULL;
+    char *owned = NULL;
+    int rc = glob_encode_syscall_path(gctx, path, path_len, false, &sys_path, &owned);
+    if (rc < 0) return false;
+    if (rc == 0) return true;
     struct stat st;
-    return path && path[0] != '\0' && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    *exists_out = (sys_path[0] != '\0' && lstat(sys_path, &st) == 0);
+    free(owned);
+    return true;
 }
 
-static bool glob_listdir(const char *dirname, size_t dirname_len, bool dironly,
-                         GlobList *out, bool *interrupted) {
-    const char *open_path = dirname_len > 0u ? dirname : ".";
+static bool glob_isdir(FsGlobCtx *gctx, const char *path, size_t path_len, bool *isdir_out) {
+    *isdir_out = false;
+    if (!path || path_len == 0u) return true;
+    const char *sys_path = NULL;
+    char *owned = NULL;
+    int rc = glob_encode_syscall_path(gctx, path, path_len, false, &sys_path, &owned);
+    if (rc < 0) return false;
+    if (rc == 0) return true;
+    struct stat st;
+    *isdir_out = (sys_path[0] != '\0' && stat(sys_path, &st) == 0 && S_ISDIR(st.st_mode));
+    free(owned);
+    return true;
+}
+
+static bool glob_listdir(FsGlobCtx *gctx, const char *dirname, size_t dirname_len,
+                         bool dironly, GlobList *out) {
+    const char *open_path = ".";
+    char *owned_dir = NULL;
+    if (dirname_len > 0u) {
+        int rc = glob_encode_syscall_path(gctx, dirname, dirname_len, true, &open_path, &owned_dir);
+        if (rc <= 0) return false;
+    }
     DIR *dir = opendir(open_path);
+    free(owned_dir);
     if (!dir) return true; /* Missing, non-directory, EACCES, ELOOP -> empty. */
     int dfd = dirfd(dir);
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
         if (eval_native_interrupted()) {
-            *interrupted = true;
+            gctx->err_kind = FS_GLOB_ERR_INTERRUPTED;
             closedir(dir);
             return false;
         }
@@ -1436,40 +1549,70 @@ static bool glob_listdir(const char *dirname, size_t dirname_len, bool dironly,
             }
         }
         if (dironly && !is_dir) continue;
-        if (!glob_list_push_copy(out, ename, strlen(ename), maybe_dir)) {
-            closedir(dir);
-            return false;
+        size_t ename_len = strlen(ename);
+        if (gctx->mode == FS_GLOB_MODE_SURROGATEPASS) {
+            char *dec = NULL;
+            size_t dec_len = 0u;
+            CettaFsCodecStatus st = cetta_fs_os_decode(ename, ename_len, &dec, &dec_len);
+            if (st != CETTA_FS_CODEC_OK) {
+                gctx->err_kind = (st == CETTA_FS_CODEC_OVERFLOW) ? FS_GLOB_ERR_OVERFLOW : FS_GLOB_ERR_NOMEM;
+                closedir(dir);
+                return false;
+            }
+            if (!glob_list_push_owned(out, dec, dec_len, maybe_dir)) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
+                closedir(dir);
+                return false;
+            }
+        } else {
+            if (!glob_list_push_copy(out, ename, ename_len, maybe_dir)) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
+                closedir(dir);
+                return false;
+            }
         }
     }
     closedir(dir);
     return true;
 }
 
-static bool glob_glob0(const char *dirname, size_t dirname_len,
+static bool glob_glob0(FsGlobCtx *gctx, const char *dirname, size_t dirname_len,
                        const char *basename, size_t basename_len,
                        GlobList *out) {
     if (basename_len > 0u) {
         size_t full_len = 0u;
         char *full = glob_join_nonempty(dirname, dirname_len, basename, basename_len, &full_len);
-        if (!full) return false;
-        bool exists = glob_lexists(full);
-        free(full);
-        if (exists && !glob_list_push_copy(out, basename, basename_len, false))
+        if (!full) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
             return false;
+        }
+        bool exists = false;
+        bool ok = glob_lexists(gctx, full, full_len, &exists);
+        free(full);
+        if (!ok) return false;
+        if (exists && !glob_list_push_copy(out, basename, basename_len, false)) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
+            return false;
+        }
         return true;
     }
-    if (glob_isdir(dirname)) {
-        if (!glob_list_push_copy(out, "", 0u, false)) return false;
+    bool isdir = false;
+    if (!glob_isdir(gctx, dirname, dirname_len, &isdir)) return false;
+    if (isdir) {
+        if (!glob_list_push_copy(out, "", 0u, false)) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
+            return false;
+        }
     }
     return true;
 }
 
-static bool glob_glob1(const char *dirname, size_t dirname_len,
+static bool glob_glob1(FsGlobCtx *gctx, const char *dirname, size_t dirname_len,
                        const char *pattern, size_t pattern_len,
                        bool dironly, bool include_hidden,
-                       GlobList *out, bool *interrupted) {
+                       GlobList *out) {
     GlobList names = {0};
-    if (!glob_listdir(dirname, dirname_len, dironly, &names, interrupted)) {
+    if (!glob_listdir(gctx, dirname, dirname_len, dironly, &names)) {
         glob_list_free(&names);
         return false;
     }
@@ -1477,9 +1620,10 @@ static bool glob_glob1(const char *dirname, size_t dirname_len,
     for (size_t i = 0u; i < names.len; ++i) {
         if (!allow_hidden && glob_is_hidden(names.items[i], names.lens[i]))
             continue;
-        if (!glob_fnmatch(pattern, pattern_len, names.items[i], names.lens[i]))
+        if (!glob_fnmatch(gctx->mode, pattern, pattern_len, names.items[i], names.lens[i]))
             continue;
         if (!glob_list_push_copy(out, names.items[i], names.lens[i], names.maybe_dir[i])) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
             glob_list_free(&names);
             return false;
         }
@@ -1488,18 +1632,18 @@ static bool glob_glob1(const char *dirname, size_t dirname_len,
     return true;
 }
 
-static bool glob_rlistdir(const char *dirname, size_t dirname_len,
+static bool glob_rlistdir(FsGlobCtx *gctx, const char *dirname, size_t dirname_len,
                           bool dironly, bool include_hidden, uint32_t depth,
-                          GlobList *out, bool *interrupted) {
+                          GlobList *out) {
     if (depth > FS_GLOB_MAX_DEPTH) return true;
     GlobList names = {0};
-    if (!glob_listdir(dirname, dirname_len, dironly, &names, interrupted)) {
+    if (!glob_listdir(gctx, dirname, dirname_len, dironly, &names)) {
         glob_list_free(&names);
         return false;
     }
     for (size_t i = 0u; i < names.len; ++i) {
         if (eval_native_interrupted()) {
-            *interrupted = true;
+            gctx->err_kind = FS_GLOB_ERR_INTERRUPTED;
             glob_list_free(&names);
             return false;
         }
@@ -1507,6 +1651,7 @@ static bool glob_rlistdir(const char *dirname, size_t dirname_len,
         size_t x_len = names.lens[i];
         if (!include_hidden && glob_is_hidden(x, x_len)) continue;
         if (!glob_list_push_copy(out, x, x_len, names.maybe_dir[i])) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
             glob_list_free(&names);
             return false;
         }
@@ -1516,12 +1661,13 @@ static bool glob_rlistdir(const char *dirname, size_t dirname_len,
             ? glob_join_nonempty(dirname, dirname_len, x, x_len, &sub_dir_len)
             : glob_join_nonempty("", 0u, x, x_len, &sub_dir_len);
         if (!sub_dir) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
             glob_list_free(&names);
             return false;
         }
         GlobList sub = {0};
-        bool ok = glob_rlistdir(sub_dir, sub_dir_len, dironly, include_hidden,
-                                depth + 1u, &sub, interrupted);
+        bool ok = glob_rlistdir(gctx, sub_dir, sub_dir_len, dironly, include_hidden,
+                                depth + 1u, &sub);
         free(sub_dir);
         if (!ok) {
             glob_list_free(&sub);
@@ -1532,6 +1678,7 @@ static bool glob_rlistdir(const char *dirname, size_t dirname_len,
             size_t joined_len = 0u;
             char *joined = glob_join_nonempty(x, x_len, sub.items[j], sub.lens[j], &joined_len);
             if (!joined || !glob_list_push_owned(out, joined, joined_len, sub.maybe_dir[j])) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
                 glob_list_free(&sub);
                 glob_list_free(&names);
                 return false;
@@ -1543,23 +1690,29 @@ static bool glob_rlistdir(const char *dirname, size_t dirname_len,
     return true;
 }
 
-static bool glob_glob2(const char *dirname, size_t dirname_len,
+static bool glob_glob2(FsGlobCtx *gctx, const char *dirname, size_t dirname_len,
                        bool dironly, bool include_hidden, uint32_t depth,
-                       GlobList *out, bool *interrupted) {
-    if (dirname_len == 0u || glob_isdir(dirname)) {
-        if (!glob_list_push_copy(out, "", 0u, true)) return false;
+                       GlobList *out) {
+    bool push_empty = (dirname_len == 0u);
+    if (!push_empty) {
+        if (!glob_isdir(gctx, dirname, dirname_len, &push_empty)) return false;
     }
-    return glob_rlistdir(dirname, dirname_len, dironly, include_hidden,
-                         depth, out, interrupted);
+    if (push_empty) {
+        if (!glob_list_push_copy(out, "", 0u, true)) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
+            return false;
+        }
+    }
+    return glob_rlistdir(gctx, dirname, dirname_len, dironly, include_hidden, depth, out);
 }
 
-static bool glob_iglob(const char *pathname, size_t pat_len,
+static bool glob_iglob(FsGlobCtx *gctx, const char *pathname, size_t pat_len,
                        const char *root_dir, size_t root_len,
                        bool recursive, bool dironly, bool include_hidden,
-                       uint32_t depth, GlobList *out, bool *interrupted) {
+                       uint32_t depth, GlobList *out) {
     if (depth > FS_GLOB_MAX_DEPTH) return true;
     if (eval_native_interrupted()) {
-        *interrupted = true;
+        gctx->err_kind = FS_GLOB_ERR_INTERRUPTED;
         return false;
     }
     size_t head_len = 0u, tail_off = 0u, tail_len = 0u;
@@ -1570,40 +1723,58 @@ static bool glob_iglob(const char *pathname, size_t pat_len,
         if (tail_len > 0u) {
             size_t full_len = 0u;
             char *full = glob_join_nonempty(root_dir, root_len, pathname, pat_len, &full_len);
-            if (!full) return false;
-            bool exists = glob_lexists(full);
-            free(full);
-            if (exists && !glob_list_push_copy(out, pathname, pat_len, false))
+            if (!full) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
                 return false;
+            }
+            bool exists = false;
+            bool ok = glob_lexists(gctx, full, full_len, &exists);
+            free(full);
+            if (!ok) return false;
+            if (exists && !glob_list_push_copy(out, pathname, pat_len, false)) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
+                return false;
+            }
         } else {
             size_t full_len = 0u;
             char *full = glob_join_nonempty(root_dir, root_len, pathname, head_len, &full_len);
-            if (!full) return false;
-            bool isdir = glob_isdir(full);
-            free(full);
-            if (isdir && !glob_list_push_copy(out, pathname, pat_len, false))
+            if (!full) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
                 return false;
+            }
+            bool isdir = false;
+            bool ok = glob_isdir(gctx, full, full_len, &isdir);
+            free(full);
+            if (!ok) return false;
+            if (isdir && !glob_list_push_copy(out, pathname, pat_len, false)) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
+                return false;
+            }
         }
         return true;
     }
     if (head_len == 0u) {
         if (recursive && glob_is_recursive(tail, tail_len))
-            return glob_glob2(root_dir, root_len, dironly, include_hidden, depth, out, interrupted);
-        return glob_glob1(root_dir, root_len, tail, tail_len, dironly, include_hidden, out, interrupted);
+            return glob_glob2(gctx, root_dir, root_len, dironly, include_hidden, depth, out);
+        return glob_glob1(gctx, root_dir, root_len, tail, tail_len, dironly, include_hidden, out);
     }
 
     GlobList dirs = {0};
     bool ok = true;
     if (head_len != pat_len && glob_has_magic(pathname, head_len)) {
         char *head_copy = malloc(head_len + 1u);
-        if (!head_copy) return false;
+        if (!head_copy) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
+            return false;
+        }
         memcpy(head_copy, pathname, head_len);
         head_copy[head_len] = '\0';
-        ok = glob_iglob(head_copy, head_len, root_dir, root_len,
-                        recursive, true, include_hidden, depth + 1u, &dirs, interrupted);
+        ok = glob_iglob(gctx, head_copy, head_len, root_dir, root_len,
+                        recursive, true, include_hidden, depth + 1u, &dirs);
         free(head_copy);
     } else {
         ok = glob_list_push_copy(&dirs, pathname, head_len, true);
+        if (!ok) gctx->err_kind = FS_GLOB_ERR_NOMEM;
     }
     if (!ok) {
         glob_list_free(&dirs);
@@ -1614,7 +1785,7 @@ static bool glob_iglob(const char *pathname, size_t pat_len,
     bool base_rec = base_magic && recursive && glob_is_recursive(tail, tail_len);
     for (size_t i = 0u; i < dirs.len; ++i) {
         if (eval_native_interrupted()) {
-            *interrupted = true;
+            gctx->err_kind = FS_GLOB_ERR_INTERRUPTED;
             glob_list_free(&dirs);
             return false;
         }
@@ -1623,16 +1794,17 @@ static bool glob_iglob(const char *pathname, size_t pat_len,
         size_t full_d_len = 0u;
         char *full_d = glob_join_nonempty(root_dir, root_len, d, d_len, &full_d_len);
         if (!full_d) {
+            gctx->err_kind = FS_GLOB_ERR_NOMEM;
             glob_list_free(&dirs);
             return false;
         }
         GlobList names = {0};
         if (base_rec)
-            ok = glob_glob2(full_d, full_d_len, dironly, include_hidden, depth + 1u, &names, interrupted);
+            ok = glob_glob2(gctx, full_d, full_d_len, dironly, include_hidden, depth + 1u, &names);
         else if (base_magic)
-            ok = glob_glob1(full_d, full_d_len, tail, tail_len, dironly, include_hidden, &names, interrupted);
+            ok = glob_glob1(gctx, full_d, full_d_len, tail, tail_len, dironly, include_hidden, &names);
         else
-            ok = glob_glob0(full_d, full_d_len, tail, tail_len, &names);
+            ok = glob_glob0(gctx, full_d, full_d_len, tail, tail_len, &names);
         free(full_d);
         if (!ok) {
             glob_list_free(&names);
@@ -1643,6 +1815,7 @@ static bool glob_iglob(const char *pathname, size_t pat_len,
             size_t joined_len = 0u;
             char *joined = glob_posix_join(d, d_len, names.items[j], names.lens[j], &joined_len);
             if (!joined || !glob_list_push_owned(out, joined, joined_len, names.maybe_dir[j])) {
+                gctx->err_kind = FS_GLOB_ERR_NOMEM;
                 glob_list_free(&names);
                 glob_list_free(&dirs);
                 return false;
@@ -1654,17 +1827,78 @@ static bool glob_iglob(const char *pathname, size_t pat_len,
     return true;
 }
 
-static bool fs_glob_string_arg(Atom *atom, const char **str_out, size_t *len_out) {
+static bool fs_glob_string_arg(Atom *atom, bool allow_nul,
+                               const char **str_out, size_t *len_out) {
     if (!atom) return false;
     atom = atom_prime_held_payload(atom);
     if (!atom || atom->kind != ATOM_GROUNDED || atom->ground.gkind != GV_STRING)
         return false;
     size_t len = atom_string_len(atom);
-    if (len > 0u && memchr(atom->ground.sval, 0, len))
+    if (!allow_nul && len > 0u && memchr(atom->ground.sval, 0, len))
         return false;
     *str_out = atom->ground.sval;
     *len_out = len;
     return true;
+}
+
+static bool fs_glob_bytes_arg(Atom *atom, const char **str_out, size_t *len_out,
+                              uint8_t **owned_out, int *err_out) {
+    *owned_out = NULL;
+    if (err_out) *err_out = 0;
+    if (!atom) return false;
+    atom = atom_prime_held_payload(atom);
+    if (!atom) return false;
+    if (atom->kind == ATOM_GROUNDED && atom->ground.gkind == GV_STRING) {
+        *str_out = atom->ground.sval;
+        *len_out = atom_string_len(atom);
+        return true;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    int trc = fs_codec_tensor_u8(atom, &buf, &len);
+    if (trc == 1) {
+        *str_out = buf ? (const char *)buf : "";
+        *len_out = len;
+        *owned_out = buf;
+        return true;
+    }
+    if (trc < 0 && err_out) *err_out = -trc;
+    return false;
+}
+
+static bool fs_glob_validate_surrogatepass(const char *s, size_t len,
+                                           size_t *byte_off_out, size_t *cp_off_out) {
+    const uint8_t *bytes = (const uint8_t *)s;
+    size_t pos = 0u, cp_idx = 0u;
+    while (pos < len) {
+        uint32_t cp = 0u, w = 0u;
+        if (!cetta_utf8_decode_surrogatepass(bytes, len, pos, &cp, &w)) {
+            if (byte_off_out) *byte_off_out = pos;
+            if (cp_off_out) *cp_off_out = cp_idx;
+            return false;
+        }
+        pos += (size_t)w;
+        cp_idx++;
+    }
+    return true;
+}
+
+static bool fs_glob_mode_arg(Atom *atom, FsGlobMode *mode_out) {
+    if (!atom || !mode_out) return false;
+    atom = atom_prime_held_payload(atom);
+    if (atom_is_symbol(atom, "raw")) {
+        *mode_out = FS_GLOB_MODE_RAW;
+        return true;
+    }
+    if (atom_is_symbol(atom, "surrogatepass")) {
+        *mode_out = FS_GLOB_MODE_SURROGATEPASS;
+        return true;
+    }
+    if (atom_is_symbol(atom, "bytes")) {
+        *mode_out = FS_GLOB_MODE_BYTES;
+        return true;
+    }
+    return false;
 }
 
 static bool fs_glob_bool_arg(Atom *atom, bool *out) {
@@ -1687,34 +1921,92 @@ static bool fs_glob_bool_arg(Atom *atom, bool *out) {
 }
 
 static Atom *fs_glob(Arena *arena, Atom **args, uint32_t nargs) {
-    if (nargs != 1u && nargs != 3u && nargs != 4u)
+    if (nargs != 1u && nargs != 3u && nargs != 4u && nargs != 5u)
         return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
-                      "expected (fs:glob pattern [recursive include-hidden [root-dir]])");
-    const char *pattern = NULL;
-    size_t pat_len = 0u;
-    if (!fs_glob_string_arg(args[0], &pattern, &pat_len))
+                      "expected (fs:glob pattern [recursive include-hidden [root-dir [raw|surrogatepass|bytes]]])");
+    FsGlobMode mode = FS_GLOB_MODE_RAW;
+    if (nargs == 5u && !fs_glob_mode_arg(args[4], &mode))
         return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
-                      "expected a NUL-free pattern string");
+                      "expected glob representation mode raw, surrogatepass, or bytes");
     bool recursive = false, include_hidden = false;
     if (nargs >= 3u) {
         if (!fs_glob_bool_arg(args[1], &recursive) ||
             !fs_glob_bool_arg(args[2], &include_hidden))
-            return failed(arena, "fs:invalid-argument", "glob", pattern, 0, 0u, true,
+            return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
                           "expected boolean recursive and include-hidden flags");
     }
+
+    const char *pattern = NULL;
+    size_t pat_len = 0u;
+    uint8_t *owned_pat = NULL;
     const char *root_dir = "";
     size_t root_len = 0u;
-    if (nargs == 4u && !fs_glob_string_arg(args[3], &root_dir, &root_len))
-        return failed(arena, "fs:invalid-argument", "glob", pattern, 0, 0u, true,
-                      "expected a NUL-free root-dir string");
+    uint8_t *owned_root = NULL;
 
+    if (mode == FS_GLOB_MODE_RAW) {
+        if (!fs_glob_string_arg(args[0], false, &pattern, &pat_len))
+            return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
+                          "expected a NUL-free pattern string");
+        if (nargs >= 4u && !fs_glob_string_arg(args[3], false, &root_dir, &root_len))
+            return failed(arena, "fs:invalid-argument", "glob", pattern, 0, 0u, true,
+                          "expected a NUL-free root-dir string");
+    } else if (mode == FS_GLOB_MODE_SURROGATEPASS) {
+        if (!fs_glob_string_arg(args[0], true, &pattern, &pat_len))
+            return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
+                          "expected a surrogatepass UTF-8 pattern string");
+        size_t boff = 0u, cpoff = 0u;
+        if (!fs_glob_validate_surrogatepass(pattern, pat_len, &boff, &cpoff))
+            return failed(arena, "fs:invalid-utf8", "glob", "",
+                          (int)boff, (uint64_t)cpoff, true,
+                          "malformed surrogatepass UTF-8");
+        if (nargs >= 4u) {
+            if (!fs_glob_string_arg(args[3], true, &root_dir, &root_len))
+                return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
+                              "expected a surrogatepass UTF-8 root-dir string");
+            if (!fs_glob_validate_surrogatepass(root_dir, root_len, &boff, &cpoff))
+                return failed(arena, "fs:invalid-utf8", "glob", "",
+                              (int)boff, (uint64_t)cpoff, true,
+                              "malformed surrogatepass UTF-8");
+        }
+    } else {
+        int berr = 0;
+        if (!fs_glob_bytes_arg(args[0], &pattern, &pat_len, &owned_pat, &berr)) {
+            if (berr) return os_failed(arena, "glob", "", berr, 0u, true);
+            return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
+                          "expected a raw byte string or dense rank-1 U8 byte tensor pattern");
+        }
+        if (nargs >= 4u && !fs_glob_bytes_arg(args[3], &root_dir, &root_len, &owned_root, &berr)) {
+            free(owned_pat);
+            if (berr) return os_failed(arena, "glob", "", berr, 0u, true);
+            return failed(arena, "fs:invalid-argument", "glob", "", 0, 0u, true,
+                          "expected a raw byte string or dense rank-1 U8 byte tensor root-dir");
+        }
+    }
+
+    const char *err_path = (mode == FS_GLOB_MODE_RAW) ? pattern : "";
+    FsGlobCtx gctx = {.mode = mode, .err_kind = FS_GLOB_ERR_NONE};
     GlobList results = {0};
-    bool interrupted = false;
-    if (!glob_iglob(pattern, pat_len, root_dir, root_len,
-                    recursive, false, include_hidden, 0u, &results, &interrupted)) {
+    if (!glob_iglob(&gctx, pattern, pat_len, root_dir, root_len,
+                    recursive, false, include_hidden, 0u, &results)) {
         glob_list_free(&results);
-        if (interrupted || eval_native_interrupted()) return NULL;
-        return os_failed(arena, "glob", pattern, ENOMEM, 0u, true);
+        free(owned_pat);
+        free(owned_root);
+        if (gctx.err_kind == FS_GLOB_ERR_INTERRUPTED || eval_native_interrupted())
+            return NULL;
+        if (gctx.err_kind == FS_GLOB_ERR_NUL_PATH)
+            return failed(arena, "fs:value-error", "glob", "", 0, 0u, true,
+                          "scandir: embedded null character in path");
+        if (gctx.err_kind == FS_GLOB_ERR_SURROGATE) {
+            return atom_expr(arena, (Atom *[]){
+                atom_symbol(arena, "fs:unicode-encode-error"),
+                atom_int(arena, (int64_t)gctx.codec_err.cp_start),
+                atom_int(arena, (int64_t)gctx.codec_err.cp_end),
+                atom_int(arena, (int64_t)gctx.codec_err.codepoint),
+                atom_string(arena, "surrogates not allowed")
+            }, 5u);
+        }
+        return os_failed(arena, "glob", err_path,
+                         gctx.err_kind == FS_GLOB_ERR_OVERFLOW ? EOVERFLOW : ENOMEM, 0u, true);
     }
 
     size_t start = 0u;
@@ -1722,6 +2014,9 @@ static Atom *fs_glob(Arena *arena, Atom **args, uint32_t nargs) {
         (pat_len == 0u || (recursive && pat_len >= 2u && pattern[0] == '*' && pattern[1] == '*'))) {
         start = 1u;
     }
+    free(owned_pat);
+    free(owned_root);
+
     size_t count = results.len - start;
     Atom *list = NULL;
     if (count == 0u) {
@@ -1729,12 +2024,18 @@ static Atom *fs_glob(Arena *arena, Atom **args, uint32_t nargs) {
     } else {
         if (count > (size_t)UINT32_MAX) {
             glob_list_free(&results);
-            return os_failed(arena, "glob", pattern, EOVERFLOW, 0u, true);
+            return os_failed(arena, "glob", err_path, EOVERFLOW, 0u, true);
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            if (results.lens[start + i] > (size_t)CETTA_STRING_BYTES_MAX) {
+                glob_list_free(&results);
+                return os_failed(arena, "glob", err_path, EOVERFLOW, 0u, true);
+            }
         }
         Atom **items = arena_alloc(arena, count * sizeof(*items));
         if (!items) {
             glob_list_free(&results);
-            return os_failed(arena, "glob", pattern, ENOMEM, 0u, true);
+            return os_failed(arena, "glob", err_path, ENOMEM, 0u, true);
         }
         for (size_t i = 0u; i < count; ++i)
             items[i] = atom_string_n(arena, results.items[start + i], results.lens[start + i]);
@@ -1896,8 +2197,8 @@ static int fs_codec_tensor_u8(Atom *arg, uint8_t **out, size_t *out_len) {
     size_t size = cetta_tensor_count(tensor);
     if (size > (size_t)CETTA_STRING_BYTES_MAX)
         return -EOVERFLOW;
-    uint8_t *buf = size ? malloc(size) : NULL;
-    if (size && !buf) return -ENOMEM;
+    uint8_t *buf = malloc(size + 1u);
+    if (!buf) return -ENOMEM;
     CettaTensorStatus status = size ? cetta_tensor_copy_values(tensor, buf, size) : CETTA_TENSOR_OK;
     if (status == CETTA_TENSOR_ENCODING) {
         for (size_t i = 0u; i < size; ++i) {
@@ -1915,6 +2216,7 @@ static int fs_codec_tensor_u8(Atom *arg, uint8_t **out, size_t *out_len) {
         free(buf);
         return 0;
     }
+    buf[size] = '\0';
     *out = buf;
     *out_len = size;
     return 1;
@@ -2034,6 +2336,40 @@ static Atom *fs_make_directory_op(Arena *arena, Atom **args, uint32_t nargs) {
     return atom_unit(arena);
 }
 
+/* Read-only descriptor observation for live file-writer or file-reader owners:
+ * preferred I/O block size from fstat(2) and terminal status from isatty(3).
+ * Never mutates the descriptor offset or cursor progress. */
+static Atom *fs_stream_info_op(CettaLibraryContext *ctx, Arena *arena,
+                               Atom **args, uint32_t nargs) {
+    if (nargs != 1u || !args[0])
+        return failed(arena, "fs:invalid-argument", "stream-info", "", 0, 0u, true,
+                      "expected (fs:stream-info owner)");
+    Atom *handle = atom_prime_held_payload(args[0]);
+    uint64_t id = 0u;
+    const char *kind = NULL;
+    if (cetta_native_handle_arg(handle, writer_kind, &id))
+        kind = writer_kind;
+    else if (cetta_native_handle_arg(handle, file_kind, &id))
+        kind = file_kind;
+    else
+        return failed(arena, "fs:invalid-handle", "stream-info", "", 0, 0u, false,
+                      "expected a live file reader or writer owner");
+    FsCursor *cursor = cetta_native_handle_get(ctx, kind, id);
+    if (!cursor || cursor->fd < 0)
+        return failed(arena, "fs:invalid-handle", "stream-info", "", 0, 0u, false,
+                      "expected a live file reader or writer owner");
+    struct stat info;
+    if (fstat(cursor->fd, &info) < 0)
+        return os_failed(arena, "stream-info", cursor->path, errno, cursor->observed, !cursor->fault);
+    if (info.st_blksize > 0 && (uintmax_t)info.st_blksize > (uint64_t)INT64_MAX)
+        return os_failed(arena, "stream-info", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+    errno = 0;
+    bool tty = (isatty(cursor->fd) == 1);
+    return atom_expr3(arena, atom_symbol(arena, "fs:stream-observed"),
+                      atom_int(arena, (int64_t)info.st_blksize),
+                      tty ? atom_true(arena) : atom_false(arena));
+}
+
 bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
                    Atom **args, uint32_t nargs, CettaCallOutcome *out) {
     if (!head || head->kind != ATOM_SYMBOL) return false;
@@ -2067,7 +2403,9 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         bool os_encode_op = atom_is_symbol(head, "__cetta_lib_fs_os_encode");
         bool os_decode_op = atom_is_symbol(head, "__cetta_lib_fs_os_decode");
         bool make_dir_op = atom_is_symbol(head, "__cetta_lib_fs_make_directory");
-        if (!abi && !apply && !glob_op && !os_encode_op && !os_decode_op && !make_dir_op) return false;
+        bool stream_info_op = atom_is_symbol(head, "__cetta_lib_fs_stream_info");
+        if (!abi && !apply && !glob_op && !os_encode_op && !os_decode_op &&
+            !make_dir_op && !stream_info_op) return false;
         if (eval_native_interrupted()) {
             *out = cetta_call_interrupted();
             return true;
@@ -2076,6 +2414,7 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
             os_encode_op ? fs_os_encode_op(arena, args, nargs) :
             os_decode_op ? fs_os_decode_op(arena, args, nargs) :
             make_dir_op ? fs_make_directory_op(arena, args, nargs) :
+            stream_info_op ? fs_stream_info_op(ctx, arena, args, nargs) :
             abi && nargs == 1u ? landlock_abi(arena) :
             apply && nargs == 2u ? landlock_apply(arena, args[0], args[1]) :
             os_failed(arena, "landlock-arguments", "", EINVAL, 0, true);

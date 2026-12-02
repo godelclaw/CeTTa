@@ -68,6 +68,8 @@
 (= (fs:glob $pattern) (__cetta_lib_fs_glob $pattern))
 (= (fs:glob $pattern $recursive $include-hidden) (__cetta_lib_fs_glob $pattern $recursive $include-hidden))
 (= (fs:glob $pattern $recursive $include-hidden $root-dir) (__cetta_lib_fs_glob $pattern $recursive $include-hidden $root-dir))
+(= (fs:glob $pattern $recursive $include-hidden $root-dir $mode) (__cetta_lib_fs_glob $pattern $recursive $include-hidden $root-dir $mode))
 (= (fs:os-encode $value) (__cetta_lib_fs_os_encode $value))
 (= (fs:os-decode $value) (__cetta_lib_fs_os_decode $value))
 (= (fs:make-directory $path $mode) (__cetta_lib_fs_make_directory $path $mode))
+(= (fs:stream-info $owner) (__cetta_lib_fs_stream_info $owner))

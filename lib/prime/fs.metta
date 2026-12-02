@@ -413,19 +413,33 @@
 ; lstat for literal paths and non-directory wildcards so broken symlinks match,
 ; stat-following S_ISDIR for trailing slashes and intermediate wildcard segments,
 ; and empty matches for missing or unreadable paths).
-; Returns (fs:glob-matches (PATH ...)) or (fs:failed ...).
+; The 1-, 3-, and 4-argument forms preserve the raw POSIX byte default.
+; The optional 5th argument explicitly selects the call-boundary representation:
+;   - raw: NUL-free raw POSIX bytes in and out (default),
+;   - surrogatepass: CPython 3.12 str mode (surrogatepass UTF-8 in/out, fnmatch
+;     in codepoint space, cetta_fs_os_encode/decode at syscall boundaries; NUL
+;     or non-PEP-383 surrogates return empty on lexists/isdir and fail with
+;     (fs:failed fs:value-error ...) or (fs:unicode-encode-error ...) only when
+;     scandir/opendir is reached),
+;   - bytes: CPython 3.12 bytes mode (raw byte string or dense rank-1 U8 byte
+;     tensor in, byte-wise fnmatch, raw byte strings out, exact scandir NUL split).
+; Returns (fs:glob-matches (PATH ...)), (fs:unicode-encode-error ...), or (fs:failed ...).
 (: __cetta_lib_fs_glob (-> Atom Atom))
 (: __cetta_lib_fs_glob (-> Atom Atom Atom Atom))
 (: __cetta_lib_fs_glob (-> Atom Atom Atom Atom Atom))
+(: __cetta_lib_fs_glob (-> Atom Atom Atom Atom Atom Atom))
 (: fs:glob (-> %Undefined% Atom))
 (: fs:glob (-> %Undefined% %Undefined% %Undefined% Atom))
 (: fs:glob (-> %Undefined% %Undefined% %Undefined% %Undefined% Atom))
+(: fs:glob (-> %Undefined% %Undefined% %Undefined% %Undefined% %Undefined% Atom))
 (= (fs:glob $pattern)
    (function (chain (eval (__cetta_lib_fs_glob $pattern)) $result (return $result)){$result}))
 (= (fs:glob $pattern $recursive $include-hidden)
    (function (chain (eval (__cetta_lib_fs_glob $pattern $recursive $include-hidden)) $result (return $result)){$result}))
 (= (fs:glob $pattern $recursive $include-hidden $root-dir)
    (function (chain (eval (__cetta_lib_fs_glob $pattern $recursive $include-hidden $root-dir)) $result (return $result)){$result}))
+(= (fs:glob $pattern $recursive $include-hidden $root-dir $mode)
+   (function (chain (eval (__cetta_lib_fs_glob $pattern $recursive $include-hidden $root-dir $mode)) $result (return $result)){$result}))
 
 ; Pure POSIX UTF-8 surrogateescape path codec (matching CPython 3.12
 ; os.fsencode / os.fsdecode on UTF-8 POSIX locales). Embedded NUL is accepted
@@ -464,3 +478,11 @@
 (: fs:make-directory (-> %Undefined% %Undefined% Atom))
 (= (fs:make-directory $path $mode)
    (function (chain (eval (__cetta_lib_fs_make_directory $path $mode)) $result (return $result)){$result}))
+
+; Read-only descriptor observation for a live file-writer or file-reader owner:
+; returns (fs:stream-observed BLOCK-SIZE IS-TTY) with st_blksize from fstat(2)
+; and terminal status from isatty(3), or (fs:failed ...) without mutating the handle.
+(: __cetta_lib_fs_stream_info (-> Atom Atom))
+(: fs:stream-info (-> %Undefined% Atom))
+(= (fs:stream-info $owner)
+   (function (chain (eval (__cetta_lib_fs_stream_info $owner)) $result (return $result)){$result}))
