@@ -536,6 +536,25 @@ $(error ENABLE_CHROMA=1 requires CHROMA_LIB_DIR or CHROMA_LIBS pointing to libch
 endif
 endif
 
+# Optional zlib support for RFC 1952 gzip compression in lib/tar.
+ENABLE_ZLIB ?= auto
+ifneq ($(filter $(ENABLE_ZLIB),auto 0 1),$(ENABLE_ZLIB))
+$(error ENABLE_ZLIB must be auto, 0, or 1)
+endif
+ZLIB_PKG_AVAILABLE := $(shell pkg-config --exists zlib 2>/dev/null && printf '%s' 1 || ([ -f /usr/include/zlib.h ] && printf '%s' 1 || printf '%s' 0))
+ZLIB_ENABLED := 0
+ifeq ($(ENABLE_ZLIB),auto)
+ZLIB_ENABLED := $(ZLIB_PKG_AVAILABLE)
+else ifeq ($(ENABLE_ZLIB),1)
+ZLIB_ENABLED := 1
+endif
+ZLIB_CFLAGS =
+ZLIB_LDFLAGS =
+ifeq ($(ZLIB_ENABLED),1)
+ZLIB_CFLAGS := $(shell pkg-config --cflags zlib 2>/dev/null)
+ZLIB_LDFLAGS := $(shell pkg-config --libs zlib 2>/dev/null || printf '%s' -lz)
+endif
+
 PY_CFLAGS =
 PY_LDFLAGS =
 PY_RPATH =
@@ -840,7 +859,7 @@ PROC_FORK_SPAWN_CPPFLAGS =
 ifeq ($(CETTA_PROC_FORK_SPAWN),1)
 PROC_FORK_SPAWN_CPPFLAGS = -DCETTA_PROC_FORK_SPAWN=1
 endif
-CPPFLAGS = -Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(PROVENANCE_CPPFLAGS) $(PRIME_RECEIPT_INDEX_CPPFLAGS) $(PRIME_NEED_HEAP_INDEX_CPPFLAGS) $(PRIME_NEED_CLOSURE_CAPTURE_CPPFLAGS) $(PRIME_EVAL_STACK_CPPFLAGS) $(PROC_FORK_SPAWN_CPPFLAGS) -DCETTA_PYTHON_V1_FRONTEND_ONLY -DCETTA_MANAGED_SYMBOLS=$(ENABLE_MANAGED_SYMBOLS) -DCETTA_SYMBOL_READ_COVERAGE=$(ENABLE_SYMBOL_READ_COVERAGE) -include $(BUILD_CONFIG_HEADER)
+CPPFLAGS = -Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) $(PROVENANCE_CPPFLAGS) $(PRIME_RECEIPT_INDEX_CPPFLAGS) $(PRIME_NEED_HEAP_INDEX_CPPFLAGS) $(PRIME_NEED_CLOSURE_CAPTURE_CPPFLAGS) $(PRIME_EVAL_STACK_CPPFLAGS) $(PROC_FORK_SPAWN_CPPFLAGS) -DCETTA_PYTHON_V1_FRONTEND_ONLY -DCETTA_MANAGED_SYMBOLS=$(ENABLE_MANAGED_SYMBOLS) -DCETTA_SYMBOL_READ_COVERAGE=$(ENABLE_SYMBOL_READ_COVERAGE) -include $(BUILD_CONFIG_HEADER)
 ifeq ($(CETTA_INTERACTION_COMMIT_CHECKED),1)
 CPPFLAGS += -Dia_commit_run_CHECKED=1
 endif
@@ -868,7 +887,7 @@ CFLAGS = -O3 -Wall -Werror -std=c11 -pthread $(OPTIMIZE_CFLAGS)
 DEPFLAGS = -MMD -MP
 # Libraries a binary does not use are not recorded as its dependencies, with
 # either compiler (some distributions' gcc passes this by default).
-LDFLAGS = -Wl,--as-needed $(BRIDGE_LDFLAGS) -ldl -lm -pthread $(GMP_LDFLAGS) $(LIB_PROLOG_LDFLAGS) $(LIB_PROLOG_RPATH) $(HTTP_LDFLAGS) $(SIWC_LDFLAGS) $(DURABLE_LDFLAGS) $(CHROMA_LDFLAGS) $(PY_LDFLAGS) $(PY_RPATH)
+LDFLAGS = -Wl,--as-needed $(BRIDGE_LDFLAGS) -ldl -lm -pthread $(GMP_LDFLAGS) $(LIB_PROLOG_LDFLAGS) $(LIB_PROLOG_RPATH) $(HTTP_LDFLAGS) $(SIWC_LDFLAGS) $(DURABLE_LDFLAGS) $(CHROMA_LDFLAGS) $(ZLIB_LDFLAGS) $(PY_LDFLAGS) $(PY_RPATH)
 # Where the toolchain packs relative relocations into a bitmap (DT_RELR),
 # the loader reads a few kilobytes at start in place of an entry for every
 # pointer the binary's data holds.
@@ -1160,6 +1179,8 @@ SECP256K1_OBJ = $(foreach variant,$(BUILD_OBJ_TAG).o $(BUILD_OBJ_TAG).stage0.o $
 SRC += src/library_crypto.c src/crypto_primitives.c $(SECP256K1_SRC)
 # lib/toml: TOML 1.1 through the vendored tomlc17 (MIT, vendor/tomlc17).
 SRC += src/library_toml.c vendor/tomlc17/tomlc17.c
+# lib/tar: POSIX/USTAR/GNU/PAX tar archives with optional RFC 1952 gzip.
+SRC += src/library_tar.c
 SECP256K1_CFLAGS := $(filter-out -Werror,$(CFLAGS)) -Wno-unused-function \
 	-DENABLE_MODULE_EXTRAKEYS=1 -DENABLE_MODULE_SCHNORRSIG=1 -DENABLE_MODULE_ECDH=1
 $(SECP256K1_OBJ): CFLAGS := $(SECP256K1_CFLAGS)
@@ -8427,6 +8448,7 @@ $(BUILD_CONFIG_STAMP): $(BUILD_CONFIG_INPUTS)
 	printf '#define CETTA_BUILD_WITH_SIWC %s\n' "$(ENABLE_SIWC)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_DURABLE %s\n' "$(ENABLE_DURABLE)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_CHROMA %s\n' "$(ENABLE_CHROMA)" >> "$$tmp_cfg"; \
+	printf '#define CETTA_BUILD_WITH_ZLIB %s\n' "$(ZLIB_ENABLED)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_JSON_GSLT %s\n' "$(ENABLE_JSON_GSLT)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_CURL %s\n' "$(HTTP_PROVIDER_CURL)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_EMSCRIPTEN %s\n' "$(HTTP_PROVIDER_EMSCRIPTEN)" >> "$$tmp_cfg"; \
@@ -8465,6 +8487,7 @@ $(STAGE0_BUILD_CONFIG_STAMP): $(BUILD_CONFIG_INPUTS)
 	printf '#define CETTA_BUILD_WITH_SIWC %s\n' "$(ENABLE_SIWC)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_DURABLE %s\n' "$(ENABLE_DURABLE)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_CHROMA %s\n' "$(ENABLE_CHROMA)" >> "$$tmp_cfg"; \
+	printf '#define CETTA_BUILD_WITH_ZLIB %s\n' "$(ZLIB_ENABLED)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_JSON_GSLT %s\n' "$(ENABLE_JSON_GSLT)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_CURL %s\n' "$(HTTP_PROVIDER_CURL)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_EMSCRIPTEN %s\n' "$(HTTP_PROVIDER_EMSCRIPTEN)" >> "$$tmp_cfg"; \
@@ -8521,7 +8544,7 @@ endef
 
 
 %.$(BUILD_OBJ_TAG).stage0.o: %.c $(STAGE0_BUILD_CONFIG_HEADER)
-	$(call compile_c_object,-Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) -DCETTA_PYTHON_V1_FRONTEND_ONLY -include $(STAGE0_BUILD_CONFIG_HEADER) $(CFLAGS) $(DEPFLAGS) -DCETTA_NO_STDLIB)
+	$(call compile_c_object,-Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) -DCETTA_PYTHON_V1_FRONTEND_ONLY -include $(STAGE0_BUILD_CONFIG_HEADER) $(CFLAGS) $(DEPFLAGS) -DCETTA_NO_STDLIB)
 
 $(STAGE0_BIN): $(STAGE0_OBJ) $(BRIDGE_DEPS)
 	@mkdir -p $(BOOTSTRAP_TMPDIR) $(dir $@)
@@ -48287,8 +48310,8 @@ PETTA_REFERENCE_VOCABULARY_V1 = tests/support/petta_reference_vocabulary_v1.txt
 LIBRARY_PETTA_PORTABLE_SOURCES_V1 = langdef lib_bnf lib_lbnf lib_module lib_tptp json str
 LIBRARY_PETTA_SPELLING_SOURCES_V1 = $(LIBRARY_PETTA_PORTABLE_SOURCES_V1) float lang list \
 	system fs proc host_io chroma sqlite shell cwp io durable space_service store llm llm/io llm/command llm/compat \
-	re crypto toml postings postings_descriptors tensor tensor_descriptors embedding holkernel mm0kernel
-LIBRARY_PRIME_SPELLING_SOURCES_V1 = json re crypto toml holkernel mm0kernel host_io chroma
+	re crypto toml tar postings postings_descriptors tensor tensor_descriptors embedding holkernel mm0kernel
+LIBRARY_PRIME_SPELLING_SOURCES_V1 = json re crypto toml tar holkernel mm0kernel host_io chroma
 LIBRARY_PETTA_SPELLING_SOURCES_V1 += lib_tensor
 LIBRARY_PRIME_SPELLING_SOURCES_V1 += lib_tensor
 LIBRARY_PRIME_SPELLING_SOURCES_V1 += act

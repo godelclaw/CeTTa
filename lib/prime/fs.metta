@@ -279,14 +279,28 @@
    (function (chain (eval (__cetta_lib_fs_access $path $permissions)) $result
      (return $result)){$result}))
 
-; Path.mkdir(mode, parents=True, exist_ok=True) as Python 3.12 runs it: missing
+; Path.mkdir(mode, parents, exist_ok) as Python 3.12 runs it: 2-arg form uses
+; parents=True, exist_ok=True; 4-arg form passes explicit booleans. Missing
 ; parents get mode 0777 (511) and the last directory the given mode, both
-; narrowed by the umask. An existing directory is accepted; any other refusal
-; is (fs:failed ...) naming the directory whose mkdir refused.
+; narrowed by the umask. Any refusal is (fs:failed ...) naming the directory.
 (: __cetta_lib_fs_make_directories (-> Atom Atom Atom))
+(: __cetta_lib_fs_make_directories (-> Atom Atom Atom Atom Atom))
 (: fs:make-directories (-> %Undefined% %Undefined% Atom))
+(: fs:make-directories (-> %Undefined% %Undefined% %Undefined% %Undefined% Atom))
 (= (fs:make-directories $path $mode)
    (function (chain (eval (__cetta_lib_fs_make_directories $path $mode)) $result
+     (return $result)){$result}))
+(= (fs:make-directories $path $mode $parents $exist-ok)
+   (function (chain (eval (__cetta_lib_fs_make_directories $path $mode $parents $exist-ok)) $result
+     (return $result)){$result}))
+
+; Resolve PATH to an absolute path following symbolic links, matching POSIX
+; Path.resolve(strict=...). MODE is strict or non-strict. Returns
+; (fs:resolved CANONICAL) or (fs:failed ...), using fs:loop on symlink cycles.
+(: __cetta_lib_fs_resolve_path (-> Atom Atom Atom))
+(: fs:resolve-path (-> %Undefined% %Undefined% Atom))
+(= (fs:resolve-path $path $mode)
+   (function (chain (eval (__cetta_lib_fs_resolve_path $path $mode)) $result
      (return $result)){$result}))
 
 ; A walker owns every open directory in its traversal. current observes the

@@ -834,17 +834,18 @@ static bool is_directory(const char *path) {
     return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
 }
 
-/* Path.mkdir(mode, parents=True, exist_ok) as Python 3.12 runs it. A missing
- * parent is made with mode 0777 before the path is tried once more; an
- * existing directory is accepted; any other refusal keeps its errno and
- * names the path whose mkdir refused. The umask narrows both modes. */
-static int make_directory(const char *path, mode_t mode, bool exist_ok, char **refused) {
+/* Path.mkdir(mode, parents, exist_ok) as Python 3.12 runs it. When parents is
+ * true, a missing parent is made with mode 0777 before the path is tried once
+ * more; when exist_ok is true, an existing directory is accepted; any other
+ * refusal keeps its errno and names the path whose mkdir refused. The umask
+ * narrows both modes. */
+static int make_directory(const char *path, mode_t mode, bool parents, bool exist_ok, char **refused) {
     if (mkdir(path, mode) == 0) return 0;
     int code = errno;
-    if (code == ENOENT) {
+    if (code == ENOENT && parents) {
         char *parent = pathlib_parent(path);
         if (!parent) goto refuse;
-        int status = make_directory(parent, 0777, true, refused);
+        int status = make_directory(parent, 0777, true, true, refused);
         free(parent);
         if (status) return status;
         if (mkdir(path, mode) == 0) return 0;
@@ -857,15 +858,261 @@ refuse:
     return code;
 }
 
-static Atom *make_directories(Arena *arena, const char *path, mode_t mode) {
+static Atom *make_directories_ex(Arena *arena, const char *path, mode_t mode,
+                                 bool parents, bool exist_ok) {
     char *spelling = pathlib_spelling(path), *refused = NULL;
     if (!spelling) return os_failed(arena, "make-directories", path, ENOMEM, 0u, true);
-    int code = make_directory(spelling, mode, true, &refused);
+    int code = make_directory(spelling, mode, parents, exist_ok, &refused);
     Atom *value = code ? os_failed(arena, "make-directories", refused ? refused : spelling,
                                    code, 0u, true) : atom_unit(arena);
     free(refused);
     free(spelling);
     return value;
+}
+
+typedef struct {
+    char *link;
+    char *target; /* NULL while actively resolving (cycle detection) */
+} ResolveSeen;
+
+typedef struct {
+    ResolveSeen *items;
+    size_t count;
+    size_t cap;
+} ResolveSeenTable;
+
+static void resolve_seen_free(ResolveSeenTable *t) {
+    for (size_t i = 0u; i < t->count; i++) {
+        free(t->items[i].link);
+        free(t->items[i].target);
+    }
+    free(t->items);
+    t->items = NULL;
+    t->count = 0u;
+    t->cap = 0u;
+}
+
+static ssize_t resolve_seen_find(const ResolveSeenTable *t, const char *link) {
+    for (size_t i = 0u; i < t->count; i++) {
+        if (strcmp(t->items[i].link, link) == 0) return (ssize_t)i;
+    }
+    return -1;
+}
+
+static ssize_t resolve_seen_insert(ResolveSeenTable *t, const char *link) {
+    if (t->count == t->cap) {
+        size_t ncap = t->cap ? t->cap * 2u : 16u;
+        ResolveSeen *ni = realloc(t->items, ncap * sizeof(*ni));
+        if (!ni) return -1;
+        t->items = ni;
+        t->cap = ncap;
+    }
+    char *copy = strdup(link);
+    if (!copy) return -1;
+    size_t idx = t->count++;
+    t->items[idx].link = copy;
+    t->items[idx].target = NULL;
+    return (ssize_t)idx;
+}
+
+static char *resolve_getcwd(int *err_out) {
+    size_t cap = 256u;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf) { *err_out = ENOMEM; return NULL; }
+        if (getcwd(buf, cap)) return buf;
+        int e = errno;
+        free(buf);
+        if (e != ERANGE || cap >= (size_t)1u << 20) {
+            *err_out = e;
+            return NULL;
+        }
+        cap *= 2u;
+    }
+}
+
+static char *resolve_readlink(const char *path, int *err_out) {
+    size_t cap = 256u;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf) { *err_out = ENOMEM; return NULL; }
+        ssize_t n = readlink(path, buf, cap - 1u);
+        if (n < 0) {
+            *err_out = errno;
+            free(buf);
+            return NULL;
+        }
+        if ((size_t)n < cap - 1u) {
+            buf[n] = '\0';
+            return buf;
+        }
+        free(buf);
+        if (cap >= (size_t)1u << 20) {
+            *err_out = ENAMETOOLONG;
+            return NULL;
+        }
+        cap *= 2u;
+    }
+}
+
+static char *resolve_join_comp(const char *base, const char *comp, size_t clen) {
+    size_t blen = strlen(base);
+    bool need_sep = !(blen == 1u && base[0] == '/');
+    char *out = malloc(blen + (need_sep ? 1u : 0u) + clen + 1u);
+    if (!out) return NULL;
+    memcpy(out, base, blen);
+    size_t pos = blen;
+    if (need_sep) out[pos++] = '/';
+    memcpy(out + pos, comp, clen);
+    out[pos + clen] = '\0';
+    return out;
+}
+
+static void resolve_pop_parent(char *base) {
+    size_t len = strlen(base);
+    while (len > 1u && base[len - 1u] == '/') base[--len] = '\0';
+    if (len <= 1u) return;
+    char *slash = strrchr(base, '/');
+    if (!slash || slash == base) {
+        base[0] = '/';
+        base[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+}
+
+static int resolve_walk(char **base_io, const char *rest, bool strict,
+                        ResolveSeenTable *seen, unsigned depth, char **fail_path) {
+    if (depth > 64u) {
+        *fail_path = strdup(*base_io);
+        return ELOOP;
+    }
+    const char *p = rest;
+    if (*p == '/') {
+        char *root = strdup("/");
+        if (!root) return ENOMEM;
+        free(*base_io);
+        *base_io = root;
+        while (*p == '/') p++;
+    }
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        const char *next_rest = slash ? slash + 1 : "";
+        if (clen == 1u && p[0] == '.') {
+            p = next_rest;
+            continue;
+        }
+        if (clen == 2u && p[0] == '.' && p[1] == '.') {
+            resolve_pop_parent(*base_io);
+            p = next_rest;
+            continue;
+        }
+        char *candidate = resolve_join_comp(*base_io, p, clen);
+        if (!candidate) return ENOMEM;
+        struct stat st;
+        bool is_link = false;
+        if (lstat(candidate, &st) == 0) {
+            is_link = S_ISLNK(st.st_mode);
+        } else {
+            int e = errno;
+            if (strict) {
+                *fail_path = candidate;
+                return e;
+            }
+            /* non-strict: accept unresolved component and keep normalizing */
+            is_link = false;
+        }
+        if (!is_link) {
+            free(*base_io);
+            *base_io = candidate;
+            p = next_rest;
+            continue;
+        }
+        ssize_t found = resolve_seen_find(seen, candidate);
+        if (found >= 0) {
+            if (seen->items[found].target != NULL) {
+                char *cached = strdup(seen->items[found].target);
+                free(candidate);
+                if (!cached) return ENOMEM;
+                free(*base_io);
+                *base_io = cached;
+                p = next_rest;
+                continue;
+            }
+            /* Symlink loop detected (matches Path.resolve RuntimeError in both modes) */
+            if (*next_rest) {
+                char *full = resolve_join_comp(candidate, next_rest, strlen(next_rest));
+                free(candidate);
+                *fail_path = full;
+            } else {
+                *fail_path = candidate;
+            }
+            return ELOOP;
+        }
+        int rl_err = 0;
+        char *target = resolve_readlink(candidate, &rl_err);
+        if (!target) {
+            if (strict) {
+                *fail_path = candidate;
+                return rl_err;
+            }
+            free(*base_io);
+            *base_io = candidate;
+            p = next_rest;
+            continue;
+        }
+        ssize_t slot = resolve_seen_insert(seen, candidate);
+        if (slot < 0) {
+            free(target);
+            free(candidate);
+            return ENOMEM;
+        }
+        int rc = resolve_walk(base_io, target, strict, seen, depth + 1u, fail_path);
+        free(target);
+        if (rc != 0) {
+            free(candidate);
+            return rc;
+        }
+        char *resolved_copy = strdup(*base_io);
+        free(candidate);
+        if (!resolved_copy) return ENOMEM;
+        seen->items[slot].target = resolved_copy;
+        p = next_rest;
+    }
+    return 0;
+}
+
+static Atom *resolve_path_op(Arena *arena, const char *path, bool strict) {
+    char *base = NULL;
+    const char *rest = path;
+    if (path[0] == '/') {
+        base = strdup("/");
+        if (!base) return os_failed(arena, "resolve-path", path, ENOMEM, 0u, true);
+        rest = path + 1;
+    } else {
+        int cwd_err = 0;
+        base = resolve_getcwd(&cwd_err);
+        if (!base) return os_failed(arena, "resolve-path", path, cwd_err, 0u, true);
+    }
+    ResolveSeenTable seen = {0};
+    char *fail_path = NULL;
+    int rc = resolve_walk(&base, rest, strict, &seen, 0u, &fail_path);
+    resolve_seen_free(&seen);
+    Atom *result = NULL;
+    if (rc == 0) {
+        result = atom_expr2(arena, atom_symbol(arena, "fs:resolved"), atom_string(arena, base));
+    } else if (rc == ELOOP) {
+        result = failed(arena, "fs:loop", "resolve-path", fail_path ? fail_path : path,
+                        ELOOP, 0u, true, strerror(ELOOP));
+    } else {
+        result = os_failed(arena, "resolve-path", fail_path ? fail_path : path, rc, 0u, true);
+    }
+    free(fail_path);
+    free(base);
+    return result;
 }
 
 /* follow and no-follow, each also with a -modified variant that adds the
@@ -915,6 +1162,7 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         op == g_builtin_syms.lib_fs_lock ? "lock" :
         op == g_builtin_syms.lib_fs_unlock ? "unlock" :
         op == g_builtin_syms.lib_fs_make_directories ? "make-directories" :
+        op == g_builtin_syms.lib_fs_resolve_path ? "resolve-path" :
         op == g_builtin_syms.lib_fs_set_mode ? "set-mode" :
         op == g_builtin_syms.lib_fs_remove ? "remove" :
         op == g_builtin_syms.lib_fs_access ? "access" :
@@ -941,9 +1189,11 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         op == g_builtin_syms.lib_fs_read_chunk || op == g_builtin_syms.lib_fs_walk_step ||
         op == g_builtin_syms.lib_fs_walk_metadata || op == g_builtin_syms.lib_fs_write_all ||
         op == g_builtin_syms.lib_fs_lock || op == g_builtin_syms.lib_fs_make_directories ||
+        op == g_builtin_syms.lib_fs_resolve_path ||
         op == g_builtin_syms.lib_fs_set_mode || op == g_builtin_syms.lib_fs_access ? 2u : 1u;
     if (op == g_builtin_syms.lib_fs_open_read && nargs == 2u) arity = 2u;
     if (op == g_builtin_syms.lib_fs_read_chunk && nargs == 3u) arity = 3u;
+    if (op == g_builtin_syms.lib_fs_make_directories && nargs == 4u) arity = 4u;
     const char *path = nargs ? path_arg(args[0]) : NULL;
     uint64_t observed = 0u;
     bool position_known = true;
@@ -981,14 +1231,38 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
                            : atom_symbol(arena, "fs:mode-set");
         goto completed;
     }
+    if (op == g_builtin_syms.lib_fs_resolve_path) {
+        bool strict = atom_is_symbol(args[1], "strict");
+        bool non_strict = atom_is_symbol(args[1], "non-strict");
+        if (!path || (!strict && !non_strict)) goto argument;
+        value = resolve_path_op(arena, path, strict);
+        goto completed;
+    }
     if (op == g_builtin_syms.lib_fs_open_write || op == g_builtin_syms.lib_fs_make_directories) {
         int flags = 0;
         mode_t mode;
         bool writer = op == g_builtin_syms.lib_fs_open_write;
         if (!path || (writer && !writer_flags(args[1], &flags)) ||
             !mode_arg(args[writer ? 2 : 1], &mode)) goto argument;
-        value = writer ? open_cursor(ctx, arena, path, writer_kind, flags, mode, false)
-                       : make_directories(arena, path, mode);
+        if (writer) {
+            value = open_cursor(ctx, arena, path, writer_kind, flags, mode, false);
+        } else {
+            bool parents = true;
+            bool exist_ok = true;
+            if (nargs == 4u) {
+                if (args[2]->kind == ATOM_GROUNDED && args[2]->ground.gkind == GV_BOOL)
+                    parents = args[2]->ground.bval;
+                else if (atom_is_symbol(args[2], "True") || atom_is_symbol(args[2], "true")) parents = true;
+                else if (atom_is_symbol(args[2], "False") || atom_is_symbol(args[2], "false")) parents = false;
+                else goto argument;
+                if (args[3]->kind == ATOM_GROUNDED && args[3]->ground.gkind == GV_BOOL)
+                    exist_ok = args[3]->ground.bval;
+                else if (atom_is_symbol(args[3], "True") || atom_is_symbol(args[3], "true")) exist_ok = true;
+                else if (atom_is_symbol(args[3], "False") || atom_is_symbol(args[3], "false")) exist_ok = false;
+                else goto argument;
+            }
+            value = make_directories_ex(arena, path, mode, parents, exist_ok);
+        }
         goto completed;
     }
     if (op == g_builtin_syms.lib_fs_metadata || op == g_builtin_syms.lib_fs_open_read ||

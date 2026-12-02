@@ -971,6 +971,8 @@
   (query-head __cetta_lib_fs_lock world-write)
   (query-head __cetta_lib_fs_unlock world-write)
   (query-head __cetta_lib_fs_make_directories world-write)
+  (query-head __cetta_lib_fs_resolve_path relational-query)
+  (query-head __cetta_lib_tar world-write)
   (query-head __cetta_lib_fs_set_mode world-write)
   (query-head __cetta_lib_fs_remove world-write)
   (query-head __cetta_lib_fs_access relational-query)

@@ -425,6 +425,7 @@
     cesta_table_apply_0(lib_fs_lock, "__cetta_lib_fs_lock") \
     cesta_table_apply_0(lib_fs_unlock, "__cetta_lib_fs_unlock") \
     cesta_table_apply_0(lib_fs_make_directories, "__cetta_lib_fs_make_directories") \
+    cesta_table_apply_0(lib_fs_resolve_path, "__cetta_lib_fs_resolve_path") \
     cesta_table_apply_0(lib_fs_set_mode, "__cetta_lib_fs_set_mode") \
     cesta_table_apply_0(lib_fs_remove, "__cetta_lib_fs_remove") \
     cesta_table_apply_0(lib_fs_access, "__cetta_lib_fs_access") \
@@ -466,6 +467,7 @@
     cesta_table_apply_0(lib_re, "__cetta_lib_re") \
     cesta_table_apply_0(lib_crypto, "__cetta_lib_crypto") \
     cesta_table_apply_0(lib_toml, "__cetta_lib_toml") \
+    cesta_table_apply_0(lib_tar, "__cetta_lib_tar") \
     cesta_table_apply_0(lib_lts_he_transitions, "__cetta_lib_lts_he_transitions") \
     cesta_table_apply_0(lib_lts_he_step_rules, "__cetta_lib_lts_he_step_rules") \
     cesta_table_apply_0(lib_lts_rho_transitions, "__cetta_lib_lts_rho_transitions") \

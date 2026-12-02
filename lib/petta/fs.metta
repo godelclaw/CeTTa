@@ -43,6 +43,8 @@
 (= (fs:remove $path) (__cetta_lib_fs_remove $path))
 (= (fs:access $path $permissions) (__cetta_lib_fs_access $path $permissions))
 (= (fs:make-directories $path $mode) (__cetta_lib_fs_make_directories $path $mode))
+(= (fs:make-directories $path $mode $parents $exist-ok) (__cetta_lib_fs_make_directories $path $mode $parents $exist-ok))
+(= (fs:resolve-path $path $mode) (__cetta_lib_fs_resolve_path $path $mode))
 (= (fs:walk-open $path) (__cetta_lib_fs_walk_open $path))
 (= (fs:walk-current $owner) (__cetta_lib_fs_walk_current $owner))
 (= (fs:walk-step $owner $action) (__cetta_lib_fs_walk_step $owner $action))

@@ -46,6 +46,7 @@
 #include "library_tensor.h"
 #include "library_crypto.h"
 #include "library_toml.h"
+#include "library_tar.h"
 #include "library_group.h"
 #include "library_re.h"
 #include "library_proc_run.h"
@@ -311,6 +312,7 @@ enum {
 #define CETTA_LIBRARY_HOST_IO (UINT64_C(1) << 55)
 #define CETTA_LIBRARY_CHROMA (UINT64_C(1) << 56)
 #define CETTA_LIBRARY_FLOAT (UINT64_C(1) << 57)
+#define CETTA_LIBRARY_TAR (UINT64_C(1) << 59)
 
 _Static_assert(((CETTA_LIBRARY_ASP | CETTA_LIBRARY_CLINGO |
                  CETTA_LIBRARY_PROVENANCE | CETTA_LIBRARY_SAT |
@@ -367,6 +369,7 @@ static const CettaLibrarySpec CETTA_LIBRARIES[] = {
     {"tensor", CETTA_LIBRARY_TENSOR, NULL},
     {"crypto", CETTA_LIBRARY_CRYPTO, NULL},
     {"toml", CETTA_LIBRARY_TOML, NULL},
+    {"tar", CETTA_LIBRARY_TAR, NULL},
     {"lang", CETTA_LIBRARY_LANG, NULL},
     {"py", CETTA_LIBRARY_PY, NULL},
     {"lts", CETTA_LIBRARY_LTS, NULL},
@@ -14550,6 +14553,8 @@ bool cetta_library_call_native(CettaLibraryContext *ctx, Space *space,
         cetta_crypto_call(ctx, a, head, args, nargs, out)) return true;
     if (ctx && (ctx->active_mask & CETTA_LIBRARY_TOML) &&
         cetta_toml_call(ctx, a, head, args, nargs, out)) return true;
+    if (ctx && (ctx->active_mask & CETTA_LIBRARY_TAR) &&
+        cetta_tar_call(ctx, a, head, args, nargs, out)) return true;
     if (ctx && (ctx->active_mask & CETTA_LIBRARY_FS) &&
         cetta_fs_call(ctx, a, head, args, nargs, out)) return true;
     if (ctx && (ctx->active_mask & CETTA_LIBRARY_HOST_IO) &&

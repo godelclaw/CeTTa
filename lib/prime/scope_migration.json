@@ -70,8 +70,8 @@
     {
       "source": "fs.metta",
       "output": "fs.metta",
-      "source_sha256": "fa8f1f437ae1f58f4722bfc8200a1f371c9420ce6a9877e8e76ae54a14817df1",
-      "output_sha256": "95ebfb2b0a5ee0df30df85fe972bd1d0842fb8866b96343125827714cbd24fcf",
+      "source_sha256": "9a2690d7a228189956767a3d953c41d0b302a9708cb12c45bf23056b4bfb10b2",
+      "output_sha256": "b0a7063bc91a9362a3589a7c72649bb400d5ae97774f02709cc0dab653069755",
       "edits": 59,
       "code_diagnostics": 0
     },
@@ -86,8 +86,8 @@
     {
       "source": "gslt_execution_contracts.metta",
       "output": "gslt_execution_contracts.metta",
-      "source_sha256": "cd5c78a8f56fc269ed0dc22a4d2dcb1e72a451e969aef455b4865dd958308fa6",
-      "output_sha256": "75f9cd245ea86e899859a95469f7758fb35445502a3594b1cffe9d8615d0d3dc",
+      "source_sha256": "d22bfd44e5f23772ddfa7823eff389ffe62008b2c44ea62b440b7c6b02f8e62f",
+      "output_sha256": "ed965b718d7b3ae081996563bf657fa9a1829a979c7949724104c0741f6410fb",
       "edits": 4,
       "code_diagnostics": 0
     },

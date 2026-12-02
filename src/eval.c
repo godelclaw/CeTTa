@@ -19596,6 +19596,7 @@ static bool hyperpose_external_unsafe_head(Atom *head) {
     return symbol_name_has_prefix(head, "mork:") ||
            symbol_name_has_prefix(head, "durable:") ||
            symbol_name_has_prefix(head, "chroma:") ||
+           symbol_name_has_prefix(head, "tar:") ||
            symbol_name_has_prefix(head, "proc:") ||
            symbol_name_has_prefix(head, "mm2:") ||
            symbol_name_has_prefix(head, "prolog:") ||
@@ -19609,6 +19610,7 @@ static bool hyperpose_external_unsafe_head(Atom *head) {
            symbol_name_equals(head, "fs:try-canonical-path") ||
            symbol_name_equals(head, "fs:try-canonical-from-file") ||
            symbol_name_equals(head, "fs:try-canonical-under") ||
+           symbol_name_equals(head, "fs:resolve-path") ||
            symbol_name_equals(head, "fs:metadata") ||
            symbol_name_equals(head, "fs:open-read") ||
            symbol_name_equals(head, "fs:read-chunk") ||
@@ -19658,6 +19660,7 @@ static bool hyperpose_internal_unsafe_head(SymbolId head_id, Atom *head) {
     return symbol_name_has_prefix(head, "__cetta_lib_mork_") ||
            symbol_name_has_prefix(head, "__cetta_lib_durable_") ||
            symbol_name_has_prefix(head, "__cetta_lib_chroma_") ||
+           symbol_name_equals(head, "__cetta_lib_tar") ||
            symbol_name_has_prefix(head, "__cetta_lib_fs_") ||
            symbol_name_has_prefix(head, "__cetta_lib_proc_") ||
            symbol_name_has_prefix(head, "__cetta_lib_mm2_") ||
