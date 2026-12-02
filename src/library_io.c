@@ -68,10 +68,11 @@ typedef struct CettaIoRequest {
      * ws:listen request with that ID opened.  A received message is assigned
      * to one receive, an accepted connection to one accept.  The tcp:
      * operations are the same on a raw TCP connection (ws_tcp), received in
-     * lines, pieces, or 4-byte big-endian frames (ws_tcp_framing). */
-    enum { WS_CONNECT, WS_RECEIVE, WS_SEND, WS_CLOSE, WS_LISTEN, WS_ACCEPT, WS_STOP } ws_operation;
+     * lines, pieces, 4-byte big-endian frames, or raw bytes (ws_tcp_framing). */
+    enum { WS_CONNECT, WS_RECEIVE, WS_SEND, WS_SHUTDOWN, WS_CLOSE, WS_LISTEN, WS_ACCEPT, WS_STOP } ws_operation;
     bool ws_tcp;
     CettaTcpFraming ws_tcp_framing;
+    CettaTcpShutdownHow ws_shutdown_how;
     uint64_t ws_id, ws_position;
     char *ws_text;
     size_t ws_text_len;
@@ -150,6 +151,7 @@ typedef struct CettaIoWs {
     struct CettaIoWs *next;
     bool tcp;
     CettaTcpFraming tcp_framing;
+    size_t max_bytes;
 } CettaIoWs;
 
 typedef struct CettaIoWsListener {
@@ -1461,11 +1463,22 @@ static void io_ws_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
     switch (r->ws_operation) {
     case WS_CONNECT: ready = state != CETTA_WS_CONNECTING; break;
     case WS_RECEIVE:
-        r->ws_has_text = cetta_ws_take(entry->connection, &r->ws_text, &r->ws_text_len);
-        ready = r->ws_has_text || state == CETTA_WS_CLOSED;
+        if (r->ws_tcp && entry->tcp_framing == CETTA_TCP_BYTES) {
+            size_t limit = r->max_bytes ? r->max_bytes : entry->max_bytes;
+            r->ws_has_text = cetta_ws_take_bytes(entry->connection, limit, &r->ws_text, &r->ws_text_len);
+        } else {
+            r->ws_has_text = cetta_ws_take(entry->connection, &r->ws_text, &r->ws_text_len);
+        }
+        ready = r->ws_has_text || state == CETTA_WS_CLOSED ||
+            (r->ws_tcp && cetta_tcp_shutdown_done(entry->connection, CETTA_TCP_SHUT_RD));
         break;
     case WS_SEND:
         ready = !r->ws_position || cetta_ws_sent(entry->connection, r->ws_position) ||
+            state == CETTA_WS_CLOSED ||
+            (r->ws_tcp && cetta_tcp_shutdown_done(entry->connection, CETTA_TCP_SHUT_WR));
+        break;
+    case WS_SHUTDOWN:
+        ready = cetta_tcp_shutdown_done(entry->connection, r->ws_shutdown_how) ||
             state == CETTA_WS_CLOSED;
         break;
     case WS_CLOSE: ready = state == CETTA_WS_CLOSED; break;
@@ -1895,11 +1908,12 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     return request;
 }
 
-/* (tcp:connect URL CONNECT-TIMEOUT-MS MAX-BYTES lines|pieces|frames-be32) opens
- * a raw TCP connection, tcp://host:port, a TLS one, tls://host:port, or a local
- * unix:///absolute/path one, named by the ID of this request;
- * (tcp:receive CONNECTION), (tcp:send CONNECTION TEXT|BYTES) and
- * (tcp:close CONNECTION) act on it, as on a WebSocket connection. */
+/* (tcp:connect URL CONNECT-TIMEOUT-MS MAX-BYTES lines|pieces|frames-be32|bytes)
+ * opens a raw TCP connection, tcp://host:port, a TLS one, tls://host:port, or a
+ * local unix:///absolute/path one, named by the ID of this request;
+ * (tcp:receive CONNECTION [MAX-BYTES]), (tcp:send CONNECTION TEXT|BYTES),
+ * (tcp:shutdown CONNECTION rd|wr|rdwr) and (tcp:close CONNECTION) act on it,
+ * as on a WebSocket connection. */
 static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *error, size_t error_size) {
     Atom **x = input->expr.elems;
     size_t n = input->expr.len;
@@ -1909,17 +1923,22 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     uint8_t *bytes = NULL;
     size_t bytes_len = 0u;
     bool connect = atom_is_symbol(x[0], "tcp:connect");
+    bool receive_op = atom_is_symbol(x[0], "tcp:receive");
     bool send_op = atom_is_symbol(x[0], "tcp:send");
+    bool shutdown_op = atom_is_symbol(x[0], "tcp:shutdown");
+    bool close_op = atom_is_symbol(x[0], "tcp:close");
     CettaTcpFraming framing = CETTA_TCP_PIECES;
+    CettaTcpShutdownHow shutdown_how = CETTA_TCP_SHUT_RDWR;
+    size_t receive_limit = 0u;
     char *ca_file = NULL;
     if (connect) {
         const char *url = n == 5 || n == 6 ? io_text_arg(x[1]) : NULL;
         bool valid_framing = n >= 5 && (atom_is_symbol(x[4], "lines") || atom_is_symbol(x[4], "pieces") ||
-                                        atom_is_symbol(x[4], "frames-be32"));
+                                        atom_is_symbol(x[4], "frames-be32") || atom_is_symbol(x[4], "bytes"));
         if (!url || !io_nonnegative_int_arg(x[2], &first) || first > (int64_t)UINT32_MAX ||
             !io_nonnegative_int_arg(x[3], &second) || !second || !valid_framing ||
             (n == 6 && !io_connect_options(x[5], &ca_file))) {
-            snprintf(error, error_size, "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32), "
+            snprintf(error, error_size, "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes), "
                      "optionally followed by ((ca-file path))");
             return NULL;
         }
@@ -1929,21 +1948,53 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
             return NULL;
         }
         framing = atom_is_symbol(x[4], "lines") ? CETTA_TCP_LINES
-                : atom_is_symbol(x[4], "frames-be32") ? CETTA_TCP_FRAMES_BE32 : CETTA_TCP_PIECES;
+                : atom_is_symbol(x[4], "frames-be32") ? CETTA_TCP_FRAMES_BE32
+                : atom_is_symbol(x[4], "bytes") ? CETTA_TCP_BYTES : CETTA_TCP_PIECES;
     } else if (n < 2 || !io_nonnegative_int_arg(x[1], &first) ||
                !(entry = io_ws_find(runtime, (uint64_t)first)) || !entry->tcp) {
         snprintf(error, error_size, "expected a TCP connection this runtime opened and has not released");
         return NULL;
-    } else if (atom_is_symbol(x[0], "tcp:receive") ? n != 2 :
-               atom_is_symbol(x[0], "tcp:close") ? n != 2 :
-               !send_op || n != 3 ||
-               (entry->tcp_framing == CETTA_TCP_FRAMES_BE32 ? !io_bytes_arg(x[2], &bytes, &bytes_len)
-                                                            : !(text = io_text_arg(x[2])))) {
-        snprintf(error, error_size, send_op
-                 ? (entry->tcp_framing == CETTA_TCP_FRAMES_BE32 ? "expected (tcp:send connection bytes)"
-                                                                : "expected (tcp:send connection text)")
-                 : atom_is_symbol(x[0], "tcp:close") ? "expected (tcp:close connection)"
-                 : "expected (tcp:receive connection)");
+    } else if (receive_op) {
+        if (entry->tcp_framing == CETTA_TCP_BYTES) {
+            if (n == 3) {
+                if (!io_nonnegative_int_arg(x[2], &second) || second <= 0) {
+                    snprintf(error, error_size, "expected (tcp:receive connection [max-bytes])");
+                    return NULL;
+                }
+                receive_limit = (size_t)second;
+            } else if (n != 2) {
+                snprintf(error, error_size, "expected (tcp:receive connection [max-bytes])");
+                return NULL;
+            }
+        } else if (n != 2) {
+            snprintf(error, error_size, "expected (tcp:receive connection)");
+            return NULL;
+        }
+    } else if (shutdown_op) {
+        if (n != 3) {
+            snprintf(error, error_size, "expected (tcp:shutdown connection rd|wr|rdwr)");
+            return NULL;
+        }
+        if (atom_is_symbol(x[2], "rd")) shutdown_how = CETTA_TCP_SHUT_RD;
+        else if (atom_is_symbol(x[2], "wr")) shutdown_how = CETTA_TCP_SHUT_WR;
+        else if (atom_is_symbol(x[2], "rdwr")) shutdown_how = CETTA_TCP_SHUT_RDWR;
+        else {
+            snprintf(error, error_size, "expected (tcp:shutdown connection rd|wr|rdwr)");
+            return NULL;
+        }
+    } else if (close_op) {
+        if (n != 2) {
+            snprintf(error, error_size, "expected (tcp:close connection)");
+            return NULL;
+        }
+    } else if (!send_op || n != 3 ||
+               ((entry->tcp_framing == CETTA_TCP_FRAMES_BE32 || entry->tcp_framing == CETTA_TCP_BYTES)
+                ? !io_bytes_arg(x[2], &bytes, &bytes_len)
+                : !(text = io_text_arg(x[2])))) {
+        snprintf(error, error_size,
+                 (entry->tcp_framing == CETTA_TCP_FRAMES_BE32 || entry->tcp_framing == CETTA_TCP_BYTES)
+                 ? "expected (tcp:send connection bytes)"
+                 : "expected (tcp:send connection text)");
         return NULL;
     } else if (send_op && entry->tcp_framing == CETTA_TCP_FRAMES_BE32 && bytes_len > UINT32_MAX) {
         free(bytes);
@@ -1970,16 +2021,21 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     }
     request->ws_id = entry->id;
     request->ws_tcp_framing = entry->tcp_framing;
-    if (atom_is_symbol(x[0], "tcp:receive")) {
+    if (receive_op) {
         request->ws_operation = WS_RECEIVE;
+        request->max_bytes = receive_limit;
     } else if (send_op) {
         request->ws_operation = WS_SEND;
-        if (entry->tcp_framing == CETTA_TCP_FRAMES_BE32) {
+        if (entry->tcp_framing == CETTA_TCP_FRAMES_BE32 || entry->tcp_framing == CETTA_TCP_BYTES) {
             request->ws_position = cetta_ws_send(entry->connection, (const char *)bytes, bytes_len);
             free(bytes);
         } else {
             request->ws_position = cetta_ws_send(entry->connection, text, strlen(text));
         }
+    } else if (shutdown_op) {
+        request->ws_operation = WS_SHUTDOWN;
+        request->ws_shutdown_how = shutdown_how;
+        (void)cetta_tcp_shutdown(entry->connection, shutdown_how);
     } else {
         request->ws_operation = WS_CLOSE;
         cetta_ws_close(entry->connection, 1000, "");
@@ -2027,7 +2083,7 @@ static Atom *io_ws_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest 
     bool tcp = r->ws_tcp;
     if (r->ws_operation == WS_RECEIVE && r->ws_has_text) {
         r->ws_has_text = false;
-        if (tcp && r->ws_tcp_framing == CETTA_TCP_FRAMES_BE32) {
+        if (tcp && (r->ws_tcp_framing == CETTA_TCP_FRAMES_BE32 || r->ws_tcp_framing == CETTA_TCP_BYTES)) {
             size_t len = r->ws_text_len;
             uint8_t *data = len ? (uint8_t *)r->ws_text : NULL;
             if (!len) free(r->ws_text);
@@ -2055,6 +2111,13 @@ static Atom *io_ws_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest 
         return atom_expr2(arena, atom_symbol(arena, tcp ? "tcp:connected" : "ws:connected"), connection);
     if (r->ws_operation == WS_SEND && entry && r->ws_position && cetta_ws_sent(entry->connection, r->ws_position))
         return atom_expr2(arena, atom_symbol(arena, tcp ? "tcp:sent" : "ws:sent"), connection);
+    if (r->ws_operation == WS_SHUTDOWN && entry && !closed.transport_code &&
+        cetta_tcp_shutdown_done(entry->connection, r->ws_shutdown_how))
+        return atom_expr2(arena, atom_symbol(arena, "tcp:shut-down"), connection);
+    if (r->ws_operation == WS_SEND && tcp && entry && state != CETTA_WS_CLOSED &&
+        cetta_tcp_shutdown_done(entry->connection, CETTA_TCP_SHUT_WR))
+        return atom_expr3(arena, atom_symbol(arena, "tcp:closed"), connection,
+                          atom_string(arena, "write shut down"));
     if (r->ws_operation == WS_CLOSE) io_ws_drop(runtime, r->ws_id);
     if (closed.transport_code)
         return atom_expr(arena, (Atom *[]){atom_symbol(arena, tcp ? "tcp:failed" : "ws:failed"), connection,
@@ -2158,7 +2221,8 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
         request = io_parse_ws(runtime, input, error, sizeof(error));
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
         (atom_is_symbol(input->expr.elems[0], "tcp:connect") || atom_is_symbol(input->expr.elems[0], "tcp:receive") ||
-         atom_is_symbol(input->expr.elems[0], "tcp:send") || atom_is_symbol(input->expr.elems[0], "tcp:close"))) {
+         atom_is_symbol(input->expr.elems[0], "tcp:send") || atom_is_symbol(input->expr.elems[0], "tcp:shutdown") ||
+         atom_is_symbol(input->expr.elems[0], "tcp:close"))) {
         request = io_parse_tcp(runtime, input, error, sizeof(error));
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
         atom_is_symbol(input->expr.elems[0], "timer:after")) {
@@ -2301,7 +2365,7 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
             return io_error(arena, head, args, nargs, raw ? "raw connection provider unavailable"
                                                                       : "WebSocket provider unavailable");
         }
-        *entry = (CettaIoWs){request->id, connection, runtime->ws, request->ws_tcp, request->ws_tcp_framing};
+        *entry = (CettaIoWs){request->id, connection, runtime->ws, request->ws_tcp, request->ws_tcp_framing, request->max_bytes};
         runtime->ws = entry;
         request->ws_id = request->id;
     }

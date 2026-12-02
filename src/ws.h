@@ -45,8 +45,15 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
 typedef enum {
     CETTA_TCP_PIECES = 0,
     CETTA_TCP_LINES = 1,
-    CETTA_TCP_FRAMES_BE32 = 2
+    CETTA_TCP_FRAMES_BE32 = 2,
+    CETTA_TCP_BYTES = 3
 } CettaTcpFraming;
+
+typedef enum {
+    CETTA_TCP_SHUT_RD = 1,
+    CETTA_TCP_SHUT_WR = 2,
+    CETTA_TCP_SHUT_RDWR = 3
+} CettaTcpShutdownHow;
 
 /* A raw TCP client connection, tcp://host:port, or one over TLS,
  * tls://host:port, through libcurl's connect-only mode.  It takes the queue,
@@ -68,9 +75,16 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
 CettaWsState cetta_ws_state(CettaWsConnection *connection, CettaWsClosed *closed);
 /* Removes the oldest received message; the caller frees *text. */
 bool cetta_ws_take(CettaWsConnection *connection, char **text, size_t *length);
+/* Removes up to max_bytes from the front of the inbox in raw-bytes mode; any
+ * unread tail bytes of the front chunk remain at the front in FIFO order. */
+bool cetta_ws_take_bytes(CettaWsConnection *connection, size_t max_bytes,
+                         char **bytes, size_t *length);
 /* Returns a taken message to the front of the queue, as when the request
  * it was assigned to is cancelled; the connection takes ownership of text. */
 void cetta_ws_untake(CettaWsConnection *connection, char *text, size_t length);
+/* Requests shutdown(fd, SHUT_RD|SHUT_WR|SHUT_RDWR) on a raw TCP connection. */
+bool cetta_tcp_shutdown(CettaWsConnection *connection, CettaTcpShutdownHow how);
+bool cetta_tcp_shutdown_done(CettaWsConnection *connection, CettaTcpShutdownHow how);
 /* Queues one text frame and returns its position in the send order, or 0
  * when the connection is closed or memory is exhausted. */
 uint64_t cetta_ws_send(CettaWsConnection *connection, const char *text, size_t length);

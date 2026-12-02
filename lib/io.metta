@@ -151,8 +151,8 @@
 ; open, further clients wait for one to end. TLS belongs in a proxy in front.
 ;
 ; TCP client connections, each operation one request:
-; (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32) opens
-; a raw tcp://host:port connection, tls://host:port over TLS, or
+; (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes)
+; opens a raw tcp://host:port connection, tls://host:port over TLS, or
 ; unix:///absolute/path local connection, named by this request's ID, and
 ; completes (tcp:connected CONN). With lines or pieces, (tcp:receive CONN)
 ; completes with (tcp:received CONN TEXT): with lines, the next line without
@@ -165,7 +165,16 @@
 ; 4-byte length header and payload arrive without UTF-8 replacement; a frame
 ; longer than max-bytes ends the connection with a reason, and peer EOF with a
 ; partial header or payload ends it with "truncated frame" without delivering
-; incomplete bytes.
+; incomplete bytes. With bytes, (tcp:send CONN BYTES) writes a raw rank-one U8
+; tensor without framing or UTF-8 conversion, and (tcp:receive CONN [MAX-BYTES])
+; completes with (tcp:received CONN BYTES) of up to MAX-BYTES (defaulting to
+; the connection's max-bytes) raw bytes without UTF-8 replacement, leaving
+; unread tail bytes queued in order. Cancelling a pending receive with io:cancel
+; keeps the connection open and preserves unread bytes.
+; (tcp:shutdown CONN rd|wr|rdwr) shuts down the read half, write half, or both
+; halves of an owned TCP connection, waking any pending receive or unsent write
+; promptly, and completes (tcp:shut-down CONN) while leaving the connection
+; owned until (tcp:close CONN).
 ; (tcp:close CONN) completes (tcp:closed CONN REASON) once queued output is
 ; written and releases the connection, also after the peer closed. When the
 ; peer ends a lines/pieces stream, the text left over arrives as a last item,

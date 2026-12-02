@@ -38,6 +38,7 @@ typedef struct WsText {
     struct WsText *next;
     char *bytes;
     size_t length;
+    size_t offset;
 } WsText;
 
 /* A listener's count of live server connections, shared with their
@@ -66,9 +67,11 @@ struct CettaWsConnection {
     size_t inbox_bytes;
     WsText *outbox, *outbox_tail;
     uint64_t queued, sent;
-    /* A raw TCP client's framing mode: pieces, lines, or 4-byte BE frames. */
+    /* A raw TCP client's framing mode: pieces, lines, 4-byte BE frames, or raw bytes. */
     bool raw;
     CettaTcpFraming framing;
+    unsigned shut_requested;
+    unsigned shut_done;
     bool close_requested;
     int close_code;
     char close_reason[124];
@@ -242,7 +245,7 @@ static bool inbox_push(CettaWsConnection *c, const char *message, size_t length,
     }
     if (length) memcpy(bytes, message, length);
     bytes[length] = '\0';
-    *text = (WsText){NULL, bytes, length};
+    *text = (WsText){NULL, bytes, length, 0u};
     pthread_mutex_lock(&c->lock);
     if (c->inbox_tail) c->inbox_tail->next = text; else c->inbox = text;
     c->inbox_tail = text;
@@ -646,11 +649,33 @@ static void *tcp_worker(void *argument) {
     notify(c);
 
     for (;;) {
+        /* Apply any requested socket half/full shutdown immediately on the
+         * worker thread that owns fd, waking any pending receives or sends. */
+        pthread_mutex_lock(&c->lock);
+        unsigned shut_todo = c->shut_requested & ~c->shut_done;
+        pthread_mutex_unlock(&c->lock);
+        if (shut_todo) {
+            int how = (shut_todo == CETTA_TCP_SHUT_RDWR) ? SHUT_RDWR
+                    : (shut_todo == CETTA_TCP_SHUT_RD) ? SHUT_RD : SHUT_WR;
+            if (fd != CURL_SOCKET_BAD) (void)shutdown(fd, how);
+            WsText *dropped = NULL;
+            pthread_mutex_lock(&c->lock);
+            c->shut_done |= shut_todo;
+            if (shut_todo & CETTA_TCP_SHUT_WR) {
+                dropped = c->outbox;
+                c->outbox = c->outbox_tail = NULL;
+                offset = 0u;
+            }
+            pthread_mutex_unlock(&c->lock);
+            texts_free(dropped);
+            notify(c);
+        }
+
         /* Write queued text in order; a close takes effect once it is out. */
         bool want_write = false;
         for (;;) {
             pthread_mutex_lock(&c->lock);
-            WsText *piece = c->outbox;
+            WsText *piece = (c->shut_done & CETTA_TCP_SHUT_WR) ? NULL : c->outbox;
             bool close_due = !piece && c->close_requested;
             pthread_mutex_unlock(&c->lock);
             if (close_due) {
@@ -658,15 +683,17 @@ static void *tcp_worker(void *argument) {
                 goto done;
             }
             if (!piece) break;
-            size_t sent = 0u;
-            code = curl_easy_send(easy, piece->bytes + offset, piece->length - offset, &sent);
-            if (code == CURLE_AGAIN) { want_write = true; break; }
-            if (code != CURLE_OK) {
-                finish(c, 1006, "", 0, code, curl_easy_strerror(code));
-                goto done;
+            if (piece->length > offset) {
+                size_t sent = 0u;
+                code = curl_easy_send(easy, piece->bytes + offset, piece->length - offset, &sent);
+                if (code == CURLE_AGAIN) { want_write = true; break; }
+                if (code != CURLE_OK) {
+                    finish(c, 1006, "", 0, code, curl_easy_strerror(code));
+                    goto done;
+                }
+                offset += sent;
+                if (offset < piece->length) continue;
             }
-            offset += sent;
-            if (offset < piece->length) continue;
             pthread_mutex_lock(&c->lock);
             c->outbox = piece->next;
             if (!c->outbox) c->outbox_tail = NULL;
@@ -678,13 +705,18 @@ static void *tcp_worker(void *argument) {
             notify(c);
         }
 
-        /* Read whatever is there, unless the queue is full. */
+        /* Read whatever is there, unless read-shutdown or the queue is full. */
         pthread_mutex_lock(&c->lock);
-        bool reading = c->inbox_bytes < c->max_message_bytes;
+        bool read_shut = (c->shut_done & CETTA_TCP_SHUT_RD) != 0u;
+        size_t room = (!read_shut && c->inbox_bytes < c->max_message_bytes)
+            ? c->max_message_bytes - c->inbox_bytes : 0u;
+        bool reading = room > 0u;
         pthread_mutex_unlock(&c->lock);
         while (reading) {
+            size_t want = WS_READ_CHUNK;
+            if (c->framing == CETTA_TCP_BYTES && room < want) want = room;
             size_t got = 0u;
-            code = curl_easy_recv(easy, buffer, WS_READ_CHUNK, &got);
+            code = curl_easy_recv(easy, buffer, want, &got);
             if (code == CURLE_AGAIN) break;
             if (code != CURLE_OK) {
                 finish(c, 1006, "", 0, code, curl_easy_strerror(code));
@@ -699,6 +731,10 @@ static void *tcp_worker(void *argument) {
                     }
                     goto done;
                 }
+                if (c->framing == CETTA_TCP_BYTES) {
+                    finish(c, 1000, "", 0, 0, "");
+                    goto done;
+                }
                 /* The peer ended the stream: what is left is the last piece. */
                 if (pending_length && !tcp_push(c, pending, pending_length, &reading)) {
                     tcp_out_of_memory(c);
@@ -706,6 +742,20 @@ static void *tcp_worker(void *argument) {
                 }
                 finish(c, 1000, "", 0, 0, "");
                 goto done;
+            }
+            if (c->framing == CETTA_TCP_BYTES) {
+                if (!inbox_push(c, buffer, got, &reading)) {
+                    tcp_out_of_memory(c);
+                    goto done;
+                }
+                pthread_mutex_lock(&c->lock);
+                bool pending_control = (c->shut_requested & ~c->shut_done) != 0u || c->close_requested;
+                read_shut = (c->shut_done & CETTA_TCP_SHUT_RD) != 0u;
+                room = (!read_shut && !pending_control && c->inbox_bytes < c->max_message_bytes)
+                    ? c->max_message_bytes - c->inbox_bytes : 0u;
+                reading = room > 0u;
+                pthread_mutex_unlock(&c->lock);
+                continue;
             }
             if (pending_length + got > capacity) {
                 size_t grown = capacity ? capacity : 4096u;
@@ -1721,13 +1771,65 @@ bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
     return true;
 }
 
+bool cetta_ws_take_bytes(CettaWsConnection *c, size_t max_bytes,
+                         char **out_bytes, size_t *out_length) {
+    if (!c || max_bytes == 0u) return false;
+    pthread_mutex_lock(&c->lock);
+    WsText *head = c->inbox;
+    while (head && head->offset >= head->length) {
+        c->inbox = head->next;
+        if (!c->inbox) c->inbox_tail = NULL;
+        free(head->bytes);
+        free(head);
+        head = c->inbox;
+    }
+    if (!head) {
+        pthread_mutex_unlock(&c->lock);
+        return false;
+    }
+    bool was_full = c->inbox_bytes >= c->max_message_bytes;
+    size_t avail = head->length - head->offset;
+    size_t take = avail <= max_bytes ? avail : max_bytes;
+    char *result = NULL;
+    if (take == avail && head->offset == 0u) {
+        c->inbox = head->next;
+        if (!c->inbox) c->inbox_tail = NULL;
+        result = head->bytes;
+        free(head);
+    } else {
+        result = malloc(take + 1u);
+        if (!result) {
+            pthread_mutex_unlock(&c->lock);
+            return false;
+        }
+        memcpy(result, head->bytes + head->offset, take);
+        result[take] = '\0';
+        if (take == avail) {
+            c->inbox = head->next;
+            if (!c->inbox) c->inbox_tail = NULL;
+            free(head->bytes);
+            free(head);
+        } else {
+            head->offset += take;
+        }
+    }
+    size_t charge = inbox_charge(c, take);
+    c->inbox_bytes = charge <= c->inbox_bytes ? c->inbox_bytes - charge : 0u;
+    bool resume = was_full && c->inbox_bytes < c->max_message_bytes;
+    pthread_mutex_unlock(&c->lock);
+    *out_bytes = result;
+    *out_length = take;
+    if (resume) poke(c);
+    return true;
+}
+
 void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
     WsText *text = malloc(sizeof(*text));
     if (!text) {
         free(bytes);
         return;
     }
-    *text = (WsText){NULL, bytes, length};
+    *text = (WsText){NULL, bytes, length, 0u};
     pthread_mutex_lock(&c->lock);
     text->next = c->inbox;
     c->inbox = text;
@@ -1735,6 +1837,32 @@ void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
     size_t charge = inbox_charge(c, length);
     c->inbox_bytes = charge <= SIZE_MAX - c->inbox_bytes ? c->inbox_bytes + charge : SIZE_MAX;
     pthread_mutex_unlock(&c->lock);
+}
+
+bool cetta_tcp_shutdown(CettaWsConnection *c, CettaTcpShutdownHow how) {
+    if (!c || !c->raw) return false;
+    unsigned bits = (unsigned)how & 3u;
+    if (!bits) return false;
+    bool closed = false;
+    pthread_mutex_lock(&c->lock);
+    c->shut_requested |= bits;
+    if (c->state == CETTA_WS_CLOSED) {
+        c->shut_done |= bits;
+        closed = true;
+    }
+    pthread_mutex_unlock(&c->lock);
+    poke(c);
+    if (closed) notify(c);
+    return true;
+}
+
+bool cetta_tcp_shutdown_done(CettaWsConnection *c, CettaTcpShutdownHow how) {
+    if (!c) return true;
+    unsigned bits = (unsigned)how & 3u;
+    pthread_mutex_lock(&c->lock);
+    bool done = ((c->shut_done & bits) == bits) || c->state == CETTA_WS_CLOSED;
+    pthread_mutex_unlock(&c->lock);
+    return done;
 }
 
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
@@ -1759,10 +1887,11 @@ uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
         memcpy(copy, bytes, length);
     }
     copy[wire_length] = '\0';
-    *text = (WsText){NULL, copy, wire_length};
+    *text = (WsText){NULL, copy, wire_length, 0u};
     uint64_t position = 0;
     pthread_mutex_lock(&c->lock);
-    if (c->state != CETTA_WS_CLOSED && !c->close_requested) {
+    if (c->state != CETTA_WS_CLOSED && !c->close_requested &&
+        !(c->shut_done & CETTA_TCP_SHUT_WR)) {
         if (c->outbox_tail) c->outbox_tail->next = text; else c->outbox = text;
         c->outbox_tail = text;
         position = ++c->queued;
@@ -1828,9 +1957,21 @@ bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
     (void)c; (void)text; (void)length;
     return false;
 }
+bool cetta_ws_take_bytes(CettaWsConnection *c, size_t max_bytes, char **bytes, size_t *length) {
+    (void)c; (void)max_bytes; (void)bytes; (void)length;
+    return false;
+}
 void cetta_ws_untake(CettaWsConnection *c, char *text, size_t length) {
     (void)c; (void)length;
     free(text);
+}
+bool cetta_tcp_shutdown(CettaWsConnection *c, CettaTcpShutdownHow how) {
+    (void)c; (void)how;
+    return false;
+}
+bool cetta_tcp_shutdown_done(CettaWsConnection *c, CettaTcpShutdownHow how) {
+    (void)c; (void)how;
+    return true;
 }
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *text, size_t length) {
     (void)c; (void)text; (void)length;
