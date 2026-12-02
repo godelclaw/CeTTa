@@ -1,3 +1,15 @@
+;; Inspect the kernel ABI and apply an authored filesystem plan to the
+;; calling thread. Rules for existing sibling threads and open file
+;; descriptors are outside this operation's scope.
+(: __cetta_lib_fs_landlock_abi (-> Atom Atom))
+(: __cetta_lib_fs_landlock_apply (-> Atom Atom Atom))
+(: fs:landlock-abi (-> Atom))
+(: fs:landlock-apply (-> Number Atom Atom))
+(= (fs:landlock-abi)
+   (function (chain (eval (__cetta_lib_fs_landlock_abi ())) $result (return $result))))
+(= (fs:landlock-apply $handled $rules)
+   (function (chain (eval (__cetta_lib_fs_landlock_apply $handled $rules)) $result (return $result))))
+
 (= (fs:read-text $path)
    (function
      (case (__cetta_lib_fs_read_text $path)

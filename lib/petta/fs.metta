@@ -2,6 +2,9 @@
 ; do not edit.  The PeTTa spelling of the library: the same program with the
 ; HE-only native wrappers spelled as PeTTa calls.
 
+(: fs:landlock-apply (-> Number Atom %Undefined%))
+(= (fs:landlock-abi) (__cetta_lib_fs_landlock_abi ()))
+(= (fs:landlock-apply $handled $rules) (__cetta_lib_fs_landlock_apply $handled $rules))
 (= (fs:read-text $path) (__cetta_lib_fs_read_text $path))
 (= (fs:read-text-result $path $max-bytes $errors) (__cetta_lib_fs_read_text_result $path $max-bytes $errors))
 (= (fs:write $path $text) (__cetta_lib_fs_write $path $text))

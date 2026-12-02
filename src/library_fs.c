@@ -14,6 +14,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/landlock.h>)
+#include <linux/landlock.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+#endif
+
 typedef struct {
     int fd;
     DIR *directory;
@@ -116,6 +124,91 @@ static int open_owned_at(int directory, const char *path, int flags, mode_t mode
 
 static int open_owned(const char *path, int flags, mode_t mode) {
     return open_owned_at(AT_FDCWD, path, flags, mode);
+}
+
+static bool positive_mask(const Atom *value, uint64_t *mask) {
+    if (!value || value->kind != ATOM_GROUNDED ||
+        value->ground.gkind != GV_INT || value->ground.ival <= 0)
+        return false;
+    *mask = (uint64_t)value->ground.ival;
+    return true;
+}
+
+static Atom *landlock_abi(Arena *arena) {
+#if defined(SYS_landlock_create_ruleset)
+    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0u,
+                       LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 0)
+        return os_failed(arena, "landlock-abi", "", errno, 0, true);
+    return atom_expr2(arena, atom_symbol(arena, "LandlockAbiV1"),
+                      atom_int(arena, abi));
+#else
+    return os_failed(arena, "landlock-abi", "", ENOSYS, 0, true);
+#endif
+}
+
+/* Rules are prepared on a private fd. A refused rule never leaves an
+ * enforcement layer behind. The final syscall restricts the calling thread
+ * and its descendants. Existing sibling threads keep their own domains. */
+static Atom *landlock_apply(Arena *arena, Atom *mask, Atom *paths) {
+    uint64_t handled;
+    if (!positive_mask(mask, &handled) || paths->kind != ATOM_EXPR)
+        return os_failed(arena, "landlock-plan", "", EINVAL, 0, true);
+#if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_add_rule) && \
+    defined(SYS_landlock_restrict_self)
+    struct landlock_ruleset_attr attributes = {.handled_access_fs = handled};
+    int ruleset = (int)syscall(SYS_landlock_create_ruleset, &attributes,
+                               sizeof(attributes.handled_access_fs), 0u);
+    if (ruleset < 0)
+        return os_failed(arena, "landlock-create", "", errno, 0, true);
+    Atom *failure = NULL;
+    for (uint32_t i = 0; i < paths->expr.len; ++i) {
+        if (eval_native_interrupted()) {
+            (void)close(ruleset);
+            return NULL;
+        }
+        Atom *rule = paths->expr.elems[i];
+        uint64_t allowed;
+        const char *path;
+        if (rule->kind != ATOM_EXPR || rule->expr.len != 3u ||
+            !atom_is_symbol(rule->expr.elems[0], "LandlockPathV1") ||
+            !(path = path_arg(rule->expr.elems[1])) ||
+            !positive_mask(rule->expr.elems[2], &allowed) ||
+            (allowed & ~handled) != 0u) {
+            failure = os_failed(arena, "landlock-rule", "", EINVAL, i, true);
+            break;
+        }
+        int directory = open_owned(path, O_PATH, 0);
+        if (directory < 0) {
+            failure = os_failed(arena, "landlock-open", path, errno, i, true);
+            break;
+        }
+        struct landlock_path_beneath_attr beneath = {
+            .allowed_access = allowed,
+            .parent_fd = directory
+        };
+        int status = (int)syscall(SYS_landlock_add_rule, ruleset,
+                                  LANDLOCK_RULE_PATH_BENEATH, &beneath, 0u);
+        int saved = errno;
+        (void)close(directory);
+        if (status < 0) {
+            failure = os_failed(arena, "landlock-add", path, saved, i, true);
+            break;
+        }
+    }
+    if (!failure && eval_native_interrupted()) {
+        (void)close(ruleset);
+        return NULL;
+    }
+    if (!failure && prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) < 0)
+        failure = os_failed(arena, "landlock-no-new-privs", "", errno, 0, true);
+    if (!failure && syscall(SYS_landlock_restrict_self, ruleset, 0u) < 0)
+        failure = os_failed(arena, "landlock-restrict", "", errno, 0, true);
+    (void)close(ruleset);
+    return failure ? failure : atom_symbol(arena, "LandlockAppliedV1");
+#else
+    return os_failed(arena, "landlock-plan", "", ENOSYS, 0, true);
+#endif
 }
 
 static Atom *open_cursor(CettaLibraryContext *ctx, Arena *arena, const char *path,
@@ -784,7 +877,20 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         op == g_builtin_syms.lib_fs_remove ? "remove" :
         op == g_builtin_syms.lib_fs_access ? "access" :
         op == g_builtin_syms.lib_fs_close ? "close" : NULL;
-    if (!name) return false;
+    if (!name) {
+        bool abi = atom_is_symbol(head, "__cetta_lib_fs_landlock_abi");
+        bool apply = atom_is_symbol(head, "__cetta_lib_fs_landlock_apply");
+        if (!abi && !apply) return false;
+        if (eval_native_interrupted()) {
+            *out = cetta_call_interrupted();
+            return true;
+        }
+        Atom *result = abi && nargs == 1u ? landlock_abi(arena) :
+            apply && nargs == 2u ? landlock_apply(arena, args[0], args[1]) :
+            os_failed(arena, "landlock-arguments", "", EINVAL, 0, true);
+        *out = result ? cetta_call_completed_value(result) : cetta_call_interrupted();
+        return true;
+    }
     if (eval_native_interrupted()) { *out = cetta_call_interrupted(); return true; }
     Atom *value;
     uint32_t arity = op == g_builtin_syms.lib_fs_open_write ? 3u :
