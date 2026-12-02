@@ -39,6 +39,15 @@ typedef struct {
     char os_detail[256];
 } CettaWsClosed;
 
+typedef struct {
+    uint32_t ping_interval_ms;     /* 0 = disabled (default) */
+    uint32_t ping_timeout_ms;      /* 0 = no pong deadline (default) */
+    uint32_t close_timeout_ms;     /* used when has_close_timeout && !close_timeout_unbounded */
+    bool has_close_timeout;        /* false = stock 5000ms close wait default */
+    bool close_timeout_unbounded;  /* true = wait for peer Close/EOF without deadline */
+    bool accept_binary;            /* false = stock 1003 refusal; true = accept binary frames */
+} CettaWsOptions;
+
 /* Starts connecting.  NULL when the provider is unavailable or out of memory.
  * A ca_file names the only certificates TLS trusts, in place of the default
  * store; NULL keeps the default.  headers[0..header_count) are preformatted
@@ -47,6 +56,10 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
                                  size_t max_message_bytes, const char *ca_file,
                                  const char *const *headers, size_t header_count,
                                  int wakeup_fd);
+CettaWsConnection *cetta_ws_open_ex(const char *url, uint32_t connect_timeout_ms,
+                                    size_t max_message_bytes, const char *ca_file,
+                                    const char *const *headers, size_t header_count,
+                                    const CettaWsOptions *options, int wakeup_fd);
 typedef enum {
     CETTA_TCP_PIECES = 0,
     CETTA_TCP_LINES = 1,
@@ -88,6 +101,7 @@ bool cetta_tcp_valid_posix_url(const char *url);
 CettaWsState cetta_ws_state(CettaWsConnection *connection, CettaWsClosed *closed);
 /* Removes the oldest received message; the caller frees *text. */
 bool cetta_ws_take(CettaWsConnection *connection, char **text, size_t *length);
+bool cetta_ws_take_ex(CettaWsConnection *connection, char **text, size_t *length, bool *is_binary);
 /* Removes up to max_bytes from the front of the inbox in raw-bytes mode; any
  * unread tail bytes of the front chunk remain at the front in FIFO order. */
 bool cetta_ws_take_bytes(CettaWsConnection *connection, size_t max_bytes,
@@ -95,12 +109,15 @@ bool cetta_ws_take_bytes(CettaWsConnection *connection, size_t max_bytes,
 /* Returns a taken message to the front of the queue, as when the request
  * it was assigned to is cancelled; the connection takes ownership of text. */
 void cetta_ws_untake(CettaWsConnection *connection, char *text, size_t length);
+void cetta_ws_untake_ex(CettaWsConnection *connection, char *text, size_t length, bool is_binary);
 /* Requests shutdown(fd, SHUT_RD|SHUT_WR|SHUT_RDWR) on a raw TCP connection. */
 bool cetta_tcp_shutdown(CettaWsConnection *connection, CettaTcpShutdownHow how);
 bool cetta_tcp_shutdown_done(CettaWsConnection *connection, CettaTcpShutdownHow how);
 /* Queues one text frame and returns its position in the send order, or 0
  * when the connection is closed or memory is exhausted. */
 uint64_t cetta_ws_send(CettaWsConnection *connection, const char *text, size_t length);
+/* Queues one binary frame (RFC 6455 opcode 0x2) and returns its send-order position. */
+uint64_t cetta_ws_send_binary(CettaWsConnection *connection, const char *bytes, size_t length);
 /* Queues one RFC 6455 Ping control frame (payload at most 125 bytes) and
  * returns its position in the send order, or 0 on refusal/closed/OOM. */
 uint64_t cetta_ws_ping(CettaWsConnection *connection, const char *payload, size_t length);

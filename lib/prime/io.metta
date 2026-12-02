@@ -131,8 +131,10 @@
 ; WebSocket client connections, each operation one request:
 ; (ws:connect url connect-timeout-ms max-message-bytes) opens a ws:// or wss://
 ; connection, named by this request's ID, and completes (ws:connected CONN);
-; (ws:receive CONN) completes with the next text message, (ws:message CONN TEXT);
-; (ws:send CONN TEXT) completes (ws:sent CONN) once the frame is written;
+; (ws:receive CONN) completes with the next text message, (ws:message CONN TEXT),
+; or (ws:binary CONN BYTES) for binary frames when opened with (binary accept);
+; (ws:send CONN TEXT) and (ws:send-binary CONN BYTES) complete (ws:sent CONN)
+; once the frame is written;
 ; (ws:ping CONN [PAYLOAD]) writes an RFC 6455 Ping frame (payload at most 125
 ; bytes) and completes (ws:ping-sent CONN) once the frame is written;
 ; (ws:close CONN CODE REASON) completes (ws:closed CONN CODE REASON) and releases
@@ -141,7 +143,7 @@
 ; CURLCODE TEXT) after a transport failure. Messages wait in order until
 ; received; while max-message-bytes of them wait, the connection reads nothing
 ; more. A longer message closes the connection with 1009, a binary one with
-; 1003, text that is not UTF-8 with 1007.
+; 1003 unless (binary accept) was opted into, text that is not UTF-8 with 1007.
 ;
 ; WebSocket listeners, each operation one request:
 ; (ws:listen host port max-message-bytes max-connections idle-ms) listens (port 0
@@ -189,10 +191,14 @@
 ; that connection, in place of the default store, as for a private server or a
 ; test fixture. Verification itself is never turned off. ws:connect also
 ; accepts (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade
-; headers (each option at most once, in either order); control characters and
-; protocol-managed upgrade/framing headers (Upgrade, Connection,
-; Sec-WebSocket-Key, Sec-WebSocket-Version, Sec-WebSocket-Accept,
-; Content-Length, Transfer-Encoding) are refused.
+; headers, (ping-interval MS) and (ping-timeout MS) for periodic RFC 6455
+; keepalive pings and pong-timeout failure (1011 "keepalive ping timeout"),
+; (close-timeout MS|none) for the closing-handshake deadline (default 5000 ms),
+; and (binary accept|reject) to opt into receiving binary frames as
+; (ws:binary CONN BYTES) instead of closing with 1003 (each option at most
+; once, in any order); control characters and protocol-managed upgrade/framing
+; headers (Upgrade, Connection, Sec-WebSocket-Key, Sec-WebSocket-Version,
+; Sec-WebSocket-Accept, Content-Length, Transfer-Encoding) are refused.
 
 (= (http:get $url)
    (io:submit (http:request "GET" $url () "" 30000 8388608)))

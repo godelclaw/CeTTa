@@ -50,6 +50,7 @@ typedef struct WsText {
     uint64_t deadline_ms;
     bool cancelled;
     bool is_ping;
+    bool is_binary;
     WsSendOutcome *outcome;
 } WsText;
 
@@ -72,6 +73,12 @@ struct CettaWsConnection {
     char **headers;         /* a WebSocket client's custom upgrade headers */
     size_t header_count;
     uint32_t connect_timeout_ms;
+    uint32_t ping_interval_ms;
+    uint32_t ping_timeout_ms;
+    uint32_t close_timeout_ms;
+    bool has_close_timeout;
+    bool close_timeout_unbounded;
+    bool accept_binary;
     size_t max_message_bytes;
     unsigned references;    /* the evaluator's and the worker's */
     CettaWsState state;
@@ -294,7 +301,8 @@ static size_t inbox_charge(const CettaWsConnection *c, size_t length) {
 
 /* Queues a received message; false when memory is exhausted.  *reading
  * says whether the queue still has room. */
-static bool inbox_push(CettaWsConnection *c, const char *message, size_t length, bool *reading) {
+static bool inbox_push_ex(CettaWsConnection *c, const char *message, size_t length,
+                          bool is_binary, bool *reading) {
     WsText *text = malloc(sizeof(*text));
     char *bytes = malloc(length + 1u);
     if (!text || !bytes) {
@@ -302,9 +310,9 @@ static bool inbox_push(CettaWsConnection *c, const char *message, size_t length,
         free(bytes);
         return false;
     }
-    if (length) memcpy(bytes, message, length);
+    if (length && message) memcpy(bytes, message, length);
     bytes[length] = '\0';
-    *text = (WsText){.bytes = bytes, .length = length};
+    *text = (WsText){.bytes = bytes, .length = length, .is_binary = is_binary};
     pthread_mutex_lock(&c->lock);
     if (c->inbox_tail) c->inbox_tail->next = text; else c->inbox = text;
     c->inbox_tail = text;
@@ -314,6 +322,10 @@ static bool inbox_push(CettaWsConnection *c, const char *message, size_t length,
     pthread_mutex_unlock(&c->lock);
     notify(c);
     return true;
+}
+
+static bool inbox_push(CettaWsConnection *c, const char *message, size_t length, bool *reading) {
+    return inbox_push_ex(c, message, length, false, reading);
 }
 
 /* ------------------------------------------------------------------------
@@ -361,6 +373,10 @@ static void *client_worker(void *argument) {
     size_t length = 0, capacity = 0, offset = 0;
     bool assembling = false, binary = false, close_sent = false;
     uint64_t close_deadline = 0;
+    uint64_t next_ping_at = 0, keepalive_sent_at = 0, pong_deadline = 0;
+    uint32_t keepalive_seq = 0;
+    char keepalive_token[4] = {0, 0, 0, 0};
+    bool keepalive_ping_due = false, keepalive_waiting_pong = false;
     int sent_code = 0;
     char sent_reason[124] = "", pong[125];
     size_t pong_length = 0;
@@ -409,17 +425,47 @@ static void *client_worker(void *argument) {
     if (c->state == CETTA_WS_CONNECTING) c->state = CETTA_WS_OPEN;
     pthread_mutex_unlock(&c->lock);
     notify(c);
+    if (c->ping_interval_ms) next_ping_at = now_ms() + (uint64_t)c->ping_interval_ms;
 
     for (;;) {
         bool want_write = false;
-        /* Answer a ping between frames, write queued frames in order, then
-         * the close frame if one is due. */
+        uint64_t loop_now = now_ms();
+        if (!close_sent && c->ping_interval_ms && !keepalive_waiting_pong &&
+            !keepalive_ping_due && loop_now >= next_ping_at) {
+            ++keepalive_seq;
+            keepalive_token[0] = (char)((keepalive_seq >> 24) & 0xffu);
+            keepalive_token[1] = (char)((keepalive_seq >> 16) & 0xffu);
+            keepalive_token[2] = (char)((keepalive_seq >> 8) & 0xffu);
+            keepalive_token[3] = (char)(keepalive_seq & 0xffu);
+            keepalive_ping_due = true;
+        }
+        /* Answer a ping between frames, send keepalive ping if due, write
+         * queued frames in order, then the close frame if one is due. */
         if (pong_due && offset == 0) {
             size_t sent = 0;
             code = curl_ws_send(easy, pong, pong_length, &sent, 0, CURLWS_PONG);
             if (code == CURLE_OK) pong_due = false;
             else if (code == CURLE_AGAIN) want_write = true;
             else {
+                finish(c, 1006, "", 0, code, curl_easy_strerror(code));
+                goto done;
+            }
+        }
+        if (!want_write && keepalive_ping_due && !close_sent && offset == 0) {
+            size_t sent = 0;
+            code = curl_ws_send(easy, keepalive_token, sizeof(keepalive_token), &sent, 0, CURLWS_PING);
+            if (code == CURLE_OK) {
+                keepalive_ping_due = false;
+                keepalive_sent_at = now_ms();
+                if (c->ping_timeout_ms) {
+                    keepalive_waiting_pong = true;
+                    pong_deadline = keepalive_sent_at + (uint64_t)c->ping_timeout_ms;
+                } else {
+                    next_ping_at = keepalive_sent_at + (uint64_t)c->ping_interval_ms;
+                }
+            } else if (code == CURLE_AGAIN) {
+                want_write = true;
+            } else {
                 finish(c, 1006, "", 0, code, curl_easy_strerror(code));
                 goto done;
             }
@@ -434,7 +480,8 @@ static void *client_worker(void *argument) {
             pthread_mutex_unlock(&c->lock);
             if (frame) {
                 size_t sent = 0;
-                unsigned int ws_flags = frame->is_ping ? CURLWS_PING : CURLWS_TEXT;
+                unsigned int ws_flags = frame->is_ping ? CURLWS_PING
+                                      : (frame->is_binary ? CURLWS_BINARY : CURLWS_TEXT);
                 code = curl_ws_send(easy, frame->bytes + offset, frame->length - offset, &sent, 0, ws_flags);
                 if (code == CURLE_AGAIN) { want_write = true; break; }
                 if (code != CURLE_OK) {
@@ -466,7 +513,11 @@ static void *client_worker(void *argument) {
                     finish(c, sent_code, sent_reason, strlen(sent_reason), 0, "");
                     goto done;
                 }
-                close_deadline = now_ms() + WS_CLOSE_WAIT_MS;
+                if (!c->close_timeout_unbounded) {
+                    uint64_t wait_ms = c->has_close_timeout ? (uint64_t)c->close_timeout_ms
+                                                            : (uint64_t)WS_CLOSE_WAIT_MS;
+                    close_deadline = now_ms() + wait_ms;
+                }
             }
             break;
         }
@@ -499,7 +550,18 @@ static void *client_worker(void *argument) {
                 pong_due = true;
                 continue;
             }
-            if (meta->flags & CURLWS_PONG) continue;
+            if (meta->flags & CURLWS_PONG) {
+                if (keepalive_waiting_pong && got == sizeof(keepalive_token) &&
+                    memcmp(buffer, keepalive_token, sizeof(keepalive_token)) == 0) {
+                    uint64_t rtt_now = now_ms();
+                    uint64_t rtt = rtt_now >= keepalive_sent_at ? (rtt_now - keepalive_sent_at) : 0u;
+                    uint64_t wait_next = rtt < (uint64_t)c->ping_interval_ms
+                                       ? ((uint64_t)c->ping_interval_ms - rtt) : 0u;
+                    keepalive_waiting_pong = false;
+                    next_ping_at = rtt_now + wait_next;
+                }
+                continue;
+            }
             if (!assembling) {
                 assembling = true;
                 binary = (meta->flags & CURLWS_BINARY) != 0;
@@ -522,41 +584,64 @@ static void *client_worker(void *argument) {
                 message = bigger;
                 capacity = grown;
             }
-            memcpy(message + length, buffer, got);
+            if (got) memcpy(message + length, buffer, got);
             length += got;
             if (meta->bytesleft != 0 || (meta->flags & CURLWS_CONT)) continue;
             assembling = false;
             if (binary) {
-                send_close(easy, fd, 1003, "binary messages are not accepted");
-                finish(c, 1003, "binary messages are not accepted", 32u, 0, "");
-                goto done;
+                if (!c->accept_binary) {
+                    send_close(easy, fd, 1003, "binary messages are not accepted");
+                    finish(c, 1003, "binary messages are not accepted", 32u, 0, "");
+                    goto done;
+                }
+                if (!inbox_push_ex(c, message, length, true, &reading)) {
+                    send_close(easy, fd, 1011, "out of memory");
+                    finish(c, 1011, "out of memory", 13u, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
+                    goto done;
+                }
+                continue;
             }
             if (!utf8_valid(message, length)) {
                 send_close(easy, fd, 1007, "text is not UTF-8");
                 finish(c, 1007, "text is not UTF-8", 17u, 0, "");
                 goto done;
             }
-            if (!inbox_push(c, message, length, &reading)) {
+            if (!inbox_push_ex(c, message, length, false, &reading)) {
                 send_close(easy, fd, 1011, "out of memory");
                 finish(c, 1011, "out of memory", 13u, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
                 goto done;
             }
         }
 
-        if (pong_due && !want_write) continue;
         uint64_t now = now_ms();
-        if (close_sent && now >= close_deadline) {
+        if (close_sent && !c->close_timeout_unbounded && now >= close_deadline) {
             finish(c, sent_code, sent_reason, strlen(sent_reason), 0, "");
             goto done;
         }
+        if (!close_sent && keepalive_waiting_pong && now >= pong_deadline) {
+            send_close(easy, fd, 1011, "keepalive ping timeout");
+            finish(c, 1011, "keepalive ping timeout", 22u, 0, "");
+            goto done;
+        }
+        if ((pong_due || (keepalive_ping_due && !close_sent)) && !want_write) continue;
+        if (!close_sent && c->ping_interval_ms && !keepalive_waiting_pong && !keepalive_ping_due &&
+            now >= next_ping_at) continue;
         /* Wait for the evaluator, the socket when there is room to read or
-         * data to write, or the close deadline.  A full queue leaves the
-         * socket out, so a hung-up peer cannot spin this loop. */
+         * data to write, or the earliest active keepalive/close deadline. */
         struct pollfd fds[2] = {
             {c->control[0], POLLIN, 0},
             {fd, (short)((reading ? POLLIN : 0) | (want_write ? POLLOUT : 0)), 0},
         };
-        int timeout = close_sent ? (int)(close_deadline - now) : -1;
+        int timeout = -1;
+        uint64_t earliest = UINT64_MAX;
+        if (close_sent && !c->close_timeout_unbounded) earliest = close_deadline;
+        if (!close_sent && keepalive_waiting_pong && pong_deadline < earliest) earliest = pong_deadline;
+        if (!close_sent && c->ping_interval_ms && !keepalive_waiting_pong && !keepalive_ping_due &&
+            next_ping_at < earliest) earliest = next_ping_at;
+        if (earliest != UINT64_MAX) {
+            uint64_t rem = earliest > now ? (earliest - now) : 0u;
+            timeout = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
         if (poll(fds, reading || want_write ? 2u : 1u, timeout) < 0 && errno != EINTR) {
             finish(c, 1006, "", 0, CURLE_RECV_ERROR, "waiting on the connection failed");
             goto done;
@@ -575,10 +660,10 @@ done:
     return NULL;
 }
 
-CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
-                                 size_t max_message_bytes, const char *ca_file,
-                                 const char *const *headers, size_t header_count,
-                                 int wakeup_fd) {
+CettaWsConnection *cetta_ws_open_ex(const char *url, uint32_t connect_timeout_ms,
+                                    size_t max_message_bytes, const char *ca_file,
+                                    const char *const *headers, size_t header_count,
+                                    const CettaWsOptions *options, int wakeup_fd) {
     pthread_once(&ws_curl_once, ws_init_curl);
     if (!ws_curl_ready || !url || max_message_bytes == 0u ||
         (header_count && !headers) ||
@@ -603,6 +688,14 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
         }
     }
     c->connect_timeout_ms = connect_timeout_ms;
+    if (options) {
+        c->ping_interval_ms = options->ping_interval_ms;
+        c->ping_timeout_ms = options->ping_timeout_ms;
+        c->close_timeout_ms = options->close_timeout_ms;
+        c->has_close_timeout = options->has_close_timeout;
+        c->close_timeout_unbounded = options->close_timeout_unbounded;
+        c->accept_binary = options->accept_binary;
+    }
     if (!c->url || (ca_file && !c->ca_file) || !start_worker(c, client_worker)) {
         connection_free(c);
         return NULL;
@@ -610,8 +703,24 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
     return c;
 }
 
+CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
+                                 size_t max_message_bytes, const char *ca_file,
+                                 const char *const *headers, size_t header_count,
+                                 int wakeup_fd) {
+    return cetta_ws_open_ex(url, connect_timeout_ms, max_message_bytes, ca_file,
+                            headers, header_count, NULL, wakeup_fd);
+}
+
 #else
 
+CettaWsConnection *cetta_ws_open_ex(const char *url, uint32_t connect_timeout_ms,
+                                    size_t max_message_bytes, const char *ca_file,
+                                    const char *const *headers, size_t header_count,
+                                    const CettaWsOptions *options, int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file;
+    (void)headers; (void)header_count; (void)options; (void)wakeup_fd;
+    return NULL;
+}
 CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
                                  size_t max_message_bytes, const char *ca_file,
                                  const char *const *headers, size_t header_count,
@@ -1403,7 +1512,7 @@ static void gate_drop(WsGate *gate, bool connection) {
     }
 }
 
-typedef enum { WIRE_NONE, WIRE_TEXT, WIRE_PONG, WIRE_PING, WIRE_QUEUED_PING, WIRE_CLOSE } WsWireKind;
+typedef enum { WIRE_NONE, WIRE_TEXT, WIRE_BINARY, WIRE_PONG, WIRE_PING, WIRE_QUEUED_PING, WIRE_CLOSE } WsWireKind;
 
 /* The frame being written: its header, then its payload, which is a queued
  * text's bytes or a control payload copied here.  Server frames are not
@@ -1454,7 +1563,7 @@ static void wire_start(WsWire *w, WsWireKind kind, unsigned opcode, const uint8_
         for (unsigned i = 0u; i < 8u; ++i) w->header[2u + i] = (uint8_t)((uint64_t)length >> (56u - 8u * i));
         w->header_length = 10u;
     }
-    if (kind != WIRE_TEXT && length) {
+    if (kind != WIRE_TEXT && kind != WIRE_BINARY && length) {
         memcpy(w->control, payload, length);
         payload = w->control;
     }
@@ -1883,8 +1992,9 @@ static void server_serve(CettaWsConnection *c, WsServer *s) {
                     wire_start(&s->wire, WIRE_PONG, 10u, s->pong, s->pong_length);
                     s->pong_due = false;
                 } else if (frame) {
-                    wire_start(&s->wire, frame->is_ping ? WIRE_QUEUED_PING : WIRE_TEXT,
-                               frame->is_ping ? 9u : 1u,
+                    wire_start(&s->wire, frame->is_ping ? WIRE_QUEUED_PING
+                                       : (frame->is_binary ? WIRE_BINARY : WIRE_TEXT),
+                               frame->is_ping ? 9u : (frame->is_binary ? 2u : 1u),
                                (const uint8_t *)frame->bytes, frame->length);
                 } else if (close_due) {
                     char payload[125];
@@ -1911,7 +2021,7 @@ static void server_serve(CettaWsConnection *c, WsServer *s) {
                 }
                 return;
             }
-            if (s->wire.kind == WIRE_TEXT || s->wire.kind == WIRE_QUEUED_PING) {
+            if (s->wire.kind == WIRE_TEXT || s->wire.kind == WIRE_BINARY || s->wire.kind == WIRE_QUEUED_PING) {
                 pthread_mutex_lock(&c->lock);
                 WsText *frame = c->outbox;
                 c->outbox = frame->next;
@@ -2243,7 +2353,7 @@ CettaWsState cetta_ws_state(CettaWsConnection *c, CettaWsClosed *closed) {
     return state;
 }
 
-bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
+bool cetta_ws_take_ex(CettaWsConnection *c, char **text, size_t *length, bool *is_binary) {
     pthread_mutex_lock(&c->lock);
     WsText *head = c->inbox;
     bool was_full = c->inbox_bytes >= c->max_message_bytes;
@@ -2258,9 +2368,14 @@ bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
     if (!head) return false;
     *text = head->bytes;
     *length = head->length;
+    if (is_binary) *is_binary = head->is_binary;
     free(head);
     if (resume) poke(c);
     return true;
+}
+
+bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
+    return cetta_ws_take_ex(c, text, length, NULL);
 }
 
 bool cetta_ws_take_bytes(CettaWsConnection *c, size_t max_bytes,
@@ -2315,13 +2430,13 @@ bool cetta_ws_take_bytes(CettaWsConnection *c, size_t max_bytes,
     return true;
 }
 
-void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
+void cetta_ws_untake_ex(CettaWsConnection *c, char *bytes, size_t length, bool is_binary) {
     WsText *text = malloc(sizeof(*text));
     if (!text) {
         free(bytes);
         return;
     }
-    *text = (WsText){.bytes = bytes, .length = length};
+    *text = (WsText){.bytes = bytes, .length = length, .is_binary = is_binary};
     pthread_mutex_lock(&c->lock);
     text->next = c->inbox;
     c->inbox = text;
@@ -2329,6 +2444,10 @@ void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
     size_t charge = inbox_charge(c, length);
     c->inbox_bytes = charge <= SIZE_MAX - c->inbox_bytes ? c->inbox_bytes + charge : SIZE_MAX;
     pthread_mutex_unlock(&c->lock);
+}
+
+void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
+    cetta_ws_untake_ex(c, bytes, length, false);
 }
 
 bool cetta_tcp_shutdown(CettaWsConnection *c, CettaTcpShutdownHow how) {
@@ -2417,6 +2536,40 @@ uint64_t cetta_tcp_send(CettaWsConnection *c, const char *bytes,
 
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
     return cetta_tcp_send(c, bytes, length, 0u);
+}
+
+uint64_t cetta_ws_send_binary(CettaWsConnection *c, const char *bytes, size_t length) {
+    if (!c || c->raw || length > SIZE_MAX - 1u) return 0;
+    WsText *frame = malloc(sizeof(*frame));
+    char *copy = malloc(length + 1u);
+    if (!frame || !copy) {
+        free(frame);
+        free(copy);
+        return 0;
+    }
+    if (length && bytes) memcpy(copy, bytes, length);
+    copy[length] = '\0';
+    *frame = (WsText){
+        .bytes = copy,
+        .length = length,
+        .is_binary = true,
+    };
+    uint64_t position = 0;
+    pthread_mutex_lock(&c->lock);
+    if (c->state != CETTA_WS_CLOSED && !c->close_requested) {
+        position = ++c->queued;
+        frame->position = position;
+        if (c->outbox_tail) c->outbox_tail->next = frame; else c->outbox = frame;
+        c->outbox_tail = frame;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (!position) {
+        free(copy);
+        free(frame);
+        return 0;
+    }
+    poke(c);
+    return position;
 }
 
 uint64_t cetta_ws_ping(CettaWsConnection *c, const char *payload, size_t length) {
@@ -2561,6 +2714,14 @@ void cetta_ws_release(CettaWsConnection *c) {
 
 #else
 
+CettaWsConnection *cetta_ws_open_ex(const char *url, uint32_t connect_timeout_ms,
+                                    size_t max_message_bytes, const char *ca_file,
+                                    const char *const *headers, size_t header_count,
+                                    const CettaWsOptions *options, int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file;
+    (void)headers; (void)header_count; (void)options; (void)wakeup_fd;
+    return NULL;
+}
 CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
                                  size_t max_message_bytes, const char *ca_file,
                                  const char *const *headers, size_t header_count,
@@ -2584,6 +2745,11 @@ CettaWsState cetta_ws_state(CettaWsConnection *c, CettaWsClosed *closed) {
     (void)c; (void)closed;
     return CETTA_WS_CLOSED;
 }
+bool cetta_ws_take_ex(CettaWsConnection *c, char **text, size_t *length, bool *is_binary) {
+    (void)c; (void)text; (void)length;
+    if (is_binary) *is_binary = false;
+    return false;
+}
 bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
     (void)c; (void)text; (void)length;
     return false;
@@ -2591,6 +2757,10 @@ bool cetta_ws_take(CettaWsConnection *c, char **text, size_t *length) {
 bool cetta_ws_take_bytes(CettaWsConnection *c, size_t max_bytes, char **bytes, size_t *length) {
     (void)c; (void)max_bytes; (void)bytes; (void)length;
     return false;
+}
+void cetta_ws_untake_ex(CettaWsConnection *c, char *text, size_t length, bool is_binary) {
+    (void)c; (void)length; (void)is_binary;
+    free(text);
 }
 void cetta_ws_untake(CettaWsConnection *c, char *text, size_t length) {
     (void)c; (void)length;
@@ -2606,6 +2776,10 @@ bool cetta_tcp_shutdown_done(CettaWsConnection *c, CettaTcpShutdownHow how) {
 }
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *text, size_t length) {
     (void)c; (void)text; (void)length;
+    return 0;
+}
+uint64_t cetta_ws_send_binary(CettaWsConnection *c, const char *bytes, size_t length) {
+    (void)c; (void)bytes; (void)length;
     return 0;
 }
 uint64_t cetta_ws_ping(CettaWsConnection *c, const char *payload, size_t length) {

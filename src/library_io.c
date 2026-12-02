@@ -80,6 +80,8 @@ typedef struct CettaIoRequest {
     char *ws_text;
     size_t ws_text_len;
     bool ws_has_text;
+    bool ws_is_binary;
+    CettaWsOptions ws_options;
     CettaWsConnection *ws_accepted;
     unsigned ws_port, ws_max_connections;
     char *ws_listen_error;
@@ -199,6 +201,23 @@ static const char *io_text_arg(Atom *arg) {
         return memchr(arg->ground.sval, '\0', arg->ground.slen)
             ? NULL : arg->ground.sval;
     return NULL;
+}
+
+static bool io_raw_bytes_arg(Atom *arg, const char **out_data, size_t *out_len) {
+    if (!arg || !out_data || !out_len) return false;
+    if (arg->kind == ATOM_GROUNDED && arg->ground.gkind == GV_STRING) {
+        *out_data = arg->ground.sval ? arg->ground.sval : "";
+        *out_len = arg->ground.slen;
+        return true;
+    }
+    if (arg->kind == ATOM_SYMBOL) {
+        const char *s = atom_name_cstr(arg);
+        if (!s) return false;
+        *out_data = s;
+        *out_len = strlen(s);
+        return true;
+    }
+    return false;
 }
 
 static bool io_bytes_arg(Atom *arg, uint8_t **out, size_t *out_len) {
@@ -352,7 +371,7 @@ static void io_request_free(CettaIoRuntime *runtime, CettaIoRequest *request) {
     /* A message assigned to a receive that is cancelled unconsumed goes back
      * to its connection, ahead of later ones. */
     CettaIoWs *ws = request->provider == IO_WS && request->ws_has_text ? io_ws_find(runtime, request->ws_id) : NULL;
-    if (ws) cetta_ws_untake(ws->connection, request->ws_text, request->ws_text_len);
+    if (ws) cetta_ws_untake_ex(ws->connection, request->ws_text, request->ws_text_len, request->ws_is_binary);
     else free(request->ws_text);
     /* A pending raw TCP send that is cancelled drops its unsent tail
      * synchronously before io:cancel returns, so no later bytes can leak. */
@@ -1486,7 +1505,7 @@ static void io_ws_pump(CettaIoRuntime *runtime, CettaIoRequest *r) {
             size_t limit = r->max_bytes ? r->max_bytes : entry->max_bytes;
             r->ws_has_text = cetta_ws_take_bytes(entry->connection, limit, &r->ws_text, &r->ws_text_len);
         } else {
-            r->ws_has_text = cetta_ws_take(entry->connection, &r->ws_text, &r->ws_text_len);
+            r->ws_has_text = cetta_ws_take_ex(entry->connection, &r->ws_text, &r->ws_text_len, &r->ws_is_binary);
         }
         ready = r->ws_has_text || state == CETTA_WS_CLOSED ||
             (r->ws_tcp && cetta_tcp_shutdown_done(entry->connection, CETTA_TCP_SHUT_RD));
@@ -1820,40 +1839,87 @@ static bool io_parse_ws_headers(Atom *atom, CettaIoHeader **headers_out,
     return true;
 }
 
-/* The options of a WebSocket connection: each at most once, in either order:
- * (ca-file PATH) and (headers ((http:header NAME VALUE) ...)). */
+/* The options of a WebSocket connection: each at most once, in any order:
+ * (ca-file PATH), (headers ((http:header NAME VALUE) ...)),
+ * (ping-interval MS), (ping-timeout MS), (close-timeout MS|none),
+ * and (binary accept|reject). */
 static bool io_ws_connect_options(Atom *options, char **ca_file, CettaIoHeader **headers_out,
-                                  char *error, size_t error_size) {
-    bool seen_headers = false;
+                                  CettaWsOptions *ws_opts, char *error, size_t error_size) {
+    bool seen_headers = false, seen_ping_interval = false, seen_ping_timeout = false;
+    bool seen_close_timeout = false, seen_binary = false;
+    memset(ws_opts, 0, sizeof(*ws_opts));
     if (!options || options->kind != ATOM_EXPR) return false;
     for (size_t i = 0; i < options->expr.len; i++) {
         Atom *entry = options->expr.elems[i];
         if (!entry || entry->kind != ATOM_EXPR || entry->expr.len != 2u) {
-            free(*ca_file); *ca_file = NULL;
-            io_header_list_free(*headers_out); *headers_out = NULL;
-            return false;
+            goto fail;
         }
         if (atom_is_symbol(entry->expr.elems[0], "ca-file")) {
             const char *path = io_text_arg(entry->expr.elems[1]);
-            if (!path || !*path || *ca_file || !(*ca_file = io_strdup(path))) {
-                free(*ca_file); *ca_file = NULL;
-                io_header_list_free(*headers_out); *headers_out = NULL;
-                return false;
-            }
+            if (!path || !*path || *ca_file || !(*ca_file = io_strdup(path))) goto fail;
         } else if (atom_is_symbol(entry->expr.elems[0], "headers")) {
-            if (seen_headers || !io_parse_ws_headers(entry->expr.elems[1], headers_out, error, error_size)) {
-                free(*ca_file); *ca_file = NULL;
-                io_header_list_free(*headers_out); *headers_out = NULL;
-                return false;
-            }
+            if (seen_headers || !io_parse_ws_headers(entry->expr.elems[1], headers_out, error, error_size))
+                goto fail;
             seen_headers = true;
+        } else if (atom_is_symbol(entry->expr.elems[0], "ping-interval")) {
+            int64_t ms = 0;
+            if (seen_ping_interval || !io_nonnegative_int_arg(entry->expr.elems[1], &ms) ||
+                ms > (int64_t)UINT32_MAX) {
+                snprintf(error, error_size, "expected (ping-interval nonnegative-ms)");
+                goto fail;
+            }
+            seen_ping_interval = true;
+            ws_opts->ping_interval_ms = (uint32_t)ms;
+        } else if (atom_is_symbol(entry->expr.elems[0], "ping-timeout")) {
+            int64_t ms = 0;
+            if (seen_ping_timeout || !io_nonnegative_int_arg(entry->expr.elems[1], &ms) ||
+                ms > (int64_t)UINT32_MAX) {
+                snprintf(error, error_size, "expected (ping-timeout nonnegative-ms)");
+                goto fail;
+            }
+            seen_ping_timeout = true;
+            ws_opts->ping_timeout_ms = (uint32_t)ms;
+        } else if (atom_is_symbol(entry->expr.elems[0], "close-timeout")) {
+            int64_t ms = 0;
+            if (seen_close_timeout) {
+                snprintf(error, error_size, "expected (close-timeout nonnegative-ms|none) at most once");
+                goto fail;
+            }
+            if (atom_is_symbol(entry->expr.elems[1], "none")) {
+                ws_opts->has_close_timeout = true;
+                ws_opts->close_timeout_unbounded = true;
+            } else if (io_nonnegative_int_arg(entry->expr.elems[1], &ms) && ms <= (int64_t)UINT32_MAX) {
+                ws_opts->has_close_timeout = true;
+                ws_opts->close_timeout_ms = (uint32_t)ms;
+            } else {
+                snprintf(error, error_size, "expected (close-timeout nonnegative-ms|none)");
+                goto fail;
+            }
+            seen_close_timeout = true;
+        } else if (atom_is_symbol(entry->expr.elems[0], "binary")) {
+            if (seen_binary) {
+                snprintf(error, error_size, "expected (binary accept|reject) at most once");
+                goto fail;
+            }
+            if (atom_is_symbol(entry->expr.elems[1], "accept")) {
+                ws_opts->accept_binary = true;
+            } else if (atom_is_symbol(entry->expr.elems[1], "reject")) {
+                ws_opts->accept_binary = false;
+            } else {
+                snprintf(error, error_size, "expected (binary accept|reject)");
+                goto fail;
+            }
+            seen_binary = true;
         } else {
-            free(*ca_file); *ca_file = NULL;
-            io_header_list_free(*headers_out); *headers_out = NULL;
-            return false;
+            goto fail;
         }
     }
     return true;
+fail:
+    free(*ca_file); *ca_file = NULL;
+    io_header_list_free(*headers_out); *headers_out = NULL;
+    memset(ws_opts, 0, sizeof(*ws_opts));
+    return false;
 }
 
 static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *error, size_t error_size) {
@@ -1896,16 +1962,18 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     }
     char *ca_file = NULL;
     CettaIoHeader *headers = NULL;
+    CettaWsOptions ws_opts = {0};
     if (atom_is_symbol(x[0], "ws:connect")) {
         const char *url = n == 4 || n == 5 ? io_text_arg(x[1]) : NULL;
         if (!url || !io_nonnegative_int_arg(x[2], &first) || first > (int64_t)UINT32_MAX ||
             !io_nonnegative_int_arg(x[3], &second) || !second ||
-            (n == 5 && !io_ws_connect_options(x[4], &ca_file, &headers, error, error_size))) {
+            (n == 5 && !io_ws_connect_options(x[4], &ca_file, &headers, &ws_opts, error, error_size))) {
             free(ca_file);
             io_header_list_free(headers);
             if (!error[0]) {
                 snprintf(error, error_size, "expected (ws:connect url connect-timeout-ms max-message-bytes), "
-                         "optionally followed by ((ca-file path) (headers ((http:header key value) ...)))");
+                         "optionally followed by ((ca-file path) (headers ((http:header key value) ...)) "
+                         "(ping-interval ms) (ping-timeout ms) (close-timeout ms|none) (binary accept|reject))");
             }
             return NULL;
         }
@@ -1921,6 +1989,7 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         return NULL;
     }
     const char *text = NULL, *reason = NULL;
+    size_t bin_len = 0u;
     size_t ping_len = 0u;
     if (atom_is_symbol(x[0], "ws:receive") && n != 2) {
         snprintf(error, error_size, "expected (ws:receive connection)");
@@ -1930,13 +1999,17 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         snprintf(error, error_size, "expected (ws:send connection text)");
         return NULL;
     }
+    if (atom_is_symbol(x[0], "ws:send-binary")) {
+        if (n != 3 || !io_raw_bytes_arg(x[2], &text, &bin_len)) {
+            snprintf(error, error_size, "expected (ws:send-binary connection bytes)");
+            return NULL;
+        }
+    }
     if (atom_is_symbol(x[0], "ws:ping")) {
         if (n == 2) {
             text = "";
             ping_len = 0u;
-        } else if (n == 3 && (text = io_text_arg(x[2]))) {
-            ping_len = (x[2]->kind == ATOM_GROUNDED && x[2]->ground.gkind == GV_STRING)
-                ? atom_string_len(x[2]) : strlen(text);
+        } else if (n == 3 && io_raw_bytes_arg(x[2], &text, &ping_len)) {
             if (ping_len > 125u) {
                 snprintf(error, error_size, "expected (ws:ping connection [payload]): payload at most 125 bytes");
                 return NULL;
@@ -1967,6 +2040,7 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
         request->url = io_strdup(io_text_arg(x[1]));
         request->ca_file = ca_file;
         request->headers = headers;
+        request->ws_options = ws_opts;
         request->timeout_ms = first;
         request->max_bytes = (size_t)second;
         return request;
@@ -1977,6 +2051,9 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     } else if (atom_is_symbol(x[0], "ws:send")) {
         request->ws_operation = WS_SEND;
         request->ws_position = cetta_ws_send(entry->connection, text, strlen(text));
+    } else if (atom_is_symbol(x[0], "ws:send-binary")) {
+        request->ws_operation = WS_SEND;
+        request->ws_position = cetta_ws_send_binary(entry->connection, text, bin_len);
     } else if (atom_is_symbol(x[0], "ws:ping")) {
         request->ws_operation = WS_PING;
         request->ws_position = cetta_ws_ping(entry->connection, text, ping_len);
@@ -2225,7 +2302,8 @@ static Atom *io_ws_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest 
             }
             return atom_expr3(arena, atom_symbol(arena, "tcp:received"), connection, payload);
         }
-        return atom_expr3(arena, atom_symbol(arena, tcp ? "tcp:received" : "ws:message"), connection,
+        const char *recv_tag = tcp ? "tcp:received" : (r->ws_is_binary ? "ws:binary" : "ws:message");
+        return atom_expr3(arena, atom_symbol(arena, recv_tag), connection,
                           atom_string_n(arena, r->ws_text, r->ws_text_len));
     }
     if (r->ws_operation == WS_CONNECT && state == CETTA_WS_OPEN)
@@ -2368,8 +2446,8 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
         request = io_parse_ipc(input, runtime->value_byte_limit, error, sizeof(error));
     } else if (input && input->kind == ATOM_EXPR && input->expr.len &&
         (atom_is_symbol(input->expr.elems[0], "ws:connect") || atom_is_symbol(input->expr.elems[0], "ws:receive") ||
-         atom_is_symbol(input->expr.elems[0], "ws:send") || atom_is_symbol(input->expr.elems[0], "ws:ping") ||
-         atom_is_symbol(input->expr.elems[0], "ws:close") ||
+         atom_is_symbol(input->expr.elems[0], "ws:send") || atom_is_symbol(input->expr.elems[0], "ws:send-binary") ||
+         atom_is_symbol(input->expr.elems[0], "ws:ping") || atom_is_symbol(input->expr.elems[0], "ws:close") ||
          atom_is_symbol(input->expr.elems[0], "ws:listen") || atom_is_symbol(input->expr.elems[0], "ws:accept") ||
          atom_is_symbol(input->expr.elems[0], "ws:stop"))) {
         request = io_parse_ws(runtime, input, error, sizeof(error));
@@ -2498,9 +2576,9 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
                     else snprintf(formatted[idx], sz, "%s;", h->key);
                 }
                 if (ok) {
-                    connection = cetta_ws_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
-                                               request->ca_file, (const char *const *)formatted, header_count,
-                                               runtime->wakeup[1]);
+                    connection = cetta_ws_open_ex(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
+                                                  request->ca_file, (const char *const *)formatted, header_count,
+                                                  &request->ws_options, runtime->wakeup[1]);
                 }
                 if (formatted) {
                     for (size_t i = 0u; i < header_count; ++i) {
