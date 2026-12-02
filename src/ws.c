@@ -1693,7 +1693,7 @@ void cetta_ws_untake(CettaWsConnection *c, char *bytes, size_t length) {
 
 uint64_t cetta_ws_send(CettaWsConnection *c, const char *bytes, size_t length) {
     bool framed = c->raw && c->framing == CETTA_TCP_FRAMES_BE32;
-    if (framed && length > UINT32_MAX) return 0;
+    if (framed ? (length > UINT32_MAX || length > SIZE_MAX - 5u) : (length > SIZE_MAX - 1u)) return 0;
     size_t wire_length = framed ? length + 4u : length;
     WsText *text = malloc(sizeof(*text));
     char *copy = malloc(wire_length + 1u);
