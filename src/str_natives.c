@@ -1635,8 +1635,314 @@ static Atom *str_rfind_index(Arena *a, Atom *const *args, CettaStrRefusal *r) {
     return str_find_index_by(a, args, r, true);
 }
 
+/* Parse a non-negative (or strictly positive) integer, saturating arbitrary-
+ * precision positive big integers to SIZE_MAX (setting *saturated = true) so
+ * callers impose no artificial width cap while staying overflow-safe. */
+static bool str_wrap_size_arg(Atom *arg, bool require_positive,
+                              size_t *out, bool *saturated) {
+    *saturated = false;
+    if (!arg || arg->kind != ATOM_GROUNDED)
+        return false;
+    if (arg->ground.gkind == GV_INT) {
+        if (require_positive ? (arg->ground.ival <= 0) : (arg->ground.ival < 0))
+            return false;
+        *out = (size_t)arg->ground.ival;
+        return true;
+    }
+    if (arg->ground.gkind != GV_BIGINT)
+        return false;
+#if CETTA_BUILD_WITH_GMP
+    mpz_t z;
+    mpz_init(z);
+    bool ok = atom_bigint_get_mpz(arg, z);
+    int sgn = ok ? mpz_sgn(z) : -1;
+    if (!ok || (require_positive ? (sgn <= 0) : (sgn < 0))) {
+        mpz_clear(z);
+        return false;
+    }
+    if (sgn == 0) {
+        *out = 0u;
+    } else if (mpz_sizeinbase(z, 2) > sizeof(size_t) * 8u) {
+        *out = SIZE_MAX;
+        *saturated = true;
+    } else {
+        uint64_t v = 0u;
+        size_t words = 0u;
+        mpz_export(&v, &words, -1, sizeof(v), 0, 0, z);
+        if (v > (uint64_t)SIZE_MAX) {
+            *out = SIZE_MAX;
+            *saturated = true;
+        } else {
+            *out = (size_t)v;
+        }
+    }
+    mpz_clear(z);
+    return true;
+#else
+    const char *text = atom_bigint_cstr(arg);
+    if (!text || !*text || *text == '-')
+        return false;
+    if (*text == '+')
+        text++;
+    if (!*text)
+        return false;
+    size_t v = 0u;
+    bool sat = false;
+    for (const char *c = text; *c; c++) {
+        if (*c < '0' || *c > '9')
+            return false;
+        size_t d = (size_t)(*c - '0');
+        if (!sat) {
+            if (v > (SIZE_MAX - d) / 10u) {
+                v = SIZE_MAX;
+                sat = true;
+            } else {
+                v = v * 10u + d;
+            }
+        }
+    }
+    if (require_positive && !sat && v == 0u)
+        return false;
+    *out = v;
+    *saturated = sat;
+    return true;
+#endif
+}
+
+typedef struct {
+    size_t byte_start;
+    size_t byte_end;
+    size_t cp_len;
+    size_t last_nonspace;
+    bool is_ascii_space;
+    bool all_py_space;
+} StrWrapChunk;
+
+/* Linear O(N) code-point word wrap matching CPython 3.12's
+ * textwrap.wrap(text, width=width, tabsize=tabsize, expand_tabs=True,
+ * replace_whitespace=True, drop_whitespace=True, break_long_words=True,
+ * break_on_hyphens=False). Reads Python surrogatepass UTF-8 (preserving lone
+ * surrogates and embedded NUL) and refuses other malformed UTF-8. */
+static Atom *str_wrap_codepoints(Arena *a, Atom *const *args, CettaStrRefusal *r) {
+    const char *text;
+    size_t len, width = 0u, tabsize = 0u;
+    bool width_sat = false, tab_sat = false;
+    if (!str_text(args[0], &text, &len))
+        return str_expects(r, "expected text, positive width and non-negative tabsize");
+    if (!str_wrap_size_arg(args[1], true, &width, &width_sat))
+        return str_expects(r, "expected a positive integer width");
+    if (!str_wrap_size_arg(args[2], false, &tabsize, &tab_sat))
+        return str_expects(r, "expected a non-negative integer tabsize");
+    (void)width_sat;
+
+    /* Pass 1: validate surrogatepass UTF-8 and size the munged buffer. */
+    uint64_t munged_bytes = 0u;
+    uint64_t total_cps = 0u;
+    uint64_t col = 0u;
+    for (size_t at = 0u; at < len;) {
+        uint32_t cp = 0u, w = 0u;
+        if (!cetta_utf8_decode_surrogatepass((const uint8_t *)text, len, at, &cp, &w))
+            return str_refuses(r, "StrMalformedUtf8V1", at);
+        uint64_t add_bytes, add_cps;
+        if (cp == 0x09u) {
+            if (tabsize == 0u && !tab_sat) {
+                add_bytes = 0u;
+                add_cps = 0u;
+            } else if (tab_sat || (uint64_t)tabsize > CETTA_STRING_BYTES_MAX) {
+                return str_refuses(r, "StrCapacityV1", 0u);
+            } else {
+                uint64_t pad = (uint64_t)tabsize - (col % (uint64_t)tabsize);
+                add_bytes = pad;
+                add_cps = pad;
+                col += pad;
+            }
+        } else if (cp == 0x0au || cp == 0x0du) {
+            add_bytes = 1u;
+            add_cps = 1u;
+            col = 0u;
+        } else if (cp == 0x0bu || cp == 0x0cu) {
+            add_bytes = 1u;
+            add_cps = 1u;
+            col += 1u;
+        } else {
+            add_bytes = (uint64_t)w;
+            add_cps = 1u;
+            col += 1u;
+        }
+        if (add_bytes > CETTA_STRING_BYTES_MAX - munged_bytes ||
+            add_cps > (uint64_t)SIZE_MAX - total_cps)
+            return str_refuses(r, "StrCapacityV1", 0u);
+        munged_bytes += add_bytes;
+        total_cps += add_cps;
+        at += w;
+    }
+    if (total_cps == 0u)
+        return atom_expr(a, NULL, 0u);
+
+    char *buf = malloc((size_t)munged_bytes);
+    if (!buf)
+        return str_expects(r, "memory for wrapped text");
+
+    /* Pass 2: materialize munged text and alternating ASCII-space / word chunks. */
+    StrWrapChunk *chunks = NULL;
+    size_t n_chunks = 0u, chunk_cap = 0u;
+    size_t buf_pos = 0u;
+    col = 0u;
+    for (size_t at = 0u; at < len;) {
+        uint32_t cp = 0u, w = 0u;
+        (void)cetta_utf8_decode_surrogatepass((const uint8_t *)text, len, at, &cp, &w);
+        bool is_space = false;
+        size_t emit_cps = 0u;
+        size_t emit_start = buf_pos;
+        if (cp == 0x09u) {
+            if (tabsize == 0u && !tab_sat) {
+                at += w;
+                continue;
+            }
+            size_t pad = (size_t)((uint64_t)tabsize - (col % (uint64_t)tabsize));
+            memset(buf + buf_pos, ' ', pad);
+            buf_pos += pad;
+            col += (uint64_t)pad;
+            is_space = true;
+            emit_cps = pad;
+        } else if (cp == 0x0au || cp == 0x0du) {
+            buf[buf_pos++] = ' ';
+            col = 0u;
+            is_space = true;
+            emit_cps = 1u;
+        } else if (cp == 0x0bu || cp == 0x0cu || cp == 0x20u) {
+            buf[buf_pos++] = ' ';
+            col += 1u;
+            is_space = true;
+            emit_cps = 1u;
+        } else {
+            memcpy(buf + buf_pos, text + at, w);
+            buf_pos += w;
+            col += 1u;
+            is_space = false;
+            emit_cps = 1u;
+        }
+        if (n_chunks == 0u || chunks[n_chunks - 1u].is_ascii_space != is_space) {
+            if (n_chunks == chunk_cap) {
+                size_t next_cap = chunk_cap ? chunk_cap * 2u : 16u;
+                if (next_cap < chunk_cap || next_cap > SIZE_MAX / sizeof(*chunks)) {
+                    free(buf);
+                    free(chunks);
+                    return str_refuses(r, "StrCapacityV1", 0u);
+                }
+                StrWrapChunk *grown = realloc(chunks, next_cap * sizeof(*chunks));
+                if (!grown) {
+                    free(buf);
+                    free(chunks);
+                    return str_expects(r, "memory for wrapped chunks");
+                }
+                chunks = grown;
+                chunk_cap = next_cap;
+            }
+            bool cp_py_space = is_space || str_python_space(cp);
+            chunks[n_chunks++] = (StrWrapChunk){
+                .byte_start = emit_start,
+                .byte_end = buf_pos,
+                .cp_len = emit_cps,
+                .last_nonspace = cp_py_space ? SIZE_MAX : emit_start,
+                .is_ascii_space = is_space,
+                .all_py_space = cp_py_space,
+            };
+        } else {
+            StrWrapChunk *cur = &chunks[n_chunks - 1u];
+            cur->byte_end = buf_pos;
+            cur->cp_len += emit_cps;
+            if (!is_space && !str_python_space(cp)) {
+                cur->last_nonspace = emit_start;
+                cur->all_py_space = false;
+            }
+        }
+        at += w;
+    }
+
+    /* Pass 3: greedy line fill + long-chunk split + Unicode edge-space drop. */
+    Atom **lines = NULL;
+    uint32_t n_lines = 0u, lines_cap = 0u;
+    size_t head = 0u;
+    while (head < n_chunks) {
+        if (n_lines > 0u && chunks[head].all_py_space) {
+            head++;
+            if (head == n_chunks)
+                break;
+        }
+        size_t line_start = chunks[head].byte_start;
+        size_t line_end = line_start;
+        size_t prev_end = line_start;
+        size_t cur_len = 0u;
+        size_t cur_chunks = 0u;
+        bool last_blank = false;
+
+        while (head < n_chunks && chunks[head].cp_len <= width - cur_len) {
+            prev_end = line_end;
+            line_end = chunks[head].byte_end;
+            last_blank = chunks[head].all_py_space;
+            cur_len += chunks[head].cp_len;
+            cur_chunks++;
+            head++;
+        }
+
+        if (head < n_chunks && chunks[head].cp_len > width) {
+            size_t take = width - cur_len;
+            StrWrapChunk *c = &chunks[head];
+            size_t split_byte = c->byte_start;
+            bool prefix_blank = true;
+            if (take > 0u) {
+                if (c->is_ascii_space) {
+                    split_byte = c->byte_start + take;
+                } else {
+                    for (size_t k = 0u; k < take; k++) {
+                        uint32_t cp = 0u, w = 0u;
+                        (void)cetta_utf8_decode_surrogatepass(
+                            (const uint8_t *)buf, c->byte_end, split_byte, &cp, &w);
+                        if (!str_python_space(cp))
+                            prefix_blank = false;
+                        split_byte += w;
+                    }
+                }
+            }
+            prev_end = line_end;
+            line_end = split_byte;
+            last_blank = prefix_blank;
+            cur_len += take;
+            cur_chunks++;
+            c->byte_start = split_byte;
+            c->cp_len -= take;
+            c->all_py_space = c->is_ascii_space || c->last_nonspace == SIZE_MAX ||
+                              c->last_nonspace < split_byte;
+        }
+
+        if (cur_chunks > 0u && last_blank) {
+            line_end = prev_end;
+            cur_chunks--;
+        }
+
+        if (cur_chunks > 0u) {
+            if (n_lines == UINT32_MAX) {
+                free(lines);
+                free(buf);
+                free(chunks);
+                return str_refuses(r, "StrCapacityV1", 0u);
+            }
+            str_push_piece(&lines, &n_lines, &lines_cap,
+                           atom_string_n(a, buf + line_start, line_end - line_start));
+        }
+    }
+
+    Atom *result = atom_expr(a, lines, n_lines);
+    free(lines);
+    free(buf);
+    free(chunks);
+    return result;
+}
+
 static const CettaStrNative str_natives[] = {
     {"unwrap-envelopes", 3u, 0u, str_unwrap_envelopes, CETTA_STR_RESULT_ATOM},
+    {"wrap-codepoints", 3u, 0u, str_wrap_codepoints, CETTA_STR_RESULT_STRUCTURE},
     {"utf8-new", 1u, 0u, cetta_str_utf8_new, CETTA_STR_RESULT_STRUCTURE},
     {"utf8-feed", 3u, 1u << 0, cetta_str_utf8_feed, CETTA_STR_RESULT_STRUCTURE},
     {"line-segments", 2u, 0u, cetta_str_line_segments, CETTA_STR_RESULT_STRUCTURE},

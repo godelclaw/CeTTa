@@ -128,6 +128,19 @@
    (function
      (chain (eval (__cetta_lib_str python-lower $text)) $result (return $result)){$result}))
 
+; Code-point word wrap with tab expansion (default tabstop 8, CR/LF resetting
+; the column), ASCII control whitespace normalized to space, splitting on ASCII
+; whitespace runs, Unicode whitespace edge-chunk dropping, breaking long words
+; across code-point widths without hyphen breaks, and no invented width cap.
+; Reads Python surrogatepass UTF-8 (preserving lone surrogates and NUL) and
+; refuses other malformed bytes or non-positive widths.
+(= (str:wrap-codepoints $text $width)
+   (function
+     (chain (eval (__cetta_lib_str wrap-codepoints $text $width 8)) $result (return $result)){$result}))
+(= (str:wrap-codepoints $text $width $tabsize)
+   (function
+     (chain (eval (__cetta_lib_str wrap-codepoints $text $width $tabsize)) $result (return $result)){$result}))
+
 ; The codepoints of a text as a list value of one-codepoint strings, so that
 ; [$c | $rest] matches over its characters.
 (= (str:codepoints $text)
