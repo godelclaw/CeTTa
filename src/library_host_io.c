@@ -422,6 +422,29 @@ static Atom *buffer_write_bytes(Arena *a, HostBuffer *b, size_t dst_off, Atom *s
     }
     return term(a, "HostWritten", (Atom *[]){size_atom(a, copy_len)}, 1u);
 }
+bool cetta_host_buffer_acquire_fixed_bytes(struct CettaLibraryContext *ctx,
+    Atom *handle, CettaNativeHandleUse *use, const uint8_t **ptr_out,
+    size_t *len_out, int *errno_out) {
+    if (ptr_out) *ptr_out = NULL;
+    if (len_out) *len_out = 0u;
+    if (errno_out) *errno_out = EINVAL;
+    if (!ctx || !handle || !use || !ptr_out || !len_out) return false;
+    memset(use, 0, sizeof(*use));
+    HostBuffer *b = acquire_buffer(ctx, handle, use);
+    if (!b) {
+        if (errno_out) *errno_out = EBADF;
+        return false;
+    }
+    if (!b->fixed) {
+        (void)cetta_native_handle_use_release(use);
+        if (errno_out) *errno_out = EINVAL;
+        return false;
+    }
+    *ptr_out = b->capacity ? (const uint8_t *)b->bytes : NULL;
+    *len_out = b->capacity;
+    if (errno_out) *errno_out = 0;
+    return true;
+}
 bool cetta_host_buffer_acquire_fixed_slice(struct CettaLibraryContext *ctx,
     Atom *handle, size_t offset, size_t len,
     CettaNativeHandleUse *use, uint8_t **ptr_out, int *errno_out) {

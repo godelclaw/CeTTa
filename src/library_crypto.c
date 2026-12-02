@@ -1,24 +1,27 @@
-/* lib/crypto: the primitives of Nostr agent mail.  BIP-340 Schnorr keys and
- * signatures (NIP-01) and NIP-44 v2 encryption, with every operand and
- * result as text: keys, digests and signatures in lowercase hex, payloads in
- * base64, plaintexts as UTF-8.  Binary data never enters a MeTTa string.
+/* lib/crypto: cryptographic primitives for Nostr agent mail (BIP-340 Schnorr
+ * over secp256k1, NIP-44 v2 encryption), constant-time digest comparison,
+ * OS entropy, and owned incremental SHA-256 hashing over exact raw bytes.
  *
  * The curve operations are the vendored libsecp256k1's; NIP-44 itself is in
- * crypto_primitives.c.
+ * crypto_primitives.c; incremental SHA-256 reuses native_sha256.c directly.
  *
- * (__cetta_lib_crypto OPERATION (OPERANDS...)) answers a string, True or
- * False, or (crypto:failed KIND DETAIL).  Signature verification answers
- * False for any text that is not a valid signature. */
+ * (__cetta_lib_crypto OPERATION (OPERANDS...)) answers a value, True/true or
+ * False/false, an owned NativeHandle, or (crypto:failed KIND DETAIL). */
 #include "library_crypto.h"
 #include "crypto_primitives.h"
 #include "env_overlay.h"
 #include "library.h"
+#include "library_host_io.h"
+#include "native_handle.h"
+#include "native_sha256.h"
 #include "petta_semantics.h"
+#include "tensor.h"
 #include "utf8.h"
 #include "vendor/secp256k1/include/secp256k1.h"
 #include "vendor/secp256k1/include/secp256k1_ecdh.h"
 #include "vendor/secp256k1/include/secp256k1_extrakeys.h"
 #include "vendor/secp256k1/include/secp256k1_schnorrsig.h"
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -417,6 +420,236 @@ static Atom *random_hex(Arena *a, Atom *count) {
     return value;
 }
 
+/* ── incremental SHA-256 ───────────────────────────────────────────────── */
+
+static const char sha256_kind[] = "crypto-sha256";
+
+static void release_sha256(void *resource) {
+    CettaNativeSha256 *sha = resource;
+    if (!sha) return;
+    cetta_crypto_wipe(sha, sizeof(*sha));
+    free(sha);
+}
+
+static Atom *own_sha256(CettaLibraryContext *ctx, Arena *a, const CettaNativeSha256 *initial) {
+    if (!ctx) return failure(a, "crypto:unavailable", "missing library context");
+    CettaNativeSha256 *sha = malloc(sizeof(*sha));
+    if (!sha) return failure(a, "crypto:unavailable", "out of memory");
+    if (initial) *sha = *initial;
+    else cetta_native_sha256_init(sha);
+    uint64_t id = 0u;
+    if (!cetta_native_handle_alloc_sized(ctx, sha256_kind, sha, release_sha256,
+            sizeof(*sha), &id)) {
+        release_sha256(sha);
+        return failure(a, "crypto:unavailable", "out of memory");
+    }
+    Atom *owned = cetta_native_handle_owned_atom(ctx, a, sha256_kind, id);
+    if (!owned) {
+        (void)cetta_native_handle_close(ctx, sha256_kind, id);
+        return failure(a, "crypto:unavailable", "out of memory");
+    }
+    return owned;
+}
+
+static CettaNativeSha256 *acquire_sha256(CettaLibraryContext *ctx, Atom *handle,
+                                         CettaNativeHandleUse *use) {
+    memset(use, 0, sizeof(*use));
+    if (!ctx || !handle) return NULL;
+    if (!cetta_native_handle_acquire_owned(ctx, sha256_kind, handle,
+            CETTA_NATIVE_HANDLE_USE_EXCLUSIVE, use))
+        return NULL;
+    return (CettaNativeSha256 *)cetta_native_handle_use_resource(use);
+}
+
+static bool sha256_size_arg(Atom *atom, size_t *out) {
+    if (!atom || !out) return false;
+    atom = atom_prime_held_payload(atom);
+    if (!atom || atom->kind != ATOM_GROUNDED) return false;
+    if (atom->ground.gkind == GV_INT) {
+        if (atom->ground.ival < 0 || (uint64_t)atom->ground.ival > (uint64_t)SIZE_MAX)
+            return false;
+        *out = (size_t)atom->ground.ival;
+        return true;
+    }
+    if (atom->ground.gkind != GV_BIGINT) return false;
+    const char *s = atom_bigint_cstr(atom);
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; ++p)
+        if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || !end || *end || v > (unsigned long long)SIZE_MAX) return false;
+    *out = (size_t)v;
+    return true;
+}
+
+static bool sha256_checked_range(size_t offset, size_t len, size_t total) {
+    return offset <= total && len <= total - offset;
+}
+
+static bool sha256_feed_tensor(CettaNativeSha256 *sha, CettaTensor *tensor,
+                               size_t offset, size_t len) {
+    if (len == 0u) return true;
+    CettaTensorDenseSpan span;
+    if (cetta_tensor_dense_span(tensor, &span) && span.allocation && span.strides &&
+        span.strides[0] == 1 && span.offset <= span.allocation_bytes &&
+        offset <= span.allocation_bytes - span.offset &&
+        len <= span.allocation_bytes - span.offset - offset) {
+        cetta_native_sha256_update(
+            sha, (const uint8_t *)span.allocation + span.offset + offset, len);
+        return true;
+    }
+    uint8_t chunk[4096];
+    size_t done = 0u;
+    while (done < len) {
+        size_t step = len - done;
+        if (step > sizeof(chunk)) step = sizeof(chunk);
+        for (size_t i = 0u; i < step; ++i) {
+            bool present = false;
+            CettaTensorScalar value;
+            CettaTensorStatus st = cetta_tensor_get(tensor, offset + done + i, &present, &value);
+            if (st != CETTA_TENSOR_OK || !present) return false;
+            chunk[i] = value.u8;
+        }
+        cetta_native_sha256_update(sha, chunk, step);
+        done += step;
+    }
+    return true;
+}
+
+static Atom *sha256_update(CettaLibraryContext *ctx, Arena *a, Atom **x, bool sliced) {
+    CettaNativeHandleUse use;
+    CettaNativeSha256 *sha = acquire_sha256(ctx, x[0], &use);
+    if (!sha)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
+    Atom *answer = NULL;
+    size_t offset = 0u, req_len = 0u;
+    if (sliced && (!sha256_size_arg(x[2], &offset) || !sha256_size_arg(x[3], &req_len))) {
+        answer = failure(a, "crypto:invalid-argument", "expected nonnegative integer offset and length");
+        goto done;
+    }
+    Atom *src = atom_prime_held_payload(x[1]);
+    if (src && src->kind == ATOM_GROUNDED && src->ground.gkind == GV_STRING) {
+        size_t total = atom_string_len(src);
+        if (sliced && !sha256_checked_range(offset, req_len, total)) {
+            answer = failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
+            goto done;
+        }
+        size_t len = sliced ? req_len : total;
+        size_t off = sliced ? offset : 0u;
+        if (len > 0u)
+            cetta_native_sha256_update(sha, (const uint8_t *)src->ground.sval + off, len);
+        answer = boolean_value(ctx, a, true);
+        goto done;
+    }
+    CettaTensor *tensor = src ? cetta_tensor_from_atom(src) : NULL;
+    if (tensor) {
+        if (cetta_tensor_dtype(tensor) != CETTA_TENSOR_U8 ||
+            cetta_tensor_rank(tensor) != 1u ||
+            cetta_tensor_stored(tensor) != cetta_tensor_count(tensor)) {
+            answer = failure(a, "crypto:invalid-argument",
+                             "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
+            goto done;
+        }
+        size_t total = cetta_tensor_count(tensor);
+        if (sliced && !sha256_checked_range(offset, req_len, total)) {
+            answer = failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
+            goto done;
+        }
+        size_t len = sliced ? req_len : total;
+        size_t off = sliced ? offset : 0u;
+        answer = sha256_feed_tensor(sha, tensor, off, len)
+            ? boolean_value(ctx, a, true)
+            : failure(a, "crypto:unavailable", "failed to read byte vector");
+        goto done;
+    }
+    uint64_t buf_id = 0u;
+    if (src && cetta_native_handle_arg(src, "host-buffer", &buf_id)) {
+        CettaNativeHandleUse buf_use;
+        int buf_err = 0;
+        if (sliced) {
+            uint8_t *ptr = NULL;
+            if (cetta_host_buffer_acquire_fixed_slice(ctx, src, offset, req_len, &buf_use, &ptr, &buf_err)) {
+                if (req_len > 0u) cetta_native_sha256_update(sha, ptr, req_len);
+                cetta_host_buffer_release_slice(&buf_use);
+                answer = boolean_value(ctx, a, true);
+            } else if (buf_err == ERANGE) {
+                answer = failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
+            } else {
+                answer = failure(a, "crypto:invalid-argument",
+                                 "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
+            }
+        } else {
+            const uint8_t *ptr = NULL;
+            size_t len = 0u;
+            if (cetta_host_buffer_acquire_fixed_bytes(ctx, src, &buf_use, &ptr, &len, &buf_err)) {
+                if (len > 0u) cetta_native_sha256_update(sha, ptr, len);
+                cetta_host_buffer_release_slice(&buf_use);
+                answer = boolean_value(ctx, a, true);
+            } else {
+                answer = failure(a, "crypto:invalid-argument",
+                                 "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
+            }
+        }
+        goto done;
+    }
+    answer = failure(a, "crypto:invalid-argument",
+                     "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
+done:
+    (void)cetta_native_handle_use_release(&use);
+    return answer;
+}
+
+static Atom *sha256_snapshot(CettaLibraryContext *ctx, Arena *a, Atom *handle, bool as_hex) {
+    CettaNativeHandleUse use;
+    CettaNativeSha256 *sha = acquire_sha256(ctx, handle, &use);
+    if (!sha)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
+    CettaNativeSha256 snapshot = *sha;
+    (void)cetta_native_handle_use_release(&use);
+    Atom *value;
+    if (as_hex) {
+        char hex[65];
+        cetta_native_sha256_finish_hex(&snapshot, hex);
+        value = atom_string_n(a, hex, 64u);
+        cetta_crypto_wipe(hex, sizeof(hex));
+    } else {
+        uint8_t raw[32];
+        cetta_native_sha256_finish(&snapshot, raw);
+        value = atom_string_n(a, (const char *)raw, 32u);
+        cetta_crypto_wipe(raw, sizeof(raw));
+    }
+    cetta_crypto_wipe(&snapshot, sizeof(snapshot));
+    return value;
+}
+
+static Atom *sha256_copy(CettaLibraryContext *ctx, Arena *a, Atom *handle) {
+    CettaNativeHandleUse use;
+    CettaNativeSha256 *sha = acquire_sha256(ctx, handle, &use);
+    if (!sha)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
+    CettaNativeSha256 snapshot = *sha;
+    (void)cetta_native_handle_use_release(&use);
+    Atom *value = own_sha256(ctx, a, &snapshot);
+    cetta_crypto_wipe(&snapshot, sizeof(snapshot));
+    return value;
+}
+
+static Atom *sha256_close(CettaLibraryContext *ctx, Arena *a, Atom *handle) {
+    CettaNativeHandleUse use;
+    CettaNativeSha256 *sha = acquire_sha256(ctx, handle, &use);
+    if (!sha)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
+    uint64_t id = 0u;
+    bool closed = cetta_native_handle_arg(handle, sha256_kind, &id) &&
+        cetta_native_handle_close(ctx, sha256_kind, id);
+    (void)cetta_native_handle_use_release(&use);
+    return closed
+        ? boolean_value(ctx, a, true)
+        : failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
+}
+
 bool cetta_crypto_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **args,
                        uint32_t nargs, CettaCallOutcome *out) {
     if (!head || head->kind != ATOM_SYMBOL || atom_symbol_current_id(head) != g_builtin_syms.lib_crypto)
@@ -436,6 +669,20 @@ bool cetta_crypto_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **ar
         value = env_trimmed_nonempty(ctx, a, x[0]);
     else if (!strcmp(operation, "env-trimmed-compare-digest") && count == 2u)
         value = env_trimmed_compare_digest(ctx, a, x);
+    else if (!strcmp(operation, "sha256-new") && count == 0u)
+        value = own_sha256(ctx, a, NULL);
+    else if (!strcmp(operation, "sha256-update") && count == 2u)
+        value = sha256_update(ctx, a, x, false);
+    else if (!strcmp(operation, "sha256-update-slice") && count == 4u)
+        value = sha256_update(ctx, a, x, true);
+    else if (!strcmp(operation, "sha256-digest") && count == 1u)
+        value = sha256_snapshot(ctx, a, x[0], false);
+    else if (!strcmp(operation, "sha256-hexdigest") && count == 1u)
+        value = sha256_snapshot(ctx, a, x[0], true);
+    else if (!strcmp(operation, "sha256-copy") && count == 1u)
+        value = sha256_copy(ctx, a, x[0]);
+    else if (!strcmp(operation, "sha256-close") && count == 1u)
+        value = sha256_close(ctx, a, x[0]);
     else if (!curve())
         value = failure(a, "crypto:unavailable", "the curve context could not be created");
     else if (!strcmp(operation, "xonly-public-key") && count == 1u)

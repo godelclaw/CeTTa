@@ -8,6 +8,9 @@
 struct CettaLibraryContext;
 bool cetta_host_io_call(struct CettaLibraryContext *ctx, Arena *arena,
     Atom *head, Atom **args, uint32_t nargs, CettaCallOutcome *out);
+bool cetta_host_buffer_acquire_fixed_bytes(struct CettaLibraryContext *ctx,
+    Atom *handle, CettaNativeHandleUse *use, const uint8_t **ptr_out,
+    size_t *len_out, int *errno_out);
 bool cetta_host_buffer_acquire_fixed_slice(struct CettaLibraryContext *ctx,
     Atom *handle, size_t offset, size_t len,
     CettaNativeHandleUse *use, uint8_t **ptr_out, int *errno_out);

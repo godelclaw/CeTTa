@@ -1,7 +1,7 @@
-; Keys, signatures and encryption for Nostr agent mail: BIP-340 Schnorr
-; signatures over secp256k1 (NIP-01) and NIP-44 v2 encryption.  Every operand
-; and result is text: keys, digests and signatures in lowercase hex, payloads
-; in base64, plaintexts as UTF-8.  A refusal is (crypto:failed KIND DETAIL).
+; Cryptographic primitives: BIP-340 Schnorr signatures over secp256k1 (NIP-01),
+; NIP-44 v2 encryption, constant-time comparison, OS entropy, and owned
+; incremental SHA-256 hashing over exact raw bytes.  A refusal is
+; (crypto:failed KIND DETAIL).
 
 (: __cetta_lib_crypto (-> Atom Atom Atom))
 (: crypto:xonly-public-key (-> %Undefined% Atom))
@@ -14,6 +14,13 @@
 (: crypto:compare-digest (-> %Undefined% %Undefined% Atom))
 (: crypto:env-trimmed-nonempty? (-> %Undefined% Atom))
 (: crypto:env-trimmed-compare-digest (-> %Undefined% %Undefined% Atom))
+(: crypto:sha256-new (-> Atom))
+(: crypto:sha256-update (-> %Undefined% %Undefined% Atom))
+(: crypto:sha256-update-slice (-> %Undefined% %Undefined% %Undefined% %Undefined% Atom))
+(: crypto:sha256-digest (-> %Undefined% Atom))
+(: crypto:sha256-hexdigest (-> %Undefined% Atom))
+(: crypto:sha256-copy (-> %Undefined% Atom))
+(: crypto:sha256-close (-> %Undefined% Atom))
 
 ; The x-only public key of a 32-byte secret key.
 (= (crypto:xonly-public-key $secret)
@@ -64,3 +71,33 @@
 ; unset or empty after trimming. Secret bytes never leave the host.
 (= (crypto:env-trimmed-compare-digest $name $candidate)
    (function (chain (eval (__cetta_lib_crypto env-trimmed-compare-digest ($name $candidate))) $value (return $value))))
+
+; Create an owned incremental SHA-256 hasher handle (NativeHandle crypto-sha256 id).
+(= (crypto:sha256-new)
+   (function (chain (eval (__cetta_lib_crypto sha256-new ())) $value (return $value))))
+
+; Feed exact raw bytes (byte-string, rank-1 U8 byte vector, or owned fixed
+; host-buffer) into HASHER in place without UTF-8 validation.
+(= (crypto:sha256-update $hasher $bytes)
+   (function (chain (eval (__cetta_lib_crypto sha256-update ($hasher $bytes))) $value (return $value))))
+
+; Feed exact raw bytes [OFFSET, OFFSET + LENGTH) from a byte-string, rank-1 U8
+; byte vector, or owned fixed host-buffer into HASHER in place.
+(= (crypto:sha256-update-slice $hasher $bytes $offset $length)
+   (function (chain (eval (__cetta_lib_crypto sha256-update-slice ($hasher $bytes $offset $length))) $value (return $value))))
+
+; Non-consuming raw 32-byte SHA-256 digest snapshot of HASHER.
+(= (crypto:sha256-digest $hasher)
+   (function (chain (eval (__cetta_lib_crypto sha256-digest ($hasher))) $value (return $value))))
+
+; Non-consuming 64-character lowercase hexadecimal SHA-256 digest snapshot of HASHER.
+(= (crypto:sha256-hexdigest $hasher)
+   (function (chain (eval (__cetta_lib_crypto sha256-hexdigest ($hasher))) $value (return $value))))
+
+; Clone HASHER's current state into an independent owned crypto-sha256 handle.
+(= (crypto:sha256-copy $hasher)
+   (function (chain (eval (__cetta_lib_crypto sha256-copy ($hasher))) $value (return $value))))
+
+; Explicitly close and wipe an owned crypto-sha256 handle.
+(= (crypto:sha256-close $hasher)
+   (function (chain (eval (__cetta_lib_crypto sha256-close ($hasher))) $value (return $value))))
