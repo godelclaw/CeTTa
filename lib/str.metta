@@ -298,3 +298,51 @@
 (= (str:unwrap-envelopes $text $head $depth)
    (function
      (chain (eval (__cetta_lib_str unwrap-envelopes $text $head $depth)) $result (return $result))))
+
+; Unicode character data (Unicode 15.1.0), trimming/splitting by property mask,
+; code-point substring search, and raw byte construction.
+(= (str:byte-values $text)
+   (function
+     (chain (eval (__cetta_lib_str byte-values $text)) $result (return $result))))
+(= (str:siphash13 $k0 $k1 $text)
+   (function
+     (chain (eval (__cetta_lib_str siphash13 $k0 $k1 $text)) $result (return $result))))
+(= (str:codepoint-values $text)
+   (function
+     (chain (eval (__cetta_lib_str codepoint-values $text)) $result (return $result))))
+(= (str:from-bytes $values)
+   (function
+     (chain (eval (__cetta_lib_str from-bytes $values)) $result (return $result))))
+(= (str:from-codepoints-generalized $values)
+   (function
+     (chain (eval (__cetta_lib_str from-codepoints-generalized $values)) $result (return $result))))
+(= (str:case-map $kind $text)
+   (function
+     (chain (eval (__cetta_lib_str case-map $kind $text)) $result (return $result))))
+(= (str:props-all $mask $text)
+   (function
+     (chain (eval (__cetta_lib_str props-all $mask $text)) $result (return $result))))
+(= (str:props-any $mask $text)
+   (function
+     (chain (eval (__cetta_lib_str props-any $mask $text)) $result (return $result))))
+(= (str:code-props $cp)
+   (function
+     (chain (eval (__cetta_lib_str code-props $cp)) $result (return $result))))
+(= (str:trim-props $mask $side $text)
+   (function
+     (chain (eval (__cetta_lib_str trim-props $mask $side $text)) $result (return $result))))
+(= (str:trim-chars $chars $side $text)
+   (function
+     (chain (eval (__cetta_lib_str trim-chars $chars $side $text)) $result (return $result))))
+(= (str:split-props $mask $limit $text)
+   (function
+     (chain (eval (__cetta_lib_str split-props $mask $limit $text)) $result (return $result))))
+(= (str:rsplit-props $mask $limit $text)
+   (function
+     (chain (eval (__cetta_lib_str rsplit-props $mask $limit $text)) $result (return $result))))
+(= (str:find-index $sub $text)
+   (function
+     (chain (eval (__cetta_lib_str find-index $sub $text)) $result (return $result))))
+(= (str:rfind-index $sub $text)
+   (function
+     (chain (eval (__cetta_lib_str rfind-index $sub $text)) $result (return $result))))

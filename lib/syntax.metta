@@ -4,6 +4,8 @@
 ; restore returns an owned opaque SourceSyntax value. write checks that the
 ; current reader reads the rendered text back to the same captured document.
 (: syntax:read (-> %Undefined% %Undefined%))
+; Read text using a named compiled presentation ("python", "python-eval", etc.).
+(: syntax:read-in (-> %Undefined% %Undefined% %Undefined%))
 (: syntax:restore (-> %Undefined% %Undefined%))
 (: syntax:freeze (-> %Undefined% %Undefined%))
 (: syntax:write (-> %Undefined% %Undefined%))

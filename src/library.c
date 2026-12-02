@@ -39,6 +39,7 @@
 #include "library_fs.h"
 #include "library_host_io.h"
 #include "library_chroma.h"
+#include "float_natives.h"
 #include "library_postings.h"
 #include "library_asp.h"
 #include "library_provenance.h"
@@ -309,6 +310,7 @@ enum {
 #define CETTA_LIBRARY_SMT (UINT64_C(1) << 53)
 #define CETTA_LIBRARY_HOST_IO (UINT64_C(1) << 55)
 #define CETTA_LIBRARY_CHROMA (UINT64_C(1) << 56)
+#define CETTA_LIBRARY_FLOAT (UINT64_C(1) << 57)
 
 _Static_assert(((CETTA_LIBRARY_ASP | CETTA_LIBRARY_CLINGO |
                  CETTA_LIBRARY_PROVENANCE | CETTA_LIBRARY_SAT |
@@ -359,6 +361,7 @@ static const CettaLibrarySpec CETTA_LIBRARIES[] = {
     {"host_io", CETTA_LIBRARY_HOST_IO, NULL},
     {"chroma", CETTA_LIBRARY_CHROMA, NULL},
     {"str", CETTA_LIBRARY_STR, NULL},
+    {"float", CETTA_LIBRARY_FLOAT, NULL},
     {"re", CETTA_LIBRARY_RE, NULL},
     {"postings", CETTA_LIBRARY_POSTINGS, NULL},
     {"tensor", CETTA_LIBRARY_TENSOR, NULL},
@@ -7065,6 +7068,37 @@ static Atom *cetta_library_dispatch_str(Arena *a, Atom *head,
                           atom_expr2(a, atom_symbol(a, refusal.reason),
                                      atom_int(a, (int64_t)refusal.offset)), values);
     return str_operation_refusal(a, call, atom_symbol(a, refusal.expected), values);
+}
+
+/* ── lib/float: IEEE 754 binary64 as C computes it ────────────────────────
+ * (__cetta_lib_float name args...) is the float: operation `name` of the
+ * native table; a call outside an operation's signature is
+ * (Error (float:name args...) expectation). */
+static Atom *cetta_library_dispatch_float(Arena *a, Atom *head,
+                                          Atom **args, uint32_t nargs,
+                                          CettaCallResultForm *result_form) {
+    if (head->kind != ATOM_SYMBOL || atom_symbol_current_id(head) != g_builtin_syms.lib_float)
+        return NULL;
+    const char *name = nargs > 0u && args[0] && args[0]->kind == ATOM_SYMBOL
+        ? atom_name_cstr(args[0]) : NULL;
+    const CettaFloatNative *native = cetta_float_native(name);
+    if (!native)
+        return atom_error(a, library_call_expr(a, head, args, nargs),
+                          atom_string(a, "unknown float operation"));
+    Atom **operands = args + 1u;
+    uint32_t count = nargs - 1u;
+    CettaFloatRefusal refusal = {0};
+    Atom *result = count == native->arity ? native->fn(a, operands, &refusal) : NULL;
+    if (result) {
+        *result_form = CETTA_CALL_RESULT_COMPLETED_VALUE;
+        return result;
+    }
+    size_t public_len = strlen(name) + 7u;
+    char *public_name = arena_alloc(a, public_len);
+    snprintf(public_name, public_len, "float:%s", name);
+    Atom *call = library_call_expr(a, atom_symbol(a, public_name), operands, count);
+    return atom_error(a, call, atom_string(a, count != native->arity
+        ? "wrong number of arguments" : refusal.expected));
 }
 
 static CettaMorkSpaceResource *library_mork_space_resource(CettaLibraryContext *ctx,
@@ -14342,6 +14376,9 @@ static Atom *cetta_library_dispatch_native_value(
         if (ctx->active_mask & CETTA_LIBRARY_STR)
             result=cetta_library_dispatch_str(a,head,args,nargs,result_form);
         if (result) return result;
+        if (ctx->active_mask & CETTA_LIBRARY_FLOAT)
+            result=cetta_library_dispatch_float(a,head,args,nargs,result_form);
+        if (result) return result;
         if (ctx->active_mask & CETTA_LIBRARY_MATH) {
             result=cetta_math_dispatch(a,head,args,nargs);
             if (result) {
@@ -14451,6 +14488,10 @@ static Atom *cetta_library_dispatch_native_value(
 #endif
     if (ctx->active_mask & CETTA_LIBRARY_STR) {
         Atom *result = cetta_library_dispatch_str(a, head, args, nargs, result_form);
+        if (result) return result;
+    }
+    if (ctx->active_mask & CETTA_LIBRARY_FLOAT) {
+        Atom *result = cetta_library_dispatch_float(a, head, args, nargs, result_form);
         if (result) return result;
     }
     if (ctx->active_mask & CETTA_LIBRARY_RHOMETTA) {
