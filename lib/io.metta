@@ -189,8 +189,11 @@
 ; and further operations complete (tcp:closed CONN ""). A line longer than
 ; max-bytes ends the connection with a reason; a transport failure completes
 ; (tcp:failed CONN CURLCODE TEXT), or (tcp:failed CONN CURLCODE TEXT
-; (tcp:os-error ERRNO DETAIL)) when opened with (error-detail structured)
-; (ERRNO is 0 when libcurl has no POSIX errno evidence, e.g. DNS/TLS/timeout).
+; (tcp:os-error ERRNO DETAIL)) / (tcp:failed CONN CURLCODE TEXT
+; (tcp:gai-error EAI-CODE DETAIL)) when opened with (error-detail structured)
+; (ERRNO is 0 when libcurl has no POSIX errno evidence, e.g. DNS/TLS/timeout;
+; (transport posix) emits (tcp:gai-error EAI-CODE DETAIL) on getaddrinfo
+; failures and exact POSIX errno on socket failures).
 ; While max-bytes of received items wait, nothing more is read.
 ;
 ; ws:connect and tcp:connect take an optional last argument of options.
@@ -198,8 +201,12 @@
 ; that connection, in place of the default store, as for a private server or a
 ; test fixture. Verification itself is never turned off. tcp:connect also
 ; accepts (proxy none) to disable environment proxy lookup for direct raw TCP
-; and TLS sockets, and (error-detail structured) to include (tcp:os-error ERRNO
-; DETAIL) on tcp:failed (each option at most once, in any order). ws:connect
+; and TLS sockets, (error-detail structured) to include (tcp:os-error ERRNO
+; DETAIL) or (tcp:gai-error EAI-CODE DETAIL) on tcp:failed, and (transport
+; posix) for plain tcp://host:port connections using direct POSIX getaddrinfo
+; (sequential address order, per-address connect-timeout-ms) and non-blocking
+; socket I/O (each option at most once, in any order; (transport posix) refuses
+; tls://, unix://, and ca-file). ws:connect
 ; also accepts (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade
 ; headers (each option at most once, in either order); control characters and
 ; protocol-managed upgrade/framing headers (Upgrade, Connection,

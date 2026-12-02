@@ -27,14 +27,15 @@ typedef struct {
      * the connection ended without a close frame. */
     int code;
     char reason[124];
-    /* A CURLcode when a client's transport failed, else 0, with curl's text.
-     * A server connection reports its transport failures as code 1006 with
-     * a reason.  os_errno carries CURLINFO_OS_ERRNO (or poll errno) when the
-     * OS reported one, else 0 (e.g. DNS / TLS / curl-side timeout without a
-     * POSIX errno), and os_detail carries curl's error buffer or strerror. */
+    /* A CURLcode (or matching numeric code on direct POSIX transport) when a
+     * client's transport failed, else 0.  os_errno carries a positive POSIX
+     * errno when available, gai_errno carries a non-zero getaddrinfo EAI_*
+     * error code when direct POSIX DNS resolution failed, and os_detail carries
+     * curl's error buffer, gai_strerror, or strerror. */
     int transport_code;
     char transport_message[160];
     int os_errno;
+    int gai_errno;
     char os_detail[256];
 } CettaWsClosed;
 
@@ -66,25 +67,24 @@ typedef enum {
     CETTA_TCP_SEND_WRITE_SHUT = 3
 } CettaTcpSendStatus;
 
+enum {
+    CETTA_TCP_OPT_NO_PROXY = 1u << 0,
+    CETTA_TCP_OPT_POSIX    = 1u << 1
+};
+
 /* A raw TCP client connection, tcp://host:port, or one over TLS,
- * tls://host:port, through libcurl's connect-only mode.  It takes the queue,
- * send order, close and release of a WebSocket connection.  With lines or
- * pieces, what it receives becomes text, each byte that is not part of a
- * UTF-8 scalar read as U+FFFD: with lines, each queued item is one line
- * without its LF or CRLF, a longer line than max_bytes ending the connection
- * with code 1009; with pieces, items are the text received so far, never
- * splitting a scalar, and the end of the stream queues what is left as a last
- * item and closes with code 1000.  With frames_be32, each sent payload is
- * prefixed with a 4-byte unsigned big-endian byte length, and received bytes
- * are buffered across segment splits until each complete 4-byte length header
- * and raw payload arrive without UTF-8 replacement; a declared length longer
- * than max_bytes ends the connection with code 1009, and EOF mid-frame ends
- * it with code 1006 without queuing incomplete bytes.  With bytes, raw bytes
- * are sent and received directly without UTF-8 conversion.  no_proxy disables
- * libcurl environment proxy lookup so raw tcp:// and tls:// connect directly. */
+ * tls://host:port, through libcurl's connect-only mode, or a direct POSIX
+ * getaddrinfo/socket/connect stream for plain tcp:// when CETTA_TCP_OPT_POSIX
+ * is set.  It takes the queue, send order, close and release of a WebSocket
+ * connection.  With lines or pieces, what it receives becomes text, each byte
+ * that is not part of a UTF-8 scalar read as U+FFFD; with frames_be32, each
+ * sent payload is prefixed with a 4-byte unsigned big-endian byte length; with
+ * bytes, raw bytes are sent and received directly without UTF-8 conversion.
+ * CETTA_TCP_OPT_NO_PROXY disables libcurl environment proxy lookup. */
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, bool no_proxy, int wakeup_fd);
+                                  const char *ca_file, unsigned options, int wakeup_fd);
+bool cetta_tcp_valid_posix_url(const char *url);
 CettaWsState cetta_ws_state(CettaWsConnection *connection, CettaWsClosed *closed);
 /* Removes the oldest received message; the caller frees *text. */
 bool cetta_ws_take(CettaWsConnection *connection, char **text, size_t *length);

@@ -73,6 +73,7 @@ typedef struct CettaIoRequest {
     bool ws_tcp;
     bool ws_no_proxy;
     bool ws_structured_errors;
+    bool ws_transport_posix;
     CettaTcpFraming ws_tcp_framing;
     CettaTcpShutdownHow ws_shutdown_how;
     uint64_t ws_id, ws_position;
@@ -1689,9 +1690,10 @@ static Atom *io_ipc_result(Arena *arena, CettaIoRequest *request) {
  * releases the connection when its completion is consumed, also after the
  * peer closed. */
 /* The options of a raw TCP connection: each at most once, in any order:
- * (ca-file PATH), (proxy none), and (error-detail structured). */
-static bool io_tcp_connect_options(Atom *options, char **ca_file, bool *no_proxy, bool *structured_errors) {
-    bool seen_proxy = false, seen_error_detail = false;
+ * (ca-file PATH), (proxy none), (error-detail structured), and (transport posix). */
+static bool io_tcp_connect_options(Atom *options, char **ca_file, bool *no_proxy,
+                                   bool *structured_errors, bool *transport_posix) {
+    bool seen_proxy = false, seen_error_detail = false, seen_transport = false;
     if (!options || options->kind != ATOM_EXPR) return false;
     for (size_t i = 0; i < options->expr.len; i++) {
         Atom *entry = options->expr.elems[i];
@@ -1719,6 +1721,13 @@ static bool io_tcp_connect_options(Atom *options, char **ca_file, bool *no_proxy
             }
             seen_error_detail = true;
             *structured_errors = true;
+        } else if (atom_is_symbol(entry->expr.elems[0], "transport")) {
+            if (seen_transport || !atom_is_symbol(entry->expr.elems[1], "posix")) {
+                free(*ca_file); *ca_file = NULL;
+                return false;
+            }
+            seen_transport = true;
+            *transport_posix = true;
         } else {
             free(*ca_file); *ca_file = NULL;
             return false;
@@ -1971,6 +1980,7 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
     uint32_t send_timeout_ms = 0u;
     bool no_proxy = false;
     bool structured_errors = false;
+    bool transport_posix = false;
     char *ca_file = NULL;
     if (connect) {
         const char *url = n == 5 || n == 6 ? io_text_arg(x[1]) : NULL;
@@ -1978,15 +1988,31 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
                                         atom_is_symbol(x[4], "frames-be32") || atom_is_symbol(x[4], "bytes"));
         if (!url || !io_nonnegative_int_arg(x[2], &first) || first > (int64_t)UINT32_MAX ||
             !io_nonnegative_int_arg(x[3], &second) || !second || !valid_framing ||
-            (n == 6 && !io_tcp_connect_options(x[5], &ca_file, &no_proxy, &structured_errors))) {
+            (n == 6 && !io_tcp_connect_options(x[5], &ca_file, &no_proxy, &structured_errors, &transport_posix))) {
             snprintf(error, error_size, "expected (tcp:connect url connect-timeout-ms max-bytes lines|pieces|frames-be32|bytes), "
-                     "optionally followed by ((ca-file path) (proxy none) (error-detail structured))");
+                     "optionally followed by ((ca-file path) (proxy none) (error-detail structured) (transport posix))");
             return NULL;
         }
         if (strncmp(url, "tcp://", 6) && strncmp(url, "tls://", 6) && strncmp(url, "unix://", 7)) {
             free(ca_file);
             snprintf(error, error_size, "a raw connection URL begins with tcp://, tls:// or unix://");
             return NULL;
+        }
+        if (transport_posix) {
+            if (strncmp(url, "tcp://", 6)) {
+                free(ca_file);
+                snprintf(error, error_size, "transport posix supports tcp:// URLs only");
+                return NULL;
+            }
+            if (ca_file) {
+                free(ca_file);
+                snprintf(error, error_size, "transport posix does not accept ca-file");
+                return NULL;
+            }
+            if (!cetta_tcp_valid_posix_url(url)) {
+                snprintf(error, error_size, "expected tcp://host:port for transport posix");
+                return NULL;
+            }
         }
         framing = atom_is_symbol(x[4], "lines") ? CETTA_TCP_LINES
                 : atom_is_symbol(x[4], "frames-be32") ? CETTA_TCP_FRAMES_BE32
@@ -2075,6 +2101,7 @@ static CettaIoRequest *io_parse_tcp(CettaIoRuntime *runtime, Atom *input, char *
         request->ca_file = ca_file;
         request->ws_no_proxy = no_proxy;
         request->ws_structured_errors = structured_errors;
+        request->ws_transport_posix = transport_posix;
         request->timeout_ms = first;
         request->max_bytes = (size_t)second;
         request->ws_tcp_framing = framing;
@@ -2196,11 +2223,15 @@ static Atom *io_ws_result(CettaIoRuntime *runtime, Arena *arena, CettaIoRequest 
     if (closed.transport_code) {
         if (tcp && r->ws_structured_errors) {
             const char *detail = closed.os_detail[0] ? closed.os_detail : closed.transport_message;
-            Atom *os_error = atom_expr3(arena, atom_symbol(arena, "tcp:os-error"),
-                                        atom_int(arena, closed.os_errno),
-                                        atom_string(arena, detail));
+            Atom *err_atom = closed.gai_errno
+                ? atom_expr3(arena, atom_symbol(arena, "tcp:gai-error"),
+                             atom_int(arena, closed.gai_errno),
+                             atom_string(arena, detail))
+                : atom_expr3(arena, atom_symbol(arena, "tcp:os-error"),
+                             atom_int(arena, closed.os_errno),
+                             atom_string(arena, detail));
             return atom_expr(arena, (Atom *[]){atom_symbol(arena, "tcp:failed"), connection,
-                atom_int(arena, closed.transport_code), atom_string(arena, closed.transport_message), os_error}, 5);
+                atom_int(arena, closed.transport_code), atom_string(arena, closed.transport_message), err_atom}, 5);
         }
         return atom_expr(arena, (Atom *[]){atom_symbol(arena, tcp ? "tcp:failed" : "ws:failed"), connection,
             atom_int(arena, closed.transport_code), atom_string(arena, closed.transport_message)}, 4);
@@ -2401,8 +2432,10 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
         CettaWsConnection *connection = NULL;
         if (entry) {
             if (request->ws_tcp) {
+                unsigned tcp_opts = (request->ws_no_proxy ? CETTA_TCP_OPT_NO_PROXY : 0u) |
+                                    (request->ws_transport_posix ? CETTA_TCP_OPT_POSIX : 0u);
                 connection = cetta_tcp_open(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
-                                            request->ws_tcp_framing, request->ca_file, request->ws_no_proxy,
+                                            request->ws_tcp_framing, request->ca_file, tcp_opts,
                                             runtime->wakeup[1]);
             } else {
                 size_t header_count = 0u;

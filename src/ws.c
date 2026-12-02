@@ -84,6 +84,9 @@ struct CettaWsConnection {
     /* A raw TCP client's framing mode: pieces, lines, 4-byte BE frames, or raw bytes. */
     bool raw;
     bool no_proxy;
+    bool transport_posix;
+    char *posix_host;
+    char posix_port[8];
     CettaTcpFraming framing;
     unsigned shut_requested;
     unsigned shut_done;
@@ -166,6 +169,7 @@ static void connection_free(CettaWsConnection *c) {
         free(c->headers);
     }
     free(c->unix_path);
+    free(c->posix_host);
     free(c->request_text);
     free(c->request_fields);
     pthread_cond_destroy(&c->outbox_cond);
@@ -220,8 +224,9 @@ static const char *errno_text(int code, char *buffer, size_t size) {
 
 static void gate_drop(WsGate *gate, bool connection);
 
-static void finish_os(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
-                      int transport, const char *message, int os_errno, const char *os_detail) {
+static void finish_detail(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
+                          int transport, const char *message, int os_errno, int gai_errno,
+                          const char *os_detail) {
     /* A server connection's socket closes and its slot frees before the
      * runtime hears that it ended, so a listener pumped on that news finds
      * the room.  Only the connection's own thread finishes it. */
@@ -241,15 +246,26 @@ static void finish_os(CettaWsConnection *c, int code, const char *reason, size_t
         c->closed.transport_code = transport;
         snprintf(c->closed.transport_message, sizeof(c->closed.transport_message), "%s", message ? message : "");
         c->closed.os_errno = os_errno;
+        c->closed.gai_errno = gai_errno;
         snprintf(c->closed.os_detail, sizeof(c->closed.os_detail), "%s", os_detail ? os_detail : "");
     }
     pthread_mutex_unlock(&c->lock);
     notify(c);
 }
 
+static void finish_os(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
+                      int transport, const char *message, int os_errno, const char *os_detail) {
+    finish_detail(c, code, reason, reason_length, transport, message, os_errno, 0, os_detail);
+}
+
+static void finish_gai(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
+                       int transport, const char *message, int gai_errno, const char *os_detail) {
+    finish_detail(c, code, reason, reason_length, transport, message, 0, gai_errno, os_detail);
+}
+
 static void finish(CettaWsConnection *c, int code, const char *reason, size_t reason_length,
                    int transport, const char *message) {
-    finish_os(c, code, reason, reason_length, transport, message, 0, "");
+    finish_detail(c, code, reason, reason_length, transport, message, 0, 0, "");
 }
 
 static size_t close_payload(char *out, int code, const char *reason) {
@@ -592,8 +608,76 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
     return c;
 }
 
+#else
+
+CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
+                                 size_t max_message_bytes, const char *ca_file,
+                                 const char *const *headers, size_t header_count,
+                                 int wakeup_fd) {
+    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file;
+    (void)headers; (void)header_count; (void)wakeup_fd;
+    return NULL;
+}
+
+#endif
+
 /* ------------------------------------------------------------------------
  * Raw TCP and TLS client connections */
+
+#define CETTA_TCP_ERR_RESOLVE 6
+#define CETTA_TCP_ERR_CONNECT 7
+#define CETTA_TCP_ERR_OOM     27
+#define CETTA_TCP_ERR_TIMEOUT 28
+#define CETTA_TCP_ERR_SEND    55
+#define CETTA_TCP_ERR_RECV    56
+
+/* Parses plain tcp://host:port (including bracketed IPv6 tcp://[::1]:port). */
+static bool tcp_parse_posix_url(const char *url, char **host_out, char port_out[8]) {
+    if (!url || strncmp(url, "tcp://", 6) != 0) return false;
+    const char *p = url + 6;
+    if (!*p) return false;
+    for (const unsigned char *q = (const unsigned char *)p; *q; ++q) {
+        if (*q <= 0x20u || *q >= 0x7fu || *q == '/' || *q == '?' || *q == '#' || *q == '@')
+            return false;
+    }
+    const char *host_start = NULL;
+    size_t host_len = 0u;
+    const char *port_start = NULL;
+    if (*p == '[') {
+        const char *close_bracket = strchr(p + 1, ']');
+        if (!close_bracket || close_bracket == p + 1 || close_bracket[1] != ':') return false;
+        host_start = p + 1;
+        host_len = (size_t)(close_bracket - host_start);
+        port_start = close_bracket + 2;
+    } else {
+        const char *colon = strchr(p, ':');
+        if (!colon || colon == p || strchr(colon + 1, ':')) return false;
+        host_start = p;
+        host_len = (size_t)(colon - host_start);
+        port_start = colon + 1;
+    }
+    if (!*port_start) return false;
+    unsigned long port_val = 0ul;
+    size_t digits = 0u;
+    for (const char *d = port_start; *d; ++d) {
+        if (*d < '0' || *d > '9' || ++digits > 5u) return false;
+        port_val = port_val * 10ul + (unsigned long)(*d - '0');
+    }
+    if (port_val > 65535ul) return false;
+    if (host_out) {
+        char *host = malloc(host_len + 1u);
+        if (!host) return false;
+        memcpy(host, host_start, host_len);
+        host[host_len] = '\0';
+        *host_out = host;
+    }
+    if (port_out) snprintf(port_out, 8u, "%lu", port_val);
+    return true;
+}
+
+bool cetta_tcp_valid_posix_url(const char *url) {
+    return tcp_parse_posix_url(url, NULL, NULL);
+}
 
 /* The text of these bytes, each byte that is not part of a UTF-8 scalar
  * read as U+FFFD; *out_length is its length.  NULL when memory is short. */
@@ -642,9 +726,10 @@ static size_t tcp_whole(const char *bytes, size_t length) {
 }
 
 static void tcp_out_of_memory(CettaWsConnection *c) {
-    finish(c, 1011, "out of memory", 13u, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
+    finish_os(c, 1011, "out of memory", 13u, CETTA_TCP_ERR_OOM, "Out of memory", ENOMEM, "Out of memory");
 }
 
+#if CETTA_BUILD_HTTP_PROVIDER_CURL
 static void tcp_finish_curl(CettaWsConnection *c, CURL *easy, CURLcode code, const char *errbuf) {
     long os_errno = 0;
     if (easy) (void)curl_easy_getinfo(easy, CURLINFO_OS_ERRNO, &os_errno);
@@ -661,64 +746,19 @@ static void tcp_finish_curl(CettaWsConnection *c, CURL *easy, CURLcode code, con
     }
     finish_os(c, 1006, "", 0, (int)code, curl_msg, errnum, detail);
 }
+#endif
 
-static void *tcp_worker(void *argument) {
-    CettaWsConnection *c = argument;
-    char *buffer = malloc(WS_READ_CHUNK), *pending = NULL;
-    char errbuf[CURL_ERROR_SIZE];
-    errbuf[0] = '\0';
+/* Shared post-connect I/O loop for both libcurl (easy_arg != NULL) and direct
+ * POSIX socket (easy_arg == NULL) raw TCP connections. */
+static void tcp_run_loop(CettaWsConnection *c, void *easy_arg, int fd, char *errbuf, char *buffer) {
+#if CETTA_BUILD_HTTP_PROVIDER_CURL
+    CURL *easy = (CURL *)easy_arg;
+#else
+    (void)easy_arg;
+    (void)errbuf;
+#endif
+    char *pending = NULL;
     size_t pending_length = 0u, capacity = 0u;
-    curl_socket_t fd = CURL_SOCKET_BAD;
-    CURL *easy = buffer ? curl_easy_init() : NULL;
-    if (!easy) {
-        finish(c, 1006, "", 0, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
-        goto done;
-    }
-    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
-    curl_easy_setopt(easy, CURLOPT_URL, c->url);
-    CURLcode code = connection_trust(easy, c->ca_file);
-    if (code != CURLE_OK) {
-        tcp_finish_curl(c, easy, code, errbuf);
-        goto done;
-    }
-    curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
-    if (c->unix_path) {
-        code = curl_easy_setopt(easy, CURLOPT_UNIX_SOCKET_PATH, c->unix_path);
-        if (code != CURLE_OK) {
-            finish_os(c, 1006, "", 0, code, "local connection setup failed", 0,
-                      errbuf[0] ? errbuf : "local connection setup failed");
-            goto done;
-        }
-    }
-    if (c->unix_path || c->no_proxy) {
-        code = curl_easy_setopt(easy, CURLOPT_PROXY, "");
-        if (code == CURLE_OK) code = curl_easy_setopt(easy, CURLOPT_NOPROXY, "*");
-        if (code != CURLE_OK) {
-            finish_os(c, 1006, "", 0, code, "direct connection proxy setup failed", 0,
-                      errbuf[0] ? errbuf : "direct connection proxy setup failed");
-            goto done;
-        }
-    }
-    /* Connect, and for https also complete TLS, then hand over the stream.
-     * HTTP/1.1 keeps TLS from negotiating HTTP/2, whose framing libcurl would
-     * then expect on what is a raw stream. */
-    curl_easy_setopt(easy, CURLOPT_CONNECT_ONLY, 1L);
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, (long)c->connect_timeout_ms);
-    errbuf[0] = '\0';
-    code = curl_easy_perform(easy);
-    if (code == CURLE_OK && (curl_easy_getinfo(easy, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK ||
-                             fd == CURL_SOCKET_BAD))
-        code = CURLE_COULDNT_CONNECT;
-    if (code != CURLE_OK) {
-        tcp_finish_curl(c, easy, code, errbuf);
-        goto done;
-    }
-    pthread_mutex_lock(&c->lock);
-    if (c->state == CETTA_WS_CONNECTING) c->state = CETTA_WS_OPEN;
-    pthread_mutex_unlock(&c->lock);
-    notify(c);
 
     for (;;) {
         /* Apply any requested socket half/full shutdown immediately on the
@@ -729,7 +769,7 @@ static void *tcp_worker(void *argument) {
         if (shut_todo) {
             int how = (shut_todo == CETTA_TCP_SHUT_RDWR) ? SHUT_RDWR
                     : (shut_todo == CETTA_TCP_SHUT_RD) ? SHUT_RD : SHUT_WR;
-            if (fd != CURL_SOCKET_BAD) (void)shutdown(fd, how);
+            if (fd >= 0) (void)shutdown(fd, how);
             WsText *dropped = NULL;
             pthread_mutex_lock(&c->lock);
             c->shut_done |= shut_todo;
@@ -792,13 +832,40 @@ static void *tcp_worker(void *argument) {
                 pthread_mutex_unlock(&c->lock);
 
                 size_t sent = 0u;
-                errbuf[0] = '\0';
-                code = curl_easy_send(easy, ptr, rem, &sent);
+                bool send_ok = false, send_again = false;
+                int posix_err = 0;
+#if CETTA_BUILD_HTTP_PROVIDER_CURL
+                CURLcode curl_code = CURLE_OK;
+                if (easy) {
+                    errbuf[0] = '\0';
+                    curl_code = curl_easy_send(easy, ptr, rem, &sent);
+                    if (curl_code == CURLE_OK) send_ok = true;
+                    else if (curl_code == CURLE_AGAIN) send_again = true;
+                } else
+#endif
+                {
+                    int flags = 0;
+#ifdef MSG_NOSIGNAL
+                    flags |= MSG_NOSIGNAL;
+#endif
+                    ssize_t n;
+                    do {
+                        n = send(fd, ptr, rem, flags);
+                    } while (n < 0 && errno == EINTR);
+                    if (n >= 0) {
+                        sent = (size_t)n;
+                        send_ok = true;
+                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        send_again = true;
+                    } else {
+                        posix_err = errno;
+                    }
+                }
 
                 pthread_mutex_lock(&c->lock);
                 c->outbox_in_flight = false;
                 pthread_cond_broadcast(&c->outbox_cond);
-                if (code == CURLE_OK) piece->offset += sent;
+                if (send_ok) piece->offset += sent;
                 if (piece->cancelled) {
                     c->outbox = piece->next;
                     if (!c->outbox) c->outbox_tail = NULL;
@@ -808,7 +875,7 @@ static void *tcp_worker(void *argument) {
                     free(piece);
                     continue;
                 }
-                if (code == CURLE_AGAIN) {
+                if (send_again) {
                     if (piece->deadline_ms && now_ms() >= piece->deadline_ms) {
                         c->outbox = piece->next;
                         if (!c->outbox) c->outbox_tail = NULL;
@@ -830,9 +897,17 @@ static void *tcp_worker(void *argument) {
                     pthread_mutex_unlock(&c->lock);
                     break;
                 }
-                if (code != CURLE_OK) {
+                if (!send_ok) {
                     pthread_mutex_unlock(&c->lock);
-                    tcp_finish_curl(c, easy, code, errbuf);
+#if CETTA_BUILD_HTTP_PROVIDER_CURL
+                    if (easy) {
+                        tcp_finish_curl(c, easy, curl_code, errbuf);
+                        goto done;
+                    }
+#endif
+                    char ebuf[128] = "";
+                    finish_os(c, 1006, "", 0, CETTA_TCP_ERR_SEND, "Failed sending data to the peer",
+                              posix_err, errno_text(posix_err, ebuf, sizeof(ebuf)));
                     goto done;
                 }
                 if (piece->offset < piece->length) {
@@ -861,13 +936,40 @@ static void *tcp_worker(void *argument) {
             size_t want = WS_READ_CHUNK;
             if (c->framing == CETTA_TCP_BYTES && room < want) want = room;
             size_t got = 0u;
-            errbuf[0] = '\0';
-            code = curl_easy_recv(easy, buffer, want, &got);
-            if (code == CURLE_AGAIN) break;
-            if (code != CURLE_OK) {
-                tcp_finish_curl(c, easy, code, errbuf);
-                goto done;
+            bool recv_again = false;
+#if CETTA_BUILD_HTTP_PROVIDER_CURL
+            if (easy) {
+                errbuf[0] = '\0';
+                CURLcode curl_code = curl_easy_recv(easy, buffer, want, &got);
+                if (curl_code == CURLE_AGAIN) {
+                    recv_again = true;
+                } else if (curl_code != CURLE_OK) {
+                    tcp_finish_curl(c, easy, curl_code, errbuf);
+                    goto done;
+                }
+            } else
+#endif
+            {
+                ssize_t n;
+                do {
+                    n = recv(fd, buffer, want, 0);
+                } while (n < 0 && errno == EINTR);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        recv_again = true;
+                    } else {
+                        int saved = errno;
+                        char ebuf[128] = "";
+                        finish_os(c, 1006, "", 0, CETTA_TCP_ERR_RECV,
+                                  "Failure when receiving data from the peer",
+                                  saved, errno_text(saved, ebuf, sizeof(ebuf)));
+                        goto done;
+                    }
+                } else {
+                    got = (size_t)n;
+                }
             }
+            if (recv_again) break;
             if (got == 0u) {
                 if (c->framing == CETTA_TCP_FRAMES_BE32) {
                     if (pending_length) {
@@ -989,7 +1091,7 @@ static void *tcp_worker(void *argument) {
         if (poll(fds, reading || want_write ? 2u : 1u, poll_timeout_ms) < 0 && errno != EINTR) {
             int saved = errno;
             char ebuf[128] = "";
-            finish_os(c, 1006, "", 0, CURLE_RECV_ERROR, "waiting on the connection failed",
+            finish_os(c, 1006, "", 0, CETTA_TCP_ERR_RECV, "waiting on the connection failed",
                       saved, errno_text(saved, ebuf, sizeof(ebuf)));
             goto done;
         }
@@ -1000,25 +1102,271 @@ static void *tcp_worker(void *argument) {
     }
 done:
     free(pending);
+}
+
+/* Direct POSIX getaddrinfo + sequential per-address non-blocking connect
+ * worker for plain tcp:// connections opened with (transport posix). */
+static void *tcp_posix_worker(void *argument) {
+    CettaWsConnection *c = argument;
+    char *buffer = malloc(WS_READ_CHUNK);
+    int fd = -1;
+    if (!buffer) {
+        tcp_out_of_memory(c);
+        goto done;
+    }
+    pthread_mutex_lock(&c->lock);
+    bool early_close = c->close_requested;
+    pthread_mutex_unlock(&c->lock);
+    if (early_close) {
+        finish(c, 1000, "", 0, 0, "");
+        goto done;
+    }
+
+    struct addrinfo hints, *found = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    errno = 0;
+    int gai = getaddrinfo(c->posix_host, c->posix_port, &hints, &found);
+    if (gai != 0) {
+        int saved = errno;
+        char ebuf[128] = "";
+        const char *detail = (gai == EAI_SYSTEM && saved != 0)
+            ? errno_text(saved, ebuf, sizeof(ebuf))
+            : gai_strerror(gai);
+        finish_gai(c, 1006, "", 0, CETTA_TCP_ERR_RESOLVE, detail, gai, detail);
+        goto done;
+    }
+    if (!found) {
+        finish_os(c, 1006, "", 0, CETTA_TCP_ERR_CONNECT,
+                  "getaddrinfo returns an empty list", 0, "getaddrinfo returns an empty list");
+        goto done;
+    }
+
+    int last_errno = 0;
+    for (struct addrinfo *a = found; a && fd < 0; a = a->ai_next) {
+        pthread_mutex_lock(&c->lock);
+        bool closing = c->close_requested;
+        pthread_mutex_unlock(&c->lock);
+        if (closing) {
+            freeaddrinfo(found);
+            finish(c, 1000, "", 0, 0, "");
+            goto done;
+        }
+        int s = socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
+        if (s < 0) {
+            last_errno = errno;
+            continue;
+        }
+        /* Per-address connect deadline matching CPython socket.create_connection. */
+        uint64_t deadline = 0u;
+        if (c->connect_timeout_ms > 0u) {
+            uint64_t now = now_ms();
+            deadline = (uint64_t)c->connect_timeout_ms <= UINT64_MAX - now
+                ? now + (uint64_t)c->connect_timeout_ms : UINT64_MAX;
+            if (deadline == 0u) deadline = 1u;
+        }
+        int rc = connect(s, a->ai_addr, a->ai_addrlen);
+        if (rc == 0) {
+            fd = s;
+            break;
+        }
+        if (errno != EINPROGRESS) {
+            last_errno = errno;
+            close(s);
+            continue;
+        }
+        for (;;) {
+            int poll_ms = -1;
+            if (deadline) {
+                uint64_t now = now_ms();
+                if (now >= deadline) {
+                    last_errno = ETIMEDOUT;
+                    close(s);
+                    s = -1;
+                    break;
+                }
+                uint64_t rem = deadline - now;
+                poll_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+            }
+            struct pollfd fds[2] = {
+                {c->control[0], POLLIN, 0},
+                {s, POLLOUT, 0},
+            };
+            int pr = poll(fds, 2u, poll_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                last_errno = errno;
+                close(s);
+                s = -1;
+                break;
+            }
+            if (pr == 0) {
+                last_errno = ETIMEDOUT;
+                close(s);
+                s = -1;
+                break;
+            }
+            if (fds[0].revents & POLLIN) {
+                char drain[64];
+                while (read(c->control[0], drain, sizeof(drain)) > 0) {}
+                pthread_mutex_lock(&c->lock);
+                bool close_now = c->close_requested;
+                pthread_mutex_unlock(&c->lock);
+                if (close_now) {
+                    close(s);
+                    freeaddrinfo(found);
+                    finish(c, 1000, "", 0, 0, "");
+                    goto done;
+                }
+            }
+            if (fds[1].revents & (POLLOUT | POLLERR | POLLHUP)) {
+                int so_err = 0;
+                socklen_t so_len = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0)
+                    so_err = errno;
+                if (so_err != 0) {
+                    last_errno = so_err;
+                    close(s);
+                    s = -1;
+                } else {
+                    fd = s;
+                }
+                break;
+            }
+        }
+    }
+    freeaddrinfo(found);
+    if (fd < 0) {
+        if (!last_errno) last_errno = ECONNREFUSED;
+        int tcode = (last_errno == ETIMEDOUT) ? CETTA_TCP_ERR_TIMEOUT : CETTA_TCP_ERR_CONNECT;
+        const char *tmsg = (last_errno == ETIMEDOUT) ? "Timeout was reached" : "Could not connect to server";
+        char ebuf[128] = "";
+        finish_os(c, 1006, "", 0, tcode, tmsg, last_errno, errno_text(last_errno, ebuf, sizeof(ebuf)));
+        goto done;
+    }
+
+    pthread_mutex_lock(&c->lock);
+    if (c->state == CETTA_WS_CONNECTING) c->state = CETTA_WS_OPEN;
+    pthread_mutex_unlock(&c->lock);
+    notify(c);
+
+    tcp_run_loop(c, NULL, fd, NULL, buffer);
+done:
+    if (fd >= 0) close(fd);
+    free(buffer);
+    unreference(c);
+    return NULL;
+}
+
+#if CETTA_BUILD_HTTP_PROVIDER_CURL
+static void *tcp_worker(void *argument) {
+    CettaWsConnection *c = argument;
+    char *buffer = malloc(WS_READ_CHUNK);
+    char errbuf[CURL_ERROR_SIZE];
+    errbuf[0] = '\0';
+    curl_socket_t fd = CURL_SOCKET_BAD;
+    CURL *easy = buffer ? curl_easy_init() : NULL;
+    if (!easy) {
+        finish(c, 1006, "", 0, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
+        goto done;
+    }
+    curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(easy, CURLOPT_URL, c->url);
+    CURLcode code = connection_trust(easy, c->ca_file);
+    if (code != CURLE_OK) {
+        tcp_finish_curl(c, easy, code, errbuf);
+        goto done;
+    }
+    curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");
+    if (c->unix_path) {
+        code = curl_easy_setopt(easy, CURLOPT_UNIX_SOCKET_PATH, c->unix_path);
+        if (code != CURLE_OK) {
+            finish_os(c, 1006, "", 0, code, "local connection setup failed", 0,
+                      errbuf[0] ? errbuf : "local connection setup failed");
+            goto done;
+        }
+    }
+    if (c->unix_path || c->no_proxy) {
+        code = curl_easy_setopt(easy, CURLOPT_PROXY, "");
+        if (code == CURLE_OK) code = curl_easy_setopt(easy, CURLOPT_NOPROXY, "*");
+        if (code != CURLE_OK) {
+            finish_os(c, 1006, "", 0, code, "direct connection proxy setup failed", 0,
+                      errbuf[0] ? errbuf : "direct connection proxy setup failed");
+            goto done;
+        }
+    }
+    /* Connect, and for https also complete TLS, then hand over the stream.
+     * HTTP/1.1 keeps TLS from negotiating HTTP/2, whose framing libcurl would
+     * then expect on what is a raw stream. */
+    curl_easy_setopt(easy, CURLOPT_CONNECT_ONLY, 1L);
+    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, (long)c->connect_timeout_ms);
+    errbuf[0] = '\0';
+    code = curl_easy_perform(easy);
+    if (code == CURLE_OK && (curl_easy_getinfo(easy, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK ||
+                             fd == CURL_SOCKET_BAD))
+        code = CURLE_COULDNT_CONNECT;
+    if (code != CURLE_OK) {
+        tcp_finish_curl(c, easy, code, errbuf);
+        goto done;
+    }
+    pthread_mutex_lock(&c->lock);
+    if (c->state == CETTA_WS_CONNECTING) c->state = CETTA_WS_OPEN;
+    pthread_mutex_unlock(&c->lock);
+    notify(c);
+
+    tcp_run_loop(c, easy, (int)fd, errbuf, buffer);
+done:
     free(buffer);
     if (easy) curl_easy_cleanup(easy);
     unreference(c);
     return NULL;
 }
+#endif
 
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, bool no_proxy, int wakeup_fd) {
+                                  const char *ca_file, unsigned options, int wakeup_fd) {
+    bool use_posix = (options & CETTA_TCP_OPT_POSIX) != 0u;
+    if (!url || max_bytes == 0u) return NULL;
+    if (use_posix) {
+        char *host = NULL;
+        char port[8] = "";
+        if (ca_file || !tcp_parse_posix_url(url, &host, port)) {
+            free(host);
+            return NULL;
+        }
+        CettaWsConnection *c = connection_new(max_bytes, wakeup_fd);
+        if (!c) {
+            free(host);
+            return NULL;
+        }
+        c->raw = true;
+        c->no_proxy = true;
+        c->transport_posix = true;
+        c->framing = framing;
+        c->posix_host = host;
+        snprintf(c->posix_port, sizeof(c->posix_port), "%s", port);
+        c->connect_timeout_ms = connect_timeout_ms;
+        if (!start_worker(c, tcp_posix_worker)) {
+            connection_free(c);
+            return NULL;
+        }
+        return c;
+    }
+#if CETTA_BUILD_HTTP_PROVIDER_CURL
     pthread_once(&ws_curl_once, ws_init_curl);
-    bool tls = url && !strncmp(url, "tls://", 6);
-    bool local = url && !strncmp(url, "unix://", 7);
-    if (!ws_curl_ready || !url || max_bytes == 0u ||
-        (!tls && !local && strncmp(url, "tcp://", 6)) || (local && url[7] != '/'))
+    bool tls = !strncmp(url, "tls://", 6);
+    bool local = !strncmp(url, "unix://", 7);
+    if (!ws_curl_ready || (!tls && !local && strncmp(url, "tcp://", 6)) || (local && url[7] != '/'))
         return NULL;
     CettaWsConnection *c = connection_new(max_bytes, wakeup_fd);
     if (!c) return NULL;
     c->raw = true;
-    c->no_proxy = no_proxy;
+    c->no_proxy = (options & CETTA_TCP_OPT_NO_PROXY) != 0u;
     c->framing = framing;
     /* libcurl's connect-only mode reaches a host and port through these
      * schemes without sending a request; https completes TLS first. */
@@ -1033,27 +1381,11 @@ CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
         return NULL;
     }
     return c;
-}
-
 #else
-
-CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
-                                 size_t max_message_bytes, const char *ca_file,
-                                 const char *const *headers, size_t header_count,
-                                 int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_message_bytes; (void)ca_file;
-    (void)headers; (void)header_count; (void)wakeup_fd;
+    (void)connect_timeout_ms; (void)framing; (void)ca_file; (void)wakeup_fd;
     return NULL;
-}
-CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
-                                  size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, bool no_proxy, int wakeup_fd) {
-    (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing;
-    (void)ca_file; (void)no_proxy; (void)wakeup_fd;
-    return NULL;
-}
-
 #endif
+}
 
 /* ------------------------------------------------------------------------
  * Server connections */
@@ -2201,10 +2533,14 @@ CettaWsConnection *cetta_ws_open(const char *url, uint32_t connect_timeout_ms,
 }
 CettaWsConnection *cetta_tcp_open(const char *url, uint32_t connect_timeout_ms,
                                   size_t max_bytes, CettaTcpFraming framing,
-                                  const char *ca_file, bool no_proxy, int wakeup_fd) {
+                                  const char *ca_file, unsigned options, int wakeup_fd) {
     (void)url; (void)connect_timeout_ms; (void)max_bytes; (void)framing;
-    (void)ca_file; (void)no_proxy; (void)wakeup_fd;
+    (void)ca_file; (void)options; (void)wakeup_fd;
     return NULL;
+}
+bool cetta_tcp_valid_posix_url(const char *url) {
+    (void)url;
+    return false;
 }
 CettaWsState cetta_ws_state(CettaWsConnection *c, CettaWsClosed *closed) {
     (void)c; (void)closed;
