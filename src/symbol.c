@@ -1071,9 +1071,7 @@ bool symbol_table_try_init_builtins(SymbolTable *st, BuiltinSyms *builtins) {
         "__cetta_lib_math_bit_and",
         "__cetta_lib_math_bit_or",
         "__cetta_lib_math_bit_xor",
-        "__cetta_lib_math_bit_not",
-        "__cetta_lib_math_bit_lshift",
-        "__cetta_lib_math_bit_rshift"
+        "__cetta_lib_math_bit_not"
     };
     for (size_t i=0;i<sizeof(math_heads)/sizeof(*math_heads);++i) {
         uint32_t length=(uint32_t)strlen(math_heads[i]);

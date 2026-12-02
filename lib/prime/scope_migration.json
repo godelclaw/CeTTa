@@ -768,8 +768,8 @@
     {
       "source": "math.metta",
       "generator": "library_spelling.py",
-      "output_sha256": "1bfff6590833549c6e5d4b259f0150d401195580241ac9e69db4acb85ff75b01",
-      "source_sha256": "e93cc81acba6c0affc9a6f622fa9fe91f85c9b2b1255ecd5e63105673085f1bd"
+      "output_sha256": "3cae017cd8231e0a45294033a306e9fc75938c8048c0226b0c0348a5830299ad",
+      "source_sha256": "08e52abaab57e609026d0f532ae3b29d4695f182384c46666ad5df774ec6a0b7"
     },
     {
       "source": "mm0kernel.metta",

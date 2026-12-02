@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Verification for:
-  1. Generic exact bitwise operations & shifts in (library math)
-     (math:bit-and, math:bit-or, math:bit-xor, math:bit-not,
-      math:bit-lshift, math:bit-rshift) against CPython oracle.
+  1. Generic exact bitwise operations in (library math)
+     (math:bit-and, math:bit-or, math:bit-xor, math:bit-not; shifts
+      intentionally not exported) against CPython oracle.
   2. Fixed-size owned raw byte storage in (library host_io)
      (buffer:new-zeros, buffer:length, buffer:slice-bytes,
       buffer:write-bytes, buffer:copy-slice) with checked size_t,
@@ -73,15 +73,14 @@ def parse_json_last(stdout: str) -> Any:
 
 
 def check_bitwise_math(binary: Path) -> int:
-    """Exact two's-complement bitwise ops + shifts across int64 edges,
-    bigints, event masks, refusals, and HE/PeTTa/Prime dialects.
+    """Exact two's-complement AND/OR/XOR/NOT across int64 edges, bigints,
+    event masks, refusals, unexported shifts, and HE/PeTTa/Prime dialects.
     """
     i64_max = (1 << 63) - 1
     i64_min = -(1 << 63)
     big_a = (1 << 100) + 0xDEADBEEF
     big_b = (1 << 100) - 1
     big_neg = -(1 << 80) - 7
-    huge_shift = 10 ** 18
 
     cases: list[tuple[str, str, str]] = [
         # Event mask patterns matching select.poll
@@ -97,34 +96,19 @@ def check_bitwise_math(binary: Path) -> int:
         ("not_m1", "(math:bit-not -1)", str(~(-1))),
         ("not_i64_min", f"(math:bit-not {i64_min})", str(~i64_min)),
         ("not_i64_max", f"(math:bit-not {i64_max})", str(~i64_max)),
-        # Shifts (positive, negative, boundary, overflow from int64 -> bigint)
-        ("lsh_basic", "(math:bit-lshift 1 13)", str(1 << 13)),
-        ("lsh_to_big", "(math:bit-lshift 1 63)", str(1 << 63)),
-        ("lsh_neg_to_big", "(math:bit-lshift -1 63)", str((-1) << 63)),
-        ("lsh_neg_over", "(math:bit-lshift -1 64)", str((-1) << 64)),
-        ("lsh_zero_huge", f"(math:bit-lshift 0 {huge_shift})", "0"),
-        ("rsh_pos", "(math:bit-rshift 255 4)", str(255 >> 4)),
-        ("rsh_neg_floor", "(math:bit-rshift -5 1)", str((-5) >> 1)),
-        ("rsh_m1_big", "(math:bit-rshift -1 100)", "-1"),
-        ("rsh_i64_min_63", f"(math:bit-rshift {i64_min} 63)", str(i64_min >> 63)),
-        ("rsh_i64_max_63", f"(math:bit-rshift {i64_max} 63)", str(i64_max >> 63)),
-        ("rsh_big_huge_pos", f"(math:bit-rshift {big_a} {huge_shift})", "0"),
-        ("rsh_big_huge_neg", f"(math:bit-rshift {big_neg} {huge_shift})", "-1"),
-        # Bigint AND/OR/XOR/NOT/LSHIFT/RSHIFT exact parity with CPython
+        # Bigint AND/OR/XOR/NOT exact parity with CPython (no arbitrary cutoffs)
         ("big_and", f"(math:bit-and {big_a} {big_b})", str(big_a & big_b)),
         ("big_or", f"(math:bit-or {big_a} {big_neg})", str(big_a | big_neg)),
         ("big_xor", f"(math:bit-xor {big_a} {big_neg})", str(big_a ^ big_neg)),
         ("big_not", f"(math:bit-not {big_a})", str(~big_a)),
         ("big_not_neg", f"(math:bit-not {big_neg})", str(~big_neg)),
-        ("big_lsh", f"(math:bit-lshift {big_neg} 17)", str(big_neg << 17)),
-        ("big_rsh", f"(math:bit-rshift {big_neg} 17)", str(big_neg >> 17)),
         # Refusals
         ("ref_float_and", "(math:bit-and 1.0 1)", "(BitwiseRefusedV1 expected-integers)"),
         ("ref_str_or", '(math:bit-or "1" 1)', "(BitwiseRefusedV1 expected-integers)"),
         ("ref_float_not", "(math:bit-not 2.5)", "(BitwiseRefusedV1 expected-integers)"),
-        ("ref_neg_lsh", "(math:bit-lshift 1 -1)", "(BitwiseRefusedV1 negative-shift)"),
-        ("ref_neg_rsh", "(math:bit-rshift 1 -5)", "(BitwiseRefusedV1 negative-shift)"),
-        ("ref_huge_lsh", "(math:bit-lshift 1 2000000)", "(BitwiseRefusedV1 shift-too-large)"),
+        # Shifts remain outside the exported surface
+        ("unexp_lsh", "(math:bit-lshift 1 3)", "(math:bit-lshift 1 3)"),
+        ("unexp_rsh", "(math:bit-rshift 8 1)", "(math:bit-rshift 8 1)"),
     ]
 
     pairs = "\n".join(
@@ -145,17 +129,17 @@ def check_bitwise_math(binary: Path) -> int:
         assert got[name] == expected, f"bitwise {name}: got={got[name]!r} want={expected!r}"
 
     # Verify HE (including dotted math.bit-* aliases) and Prime dialects
-    he_code = """
+    he_code = f"""
 !(import! &self math)
 !(println! (math.bit-and (math.bit-or 8192 5) (math.bit-not 4)))
-!(println! (math.bit-rshift (math.bit-lshift -3 70) 70))
+!(println! (math.bit-xor {big_a} {big_a}))
 """
     rc_he, out_he, err_he, _ = run_cetta(binary, he_code, lang="he")
-    assert rc_he == 0 and "8193" in out_he and "-3" in out_he, (rc_he, out_he, err_he)
+    assert rc_he == 0 and "8193" in out_he and "\n0\n" in out_he, (rc_he, out_he, err_he)
 
-    prime_code = """
+    prime_code = f"""
 !(import! &self math)
-!(println! (math:bit-xor (math:bit-lshift 1 70) (math:bit-lshift 1 70)))
+!(println! (math:bit-xor {big_a} {big_a}))
 !(println! (math:bit-or 8192 1))
 """
     rc_pr, out_pr, err_pr, _ = run_cetta(binary, prime_code, lang="prime")

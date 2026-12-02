@@ -26,8 +26,6 @@
 (= (math:bit-or $left $right) (__cetta_lib_math_bit_or $left $right))
 (= (math:bit-xor $left $right) (__cetta_lib_math_bit_xor $left $right))
 (= (math:bit-not $value) (__cetta_lib_math_bit_not $value))
-(= (math:bit-lshift $value $shift) (__cetta_lib_math_bit_lshift $value $shift))
-(= (math:bit-rshift $value $shift) (__cetta_lib_math_bit_rshift $value $shift))
 (@doc math:min (@desc "Binary numeric minimum in the math: namespace. This is a library-level helper rather than a new core builtin.") (@params ((@param "First number") (@param "Second number"))) (@return "Smaller of the two numbers"))
 (@doc math:max (@desc "Binary numeric maximum in the math: namespace. This is a library-level helper rather than a new core builtin.") (@params ((@param "First number") (@param "Second number"))) (@return "Larger of the two numbers"))
 (@doc math:clamp (@desc "Currying-friendly clamp helper with the bounds first and the input value last.") (@params ((@param "Lower bound") (@param "Upper bound") (@param "Input value"))) (@return "Input clamped into the inclusive [min, max] interval"))

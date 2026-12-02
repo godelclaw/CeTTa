@@ -23,5 +23,3 @@
 !(bind! math.bit-or math:bit-or)
 !(bind! math.bit-xor math:bit-xor)
 !(bind! math.bit-not math:bit-not)
-!(bind! math.bit-lshift math:bit-lshift)
-!(bind! math.bit-rshift math:bit-rshift)

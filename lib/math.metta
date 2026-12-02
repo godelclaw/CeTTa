@@ -35,10 +35,6 @@
 (: math:bit-xor (-> Number Number Atom))
 (: __cetta_lib_math_bit_not (-> Number Atom))
 (: math:bit-not (-> Number Atom))
-(: __cetta_lib_math_bit_lshift (-> Number Number Atom))
-(: math:bit-lshift (-> Number Number Atom))
-(: __cetta_lib_math_bit_rshift (-> Number Number Atom))
-(: math:bit-rshift (-> Number Number Atom))
 
 ; Exact observation of an existing binary64 value. Finite values are
 ; (Binary64PartsV1 sign mantissa exponent), denoting sign*mantissa*2^exponent.
@@ -56,10 +52,9 @@
    (function
      (chain (eval (__cetta_lib_math_integer_divmod $left $right)) $result (return $result))))
 
-; Exact two's-complement integer bitwise operations and shifts. Non-integer
-; operands return (BitwiseRefusedV1 expected-integers); negative shift counts
-; return (BitwiseRefusedV1 negative-shift); oversized nonzero left shifts
-; return (BitwiseRefusedV1 shift-too-large).
+; Exact two's-complement integer bitwise operations. Non-integer operands
+; return (BitwiseRefusedV1 expected-integers); they are never coerced through
+; binary64.
 (= (math:bit-and $left $right)
    (function
      (chain (eval (__cetta_lib_math_bit_and $left $right)) $result (return $result))))
@@ -72,12 +67,6 @@
 (= (math:bit-not $value)
    (function
      (chain (eval (__cetta_lib_math_bit_not $value)) $result (return $result))))
-(= (math:bit-lshift $value $shift)
-   (function
-     (chain (eval (__cetta_lib_math_bit_lshift $value $shift)) $result (return $result))))
-(= (math:bit-rshift $value $shift)
-   (function
-     (chain (eval (__cetta_lib_math_bit_rshift $value $shift)) $result (return $result))))
 
 (@doc math:min
   (@desc "Binary numeric minimum in the math: namespace. This is a library-level helper rather than a new core builtin.")
