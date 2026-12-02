@@ -10,6 +10,7 @@
 #include "atom_wire.h"
 #include "host_notice.h"
 #include "siwc.h"
+#include "env_overlay.h"
 #include "tensor.h"
 #include "ws.h"
 
@@ -541,14 +542,18 @@ static bool io_credential_header(const char *alias, const char *url,
     snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_ENV", alias);
     const char *variable = getenv(name);
     if (!key || !io_valid_header_key(key) || !variable || !*variable) return false;
-    const char *secret = getenv(variable);
+    char *secret = NULL;
+    if (!cetta_env_lookup_host_dup(variable, &secret, NULL)) return false;
     snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_PREFIX", alias);
     const char *prefix = getenv(name);
     if (!prefix) prefix = "";
     if (!secret || !*secret || !io_valid_header_value(secret) || !io_valid_header_value(prefix) ||
-        strlen(key) + strlen(prefix) + strlen(secret) + 2u > 8192u) return false;
+        strlen(key) + strlen(prefix) + strlen(secret) + 2u > 8192u) {
+        cetta_env_wipe_free(secret);
+        return false;
+    }
     copy->key = io_strdup(key);
-    copy->credential_secret = io_strdup(secret);
+    copy->credential_secret = secret;
     copy->value = cetta_malloc(strlen(prefix) + strlen(secret) + 1u);
     strcpy(copy->value, prefix);
     strcat(copy->value, secret);

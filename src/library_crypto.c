@@ -11,6 +11,7 @@
  * False for any text that is not a valid signature. */
 #include "library_crypto.h"
 #include "crypto_primitives.h"
+#include "env_overlay.h"
 #include "library.h"
 #include "petta_semantics.h"
 #include "utf8.h"
@@ -317,15 +318,21 @@ static bool crypto_python_space(uint32_t c) {
         c == 0x2029u || c == 0x202fu || c == 0x205fu || c == 0x3000u;
 }
 
-/* Host-only lookup and Python-whitespace trim of an environment variable.
- * Secret bytes remain strictly on the host side and never enter any Atom. */
-static bool env_trimmed_slice(const char *name, const uint8_t **start_out, size_t *len_out) {
+/* Host-only lookup and Python-whitespace trim of an environment variable
+ * (process environ + native dotenv overlay). Secret bytes remain strictly on
+ * the host side and are wiped via cetta_env_wipe_free() by the caller. */
+static bool env_trimmed_slice(const char *name, char **owned_out,
+                              const uint8_t **start_out, size_t *len_out) {
+    *owned_out = NULL;
     *start_out = NULL;
     *len_out = 0u;
     if (!name || !*name || strchr(name, '=')) return false;
-    const char *raw = getenv(name);
-    if (!raw || !*raw) return false;
-    size_t len = strlen(raw);
+    char *raw = NULL;
+    size_t len = 0u;
+    if (!cetta_env_lookup_host_dup(name, &raw, &len) || !raw || !len) {
+        cetta_env_wipe_free(raw);
+        return false;
+    }
     size_t first = len, last = len;
     for (size_t at = 0u; at < len;) {
         uint32_t c = 0u, width = 1u;
@@ -338,7 +345,11 @@ static bool env_trimmed_slice(const char *name, const uint8_t **start_out, size_
         }
         at += width;
     }
-    if (first >= len || last <= first) return false;
+    if (first >= len || last <= first) {
+        cetta_env_wipe_free(raw);
+        return false;
+    }
+    *owned_out = raw;
     *start_out = (const uint8_t *)raw + first;
     *len_out = last - first;
     return true;
@@ -366,9 +377,12 @@ static Atom *env_trimmed_nonempty(const CettaLibraryContext *ctx, Arena *a, Atom
     const char *name;
     if (!valid_env_name_arg(name_atom, &name))
         return failure(a, "crypto:invalid-argument", "expected an environment variable name without NUL");
+    char *owned = NULL;
     const uint8_t *secret;
     size_t secret_len;
-    return boolean_value(ctx, a, env_trimmed_slice(name, &secret, &secret_len));
+    bool nonempty = env_trimmed_slice(name, &owned, &secret, &secret_len);
+    cetta_env_wipe_free(owned);
+    return boolean_value(ctx, a, nonempty);
 }
 
 static Atom *env_trimmed_compare_digest(const CettaLibraryContext *ctx, Arena *a, Atom **x) {
@@ -379,11 +393,14 @@ static Atom *env_trimmed_compare_digest(const CettaLibraryContext *ctx, Arena *a
         !strict_string_bytes(x[1], &candidate, &candidate_len))
         return failure(a, "crypto:invalid-argument",
                        "expected an environment variable name without NUL and a string or byte candidate");
+    char *owned = NULL;
     const uint8_t *secret;
     size_t secret_len;
-    if (!env_trimmed_slice(name, &secret, &secret_len))
+    if (!env_trimmed_slice(name, &owned, &secret, &secret_len))
         return boolean_value(ctx, a, false);
-    return boolean_value(ctx, a, cetta_crypto_compare_digest(candidate, candidate_len, secret, secret_len));
+    bool equal = cetta_crypto_compare_digest(candidate, candidate_len, secret, secret_len);
+    cetta_env_wipe_free(owned);
+    return boolean_value(ctx, a, equal);
 }
 
 static Atom *random_hex(Arena *a, Atom *count) {
