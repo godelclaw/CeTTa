@@ -1025,7 +1025,7 @@ SRC += src/space_skeleton.c
 SRC += src/term_molecule.c src/native_open_query.c
 SRC += src/space_path_index.c
 SRC += src/producer_reads.c
-SRC += src/tensor_dense_v1.c
+SRC += src/tensor_dense_v1.c src/recall_index.c src/library_recall.c
 SRC += src/tensor_files_v1.c
 SRC += src/producer_dependencies.c src/producer_schedule.c
 SRC += src/fallible_alloc.c
@@ -50501,6 +50501,16 @@ $(DENSE_TENSOR_V1_TEST_BIN): $(TENSOR_TEST_SOURCES) src/tensor_dense_v1.h src/at
 test-tensor-unit: $(DENSE_TENSOR_V1_TEST_BIN)
 	@$(call cetta_exec,./$(DENSE_TENSOR_V1_TEST_BIN))
 
+RECALL_SCAN_BIN = runtime/recall-scan-$(BUILD_OBJ_TAG)
+$(RECALL_SCAN_BIN): benchmarks/tensor/recall.c src/recall_index.c src/recall_index.h src/int8_screen_kernel.h $(filter-out tests/test_tensor.c,$(TENSOR_TEST_SOURCES)) $(BUILD_CONFIG_HEADER)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ benchmarks/tensor/recall.c src/recall_index.c src/tensor_dense_v1.c $(LDFLAGS)
+
+.PHONY: test-recall-screen-growth
+test-recall-screen-growth: $(RECALL_SCAN_BIN)
+	$(call cetta_exec,./$(RECALL_SCAN_BIN)) 1000 128 4
+	$(call cetta_exec,./$(RECALL_SCAN_BIN)) 10000 128 4
+SUITE_ASYMPTOTIC_GATES += test-recall-screen-growth
+
 TENSOR_SCREEN_BIN = runtime/tensor-screening-$(BUILD_OBJ_TAG)
 $(TENSOR_SCREEN_BIN): benchmarks/tensor/screening.c $(filter-out tests/test_tensor.c,$(TENSOR_TEST_SOURCES)) src/tensor_dense_v1.h $(BUILD_CONFIG_HEADER)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ benchmarks/tensor/screening.c $(filter-out tests/test_tensor.c,$(TENSOR_TEST_SOURCES)) $(LDFLAGS)
@@ -51016,6 +51026,10 @@ test-space-service-scopes: $(SPACE_SERVICE_SCOPES_TEST_BIN)
 # The native backends always; PathMap and MORK where this build has the bridge.
 SPACE_SERVICE_TEST_BRIDGE := $(and $(filter 0,$(MORK_BUILD_HAS_BRIDGE)),$(filter 1,$(MORK_BRIDGE_DEPS_READY)),$(wildcard $(MORK_BRIDGE_MANIFEST)))
 SPACE_SERVICE_TEST_BACKENDS ?= native native-ordered $(if $(SPACE_SERVICE_TEST_BRIDGE),pathmap mork)
+.PHONY: test-recall-update-growth
+test-recall-update-growth: $(SPACE_SERVICE_BIN) $(VALUE_WORKER_BIN)
+	python3 tests/test_space_service.py $(SPACE_SERVICE_BIN) $(BIN) $(VALUE_WORKER_BIN) ServiceTests.test_recall_native_update_growth ServiceTests.test_recall_native_resident_incremental_updates
+SUITE_ASYMPTOTIC_GATES += test-recall-update-growth
 test-space-service: test-space-service-commit test-space-service-scopes $(SPACE_SERVICE_BIN) $(BIN) $(VALUE_WORKER_BIN) $(if $(SPACE_SERVICE_TEST_BRIDGE),$(MORK_BRIDGE_LOADABLE_LIB))
 	CETTA_SPACE_TEST_BACKENDS="$(subst $(space),$(comma),$(strip $(SPACE_SERVICE_TEST_BACKENDS)))" \
 		python3 tests/test_space_service.py $(SPACE_SERVICE_BIN) $(BIN) $(VALUE_WORKER_BIN)

@@ -143,21 +143,160 @@
               ($other (SpaceRefused profile-mismatch)))))
           ($failure $failure))))))
 
-; Both scopes must come from the same revision. The selector receives a local
-; immutable snapshot; unrelated personal records and grouped records coexist.
+; A single replaceable cache owns a revision-bound projection. The service
+; remains authoritative: observe its profile and revision on every request.
+; Build on a frozen cursor in pages. Warm queries transfer only their hits.
+!(bind! &memory-durable-recall (new-state Missing))
+
 (= (memory:recall-space $socket $handle $query $k $filter $selector $limit $lease)
+   (let* (((space $uuid $sid $_ $_ $_ $_ $_) $handle) ($key ($socket $uuid $sid))
+          ($found (case (get-state &memory-durable-recall)
+            (((Tracked $key $boot $token $index)
+              (__cetta_lib_store_recall live $index $socket $handle $boot $token $limit $lease $query $k $filter $selector))
+             ($_ Reopen)))))
+     (case $found
+       ((Reopen (memory:finish-selector $selector $query $k
+                   (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease)))
+        ((RecallOrderRequired $rev $readBoot $idx)
+         (let $selection (memory:ordered-result $socket $handle $readBoot $idx $rev $limit $lease $query $k $filter $selector)
+           (memory:finish-selector $selector $query $k
+             (case $selection
+               ((Reopen (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease))
+                ($success $success))))))
+        ((RecallRows $rows) (eval ($selector $query $k $rows)))
+        ($answer $answer)))))
+
+(= (memory:ordered-result $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
+   (case (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
+     (((MemoryFailure query stale-projection) Reopen) ($observed $observed))))
+
+(= (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
+   (let* (((space $uuid $sid $name $backend $kind $_ $count) $handle)
+          ($h (space $uuid $sid $name $backend $kind $rev $count))
+          ($pat (Memory $id $r $profile $vector $doc $meta))
+          ($reply (space:query-order $socket $h $pat $boot $rev $limit $lease)))
+     (case $reply
+       (((reply $_ ok slot-order)
+         (memory:select-result (OwnerOrder $index $rev slot-order) $query $k $filter $selector))
+        ((reply $_ ok (slot-permutation $positions))
+         (memory:select-result (OwnerOrder $index $rev $positions) $query $k $filter $selector))
+        ((reply $_ ok $snapshot)
+         (case $snapshot
+           (((snapshot $boot $_ $sid $rev $_ $_)
+             (case (space-tx:read-snapshot $socket $h $snapshot)
+               (((SpaceRows $positions)
+                 (memory:select-result (OwnerOrder $index $rev $positions) $query $k $filter $selector))
+                ($failure $failure))))
+            ($_ (let $_ (space:close $socket $snapshot) (SpaceRefused stale-observation))))))
+        ((reply $_ error stale-order) Reopen)
+        ((reply $_ error $_)
+         (let $rid (space:request-id)
+           (case (space:call $socket (request $rid hello) 5000)
+             (((reply $_ ok (service $_ $_ $_ $_ $caps))
+               (if (memory:member query-order (cdr-atom $caps)) $reply
+                 (case (memory:build-recall-view $socket $boot $h $limit $lease False)
+                   (((RecallView $_ $old) (memory:select-result $old $query $k $filter $selector))
+                    ($failure $failure)))))
+              ($failure $failure)))))
+        ($failure $failure)))))
+
+(= (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease)
    (if (not (memory:valid-filter? $filter)) (MemoryFailure query invalid-filter)
-   (let* (($row (Memory $id $r $p $v $doc $meta)) ($header (MemoryProfile $profile $desc))
-          ($observation (space:observe $socket $handle
-            ((scope profile $header $header) (scope rows $row $row)) () $limit $lease)))
-     (case $observation
-       (((SpaceObserved $_ $_ $_ ((SpaceRead profile ((MemoryProfile $identity $description))) (SpaceRead rows $all)))
-         (case (memory:profile-dimension $description)
-           (((SpaceRefused $why) (SpaceRefused $why))
-            ($dim (let* (($eligible (filter-atom $all $entry
-                  (let (Memory $_ $_ $_ $_ $_ $m) $entry (memory:filter $m $filter))))
-                ($failures (collapse (memory:load-error $identity $dim finite (superpose $eligible)))))
-           (if (== $failures ()) (memory:run-selector $dim $query $k $selector $eligible)
-             (car-atom $failures)))))))
-        ((SpaceObserved $_ $_ $_ $_) (SpaceRefused invalid-collection-profile))
-        ($failure $failure))))))
+     (let $view (case (space:project-since $socket $handle $limit $lease none Memory MemoryProfile)
+         (((reply $_ ok (projection $boot $token $h rebuild))
+           (case (memory:build-recall-view $socket $boot $h $limit $lease True)
+             (((RecallView $count (Versioned $idx $rev))
+               (let $_ (change-state! &memory-durable-recall (Tracked $key $boot $token $idx))
+                 (TrackedView $idx $boot $token $h)))
+              ($error $error))))
+          ((reply $_ error $_) (memory:prior-protocol-view $socket $handle $limit $lease))
+          ($error $error)))
+       (case $view
+         (((TrackedView $idx $boot $token $h)
+           (let $read (case (__cetta_lib_store_recall live $idx $socket $h $boot $token $limit $lease $query $k $filter $selector)
+                  (((RecallOrderRequired $rev $currentBoot $currentIndex)
+                    (memory:ordered-result $socket $h $currentBoot $currentIndex $rev $limit $lease $query $k $filter $selector))
+                   ($ready $ready)))
+             (case $read ((Reopen (SpaceRefused stale-observation)) ($answer $answer)))))
+          ((RecallView $_ $index) (memory:select-result $index $query $k $filter $selector))
+          ($error $error))))))
+
+(= (memory:prior-protocol-view $socket $handle $limit $lease)
+   (case (space:read-version $socket $handle $limit $lease)
+     (((reply $_ ok (read-version $boot $h)) (memory:recall-snapshot $socket $boot $h $limit $lease))
+      ((reply $id error $reason)
+       (memory:legacy-recall-view $socket $handle $limit $lease (reply $id error $reason)))
+      ($error $error))))
+
+; Earlier protocol versions may reject an unknown read as a revision
+; mismatch. Negotiate on refusal before using their authorized snapshot path.
+(= (memory:legacy-recall-view $socket $handle $limit $lease $refusal)
+   (let $rid (space:request-id)
+     (case (space:call $socket (request $rid hello) 5000)
+       (((reply $_ ok (service $_ $_ $_ $_ $caps))
+         (if (memory:member read-version (cdr-atom $caps)) $refusal
+           (case (space:describe $socket $handle)
+             (((reply $_ ok $h) (memory:build-recall-view $socket AnyBoot $h $limit $lease False))
+              ($error $error)))))
+        ($error $error)))))
+
+(= (memory:recall-snapshot $socket $boot $h $limit $lease)
+   (let $key ($socket $boot $h)
+     (case (get-state &memory-durable-recall)
+       (((RecallCache $key $count $index)
+         (if (> $count $limit) (reply (space:request-id) error query-row-limit) (RecallView $count $index)))
+        ($other (case (memory:build-recall-view $socket $boot $h $limit $lease False)
+          (((RecallView $count $index)
+            (let $_ (change-state! &memory-durable-recall (RecallCache $key $count $index))
+              (RecallView $count $index)))
+           ($error $error))))))))
+
+(= (memory:build-recall-view $socket $boot $h $limit $lease $positioned)
+   (let $head (MemoryProfile $p $desc)
+     (case (space:query $socket $h $head $head $limit $lease)
+       (((reply $_ ok $snapshot)
+         (case $snapshot
+           (((snapshot $actual $_ $_ $_ $_ $_)
+             (if (and (!= $boot AnyBoot) (!= $actual $boot))
+               (let $_ (space:close $socket $snapshot) (SpaceRefused stale-observation))
+               (case (space-tx:read-snapshot $socket $h $snapshot)
+                 (((SpaceRows ((MemoryProfile $profile $description)))
+                   (case (memory:profile-dimension $description)
+                     (((SpaceRefused $why) (SpaceRefused $why))
+                      ($dim (memory:recall-rows $socket $actual $h $profile $dim $limit $lease $positioned)))))
+                  ((SpaceRows $_) (SpaceRefused invalid-collection-profile))
+                  ($error $error))))))))
+        ($failure $failure)))))
+
+(= (memory:recall-rows $socket $boot $h $profile $dim $limit $lease $positioned)
+   (let $row (Memory $id $r $p $v $doc $meta)
+     (case (if $positioned (space:query-positions $socket $h $row $row $limit $lease)
+                           (space:query $socket $h $row $row $limit $lease))
+       (((reply $_ ok $snapshot)
+         (let* (($result (memory:build-snapshot-index $socket $boot $h $profile $dim $positioned $snapshot))
+                ($_ (space:close $socket $snapshot))) $result))
+        ($failure $failure)))))
+
+(= (memory:build-snapshot-index $socket $expected $h $profile $dim $positioned (snapshot $boot $cursor $source $rev $n $lease))
+   (if (or (!= $boot $expected) (!= $rev (space-tx:revision $h))) (SpaceRefused stale-observation)
+     (case (if $positioned (let (space $_ $_ $_ $backend $_ $_ $span) $h
+                            (__cetta_lib_store_recall layout $profile $dim $n $span $rev $backend))
+                           (__cetta_lib_store_recall new $profile $dim $n))
+       (((MemoryFailure $id $reason) (MemoryFailure $id $reason))
+        ($index (case (memory:build-recall-page $socket (snapshot $boot $cursor $source $rev $n $lease)
+                        $index 0 128 $n)
+                  (((RecallView $count $idx) (RecallView $count (if $positioned (Versioned $idx $rev) $idx)))
+                   ($error $error))))))))
+
+(= (memory:build-recall-page $socket $snapshot $index $offset $page $total)
+   (case (space:fetch $socket $snapshot $offset $page)
+     (((reply $_ ok (page $_ $offset $rows $next $done))
+       (case (__cetta_lib_store_recall append $index (cdr-atom $rows))
+         (((MemoryFailure $id $why) (MemoryFailure $id $why))
+          ($used (if $done
+            (if (== $used $total) (RecallView $total $index) (SpaceRefused incomplete-recall-view))
+            (memory:build-recall-page $socket $snapshot $index $next $page $total))))))
+      ((reply $rid error page-byte-limit)
+       (if (> $page 1) (memory:build-recall-page $socket $snapshot $index $offset
+         (/ (- $page (% $page 2)) 2) $total) (reply $rid error page-byte-limit)))
+      ($failure $failure))))

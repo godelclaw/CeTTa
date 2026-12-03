@@ -1,4 +1,5 @@
 #include "tensor_dense_v1.h"
+#include "int8_screen_kernel.h"
 #include <float.h>
 #include <fenv.h>
 #include <inttypes.h>
@@ -1048,7 +1049,7 @@ CettaDenseTensorV1Status cetta_dense_tensor_v1_top_k_candidates(const CettaDense
  * sum (x_j - fl(scale c_j))^2 <= (computed + n m) / (1 - u)^(n + 2), and
  * 1 / (1 - u)^(n + 2) <= 1 + 2 (n + 2) u; likewise for sum x_j^2. Then
  * |x - scale c| <= |x - fl(scale c)| + u |scale c| + sqrt(n) m. */
-static bool int8_quantize(const double *x, size_t width, int8_t *codes, double *scale_out,
+bool cetta_int8_quantize(const double *x, size_t width, int8_t *codes, double *scale_out,
     double *error_out, double *copy_out, double *norm_out) {
     double peak = 0;
     for (size_t j = 0; j < width; ++j) {
@@ -1082,7 +1083,7 @@ static bool int8_quantize(const double *x, size_t width, int8_t *codes, double *
 }
 /* Kernels take the correction 128 * sum of b over whole 64-byte blocks, modulo
  * 2^32; only the biased kernel uses it. It depends on the query alone. */
-typedef int32_t (*Int8Dot)(const int8_t *, const int8_t *, size_t, uint32_t);
+typedef CettaInt8Dot Int8Dot;
 static uint32_t int8_block_correction(const int8_t *b, size_t width) {
     uint32_t sum = 0;
     for (size_t j = 0; j < width - width % 64u; ++j) sum += (uint32_t)(int32_t)b[j];
@@ -1161,6 +1162,13 @@ static Int8Dot int8_best_kernel(void) {
     if (cetta_dense_tensor_v1_int8_kernel_available(CETTA_INT8_KERNEL_AVX2)) return int8_kernel(CETTA_INT8_KERNEL_AVX2);
     return int8_dot_scalar;
 }
+bool cetta_int8_screen_admitted(size_t width) {
+    return width <= INT8_SCREEN_WIDTH_LIMIT && bounds_rounding_admitted();
+}
+CettaInt8Dot cetta_int8_prepare_dot(const int8_t *query, size_t width, uint32_t *correction) {
+    *correction = int8_block_correction(query, width);
+    return int8_best_kernel();
+}
 CettaDenseTensorV1Status cetta_dense_tensor_v1_int8_dot(CettaDenseTensorV1Int8Kernel kernel,
     const int8_t *a, const int8_t *b, size_t width, int32_t *out) {
     if (!out || (width && (!a || !b))) return CETTA_DENSE_TENSOR_V1_VALUE;
@@ -1204,7 +1212,7 @@ CettaDenseTensorV1Status cetta_dense_tensor_v1_int8_rows(const CettaDenseTensorV
             for (size_t j = 0; j < width; ++j) widened[j] = (double)narrow_data[row * width + j];
             x = widened;
         }
-        if (!int8_quantize(x, width, width ? out + row * width : NULL,
+        if (!cetta_int8_quantize(x, width, width ? out + row * width : NULL,
                 &entry[0], &entry[1], &entry[2], &entry[3])) {
             cetta_dense_tensor_v1_release(*codes); cetta_dense_tensor_v1_release(*record);
             *codes = NULL; *record = NULL; free(widened); return CETTA_DENSE_TENSOR_V1_VALUE;
@@ -1237,7 +1245,7 @@ static CettaDenseTensorV1Status int8_screen_fill(const CettaDenseTensorV1 *codes
     int8_t *qcodes = width ? malloc(width) : NULL;
     if (width && !qcodes) return CETTA_DENSE_TENSOR_V1_NOMEM;
     double qscale = 0, qerror = INFINITY, qcopy = 0, qnorm = INFINITY;
-    if (!int8_quantize((const double *)query->storage->data, width, qcodes, &qscale, &qerror, &qcopy, &qnorm)) {
+    if (!cetta_int8_quantize((const double *)query->storage->data, width, qcodes, &qscale, &qerror, &qcopy, &qnorm)) {
         free(qcodes); return CETTA_DENSE_TENSOR_V1_VALUE;
     }
     /* For a row x, its copy x' = scale * codes and the query's copy q':

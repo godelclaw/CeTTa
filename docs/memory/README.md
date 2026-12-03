@@ -373,14 +373,80 @@ order of the IDs' canonical binary encodings. Tests compare reference and f64
 distances on their inputs at absolute or relative tolerance 1e-12. Tolerance
 does not merge nearby distances into a tie. A squared distance too large for f64 yields a failure.
 
-A caller can pass its own MeTTa function in the selector position. It receives
-`(query k eligibleRows)` from one captured revision. Each row has the form
-`(Memory id revision profile vector document metadata)`. The function can use
-additional features, return a different result shape, or apply a different
-tie rule. The supplied query can be any value for that function. The snapshot
-row and lease allowances are explicit. Exceeding an allowance yields a refusal.
-This path materializes the rows and the built-in selectors sort the eligible
-results. It is an exact scan, with no index-speed claim.
+Both built-in selectors use one native index of the raw binary64 rows. A
+compact copy of each direction supplies a certified dot-product interval.
+Squared L2 also uses the original row and query lengths. The scan tests
+eligibility before reading a row's compact codes. It rescans the original
+coordinates wherever the bound can reach the current kth distance, including
+an exact tie. A bounded heap retains at most k results. Unsupported screening
+widths, floating environments, or unsafe squared-distance magnitudes take the
+exact path. The original rows and stored profile remain authoritative.
+
+For a custom score pass `(RankBy scorer)`. The store calls
+`(scorer query row)` once per eligible row, reads a finite numeric distance,
+and uses the same native bounded heap and canonical-ID tie order. Its result has
+the same shape as the two built-in methods. A function that needs joint access
+to all eligible records can still be passed directly as a selector. It receives
+`(query k eligibleRows)` and chooses its own result shape and tie policy.
+Each row has the form `(Memory id revision profile vector document metadata)`.
+
+The durable API prepares a positioned snapshot on first read and rechecks
+read authority on every query. A subscription belongs to a service boot, store,
+principal, grant generation and pair of record tags. Between reads the owner
+retains a bounded sequence of committed occurrence edits. Appending a matching
+row prepares its direction codes and certificate once. Deletion frees the
+row and reuses an existing prepared slot; it calls no vector quantizer.
+Ordered deletion preserves the order of the surviving occurrences. An
+unordered deletion moves the tail into the hole, including when that tail
+or the removed atom belongs to another record kind. Custom selectors see
+the resulting source order.
+
+The underlying `space:project-since` request takes a store descriptor, row
+and lease allowances, a cursor, the projected record head, and a guard head.
+Pass `none` initially. A successful response contains
+`(projection boot token descriptor status)`. Resume with
+`(since boot token revision)`. A `current` status certifies the retained
+revision. For `rebuild`, open the snapshot again. Otherwise `(edits batch ...)`
+lists consecutive committed batches in order. Within a batch, `(put row)`
+appends a matching occurrence, `skip` appends an unprojected slot, and
+`(erase position)` removes one physical slot according to the store's ordering
+mode. Initial `space:query-positions` pages return `(at position row)`.
+Positions are zero-based. The guard head lets a change in descriptive data,
+such as the embedding profile, request revalidation of the entire view.
+
+Physical slot edits and query enumeration serve different purposes. An unordered
+owner can enumerate a discrimination-trie leaf's duplicate occurrences together,
+and its cold and warm access paths can differ at the same revision. A row scorer
+or whole-collection selector follows the cursor used by an ordinary owner query.
+For equal distances the built-in metrics compare canonical ID bytes. Equal IDs
+are then ordered by occurrence in the owner's query. Unique-ID distance queries
+can skip the enumeration request.
+
+The read-authorized `space:query-order` operation takes the pattern, expected
+boot and revision, row allowance and lease. It returns `slot-order` when the
+cursor certifies ascending slots, or its matching slot coordinates in traversal
+order. Coordinates travel as an i64 vector when they fit the frame and as
+a paged snapshot otherwise. The worker validates the coordinates before
+running a callback or settling a duplicate-ID tie. Fetching order reuses the
+prepared vectors and certificates. An older owner can supply an ordinary row
+snapshot for an order-sensitive read.
+
+Each worker applies a contiguous edit sequence against its expected revision
+under a lock. A new boot, unavailable history, change to the profile or failed
+revalidation causes a fresh snapshot. Reads through older owners continue to
+use their supported snapshot protocol. Row and lease allowances still apply.
+Use `(Measured method)` to return
+`(RecallAnswer hits (RecallStats examined eligible reranked codeBytes
+certificateBytes exactVectorBytes heapPeak))`. The byte counts account for
+vector and certificate payloads, excluding metadata, temporary buffers and
+transport. For row scorers, `reranked` counts scorer invocations. Use
+`(Reference memory:nearest-l2)` or `(Reference memory:nearest-cosine)` to
+compare against the exhaustive reference on the same captured rows.
+
+For update diagnostics, `(Measured (Maintenance method))` returns
+`(RecallMaintenance totalPrepared lastPrepared lastRemoved answer)`.
+The counts describe the current view and its latest transition. A warm
+read repeats the counters. A new snapshot starts its own counts.
 
 A resident collection worker accepts `(MemoryRecall profile query k filter selector)`
 and `MemoryRecallMany` with a list of queries. To admit zero vectors at ingestion,
@@ -415,3 +481,17 @@ changed payload is refused. A concurrent write can invalidate the observed
 space revision; retry the same prepared command after a definitive revision
 conflict. A changed group generation requires a new preparation decision.
 Replacements must fit one transaction under the service's configured limits.
+
+The staged asymptotic gate `test-recall-screen-growth` checks counters and
+answers at increasing row counts. It also checks a caller scorer with one
+score per eligible row and an independent count of tie comparisons.
+The resulting `recall-scan-<build-tag>` benchmark accepts row count, width
+and query count. Supply `historical` for clustered unit vectors and a paired
+incumbent cosine screen, or two little-endian f64 files containing raw rows
+and queries. Each timed query is checked against exhaustive scoring, including
+the order of equal-distance IDs. The paired incumbent time covers candidate
+selection; the candidate time includes exact reranking.
+
+The `test-recall-update-growth` asymptotic gate interleaves public writes and
+both recall metrics on two store sizes. It asserts the number of prepared and
+removed rows and checks each resulting winner.
