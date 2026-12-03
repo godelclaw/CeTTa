@@ -343,7 +343,6 @@ static Atom *open_cursor_at(CettaLibraryContext *ctx, Arena *arena,
 refused: {
     int code = errno;
     release_cursor(cursor);
-    if (code == EINTR && eval_native_interrupted()) return NULL;
     return os_failed(arena, operation, name, code, 0u, true);
 }
 }

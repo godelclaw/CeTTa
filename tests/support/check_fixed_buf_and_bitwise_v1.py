@@ -106,7 +106,7 @@ def check_bitwise_math(binary: Path) -> int:
         ("ref_float_and", "(math:bit-and 1.0 1)", "(BitwiseRefusedV1 expected-integers)"),
         ("ref_str_or", '(math:bit-or "1" 1)', "(BitwiseRefusedV1 expected-integers)"),
         ("ref_float_not", "(math:bit-not 2.5)", "(BitwiseRefusedV1 expected-integers)"),
-        # Shifts remain outside the exported surface
+        # Shifts are not exported
         ("unexp_lsh", "(math:bit-lshift 1 3)", "(math:bit-lshift 1 3)"),
         ("unexp_rsh", "(math:bit-rshift 8 1)", "(math:bit-rshift 8 1)"),
     ]
