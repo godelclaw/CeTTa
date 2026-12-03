@@ -80,7 +80,7 @@
        (SpaceRefused stale-group-version)
        (case $contract
          (((SpaceRead profile ((MemoryProfile $profile $desc)))
-           (if (== $dim (json:get (json:parse $desc) "embedding_output_dim"))
+           (if (== $dim (memory:profile-dimension $desc))
              (case (memory:group-old-ops $owned $points)
                (((SpaceRefused $why) (SpaceRefused $why))
                 ($removed
@@ -119,12 +119,17 @@
             ($failure $failure)))))
       ($failure $failure))))
 
+(= (memory:profile-dimension $description)
+   (let $dim (json:get (json:parse $description) "embedding_output_dim")
+     (if (if (memory:integer? $dim) (> $dim 0) False) $dim
+       (SpaceRefused invalid-profile-dimensions))))
+
 ; Install the embedding description once on an empty space. The native caller
 ; supplies its profile identity and serialized description, just as on reopen.
 (= (memory:ensure-profile $socket $handle $profile $description)
    (let* (($pat (MemoryProfile $p $d))
-          ($dim (json:get (json:parse $description) "embedding_output_dim")))
-     (if (not (if (memory:integer? $dim) (> $dim 0) False)) (SpaceRefused invalid-profile-dimensions)
+          ($dim (memory:profile-dimension $description)))
+     (if (== $dim (SpaceRefused invalid-profile-dimensions)) $dim
        (case (space:observe $socket $handle ((scope profile $pat $pat)) ($pat) 2 30000)
          (((SpaceObserved $h $rs $ws ((SpaceRead profile $found)))
            (case $found
@@ -147,11 +152,12 @@
             ((scope profile $header $header) (scope rows $row $row)) () $limit $lease)))
      (case $observation
        (((SpaceObserved $_ $_ $_ ((SpaceRead profile ((MemoryProfile $identity $description))) (SpaceRead rows $all)))
-         (let* (($dim (json:get (json:parse $description) "embedding_output_dim"))
-                ($eligible (filter-atom $all $entry
+         (case (memory:profile-dimension $description)
+           (((SpaceRefused $why) (SpaceRefused $why))
+            ($dim (let* (($eligible (filter-atom $all $entry
                   (let (Memory $_ $_ $_ $_ $_ $m) $entry (memory:filter $m $filter))))
                 ($failures (collapse (memory:load-error $identity $dim finite (superpose $eligible)))))
            (if (== $failures ()) (memory:run-selector $dim $query $k $selector $eligible)
-             (car-atom $failures))))
+             (car-atom $failures)))))))
         ((SpaceObserved $_ $_ $_ $_) (SpaceRefused invalid-collection-profile))
         ($failure $failure))))))

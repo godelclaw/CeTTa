@@ -1105,7 +1105,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual([plain(hit[0]) for hit in hits], [4., 4.])
         self.assertEqual(recall(chunk, "group-test:priority", "priority", k=1), ("b",))
         self.assertCountEqual(recall(S("All"), "group-test:ids", "arbitrary query"), ["far", "b", "a", "hash_f"])
-        self.assertEqual(recall(E("Kind", "hash"), "group-test:ids", "ignored"), ("hash_f",))
+        by_source = E("And", (E("Kind", "hash"), E("Eq", "source", "f")))
+        self.assertEqual(recall(by_source, "group-test:ids", "ignored"), ("hash_f",))
+        invalid = self.client.open("invalid-profile")
+        invalid.add(E("MemoryProfile", "broken", "{}"))
+        self.assertEqual(worker.call(E("recall", sock, invalid.describe(), "query", 1, S("All"), S("group-test:ids"))),
+                         E("SpaceRefused", S("invalid-profile-dimensions")))
         cosine = recall(chunk, "memory:nearest-cosine", k=3)
         self.assertEqual([hit[1][1] for hit in cosine], ["far", "a", "b"])
         self.assertTrue(math.isclose(plain(cosine[1][0]), 1 - 1 / math.sqrt(5),

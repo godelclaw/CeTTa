@@ -365,7 +365,9 @@ scan tiers remain available for those matrices.
 `(Kind name)` uses the row's `"type"` metadata. Historical rows without that
 field match `(Kind "memory")`. Combine kind, `(Eq key value)` and
 `(Exists key)` with `Not`, `And` or `Or`. Choosing `All` includes bookkeeping
-rows stored as ordinary vector records. Filtering happens before ranking and
+rows stored as ordinary vector records. A group head can hold a source hash
+without a vector. This representation also permits older cosine-only readers
+to load the vector rows; those readers reject zero vectors on ingestion. Filtering happens before ranking and
 before taking k. Both built-ins settle equal computed distances by lexicographic
 order of the IDs' canonical binary encodings. Tests compare reference and f64
 distances on their inputs at absolute or relative tolerance 1e-12. Tolerance
