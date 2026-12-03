@@ -432,12 +432,12 @@
    (tptp:resolution-input-run-with $program
      (LangDef:DeterministicCall tptp-res-v1:problem $document)))
 (= (tptp:resolution-input-run-with $program $call)
-   (let $value (langdef:run-deterministic-equations $program $call)
-     (case $value
-       (((TPTP:ResolutionInputUnsupportedV1 $family) $value)
-        ($_ (tptp:admit-or-propagate resolution-input
+   (case (langdef:run-deterministic-equations $program $call)
+       (((TPTP:ResolutionInputUnsupportedV1 $family) (TPTP:ResolutionInputUnsupportedV1 $family))
+        ((Error $source $message) (TPTP:StageFault resolution-input (Error $source $message)))
+        ($value (tptp:admit-or-propagate resolution-input
               "langdef/logic/first_order_resolution_input_v1.metta"
-              "Problem" $value))))))
+              "Problem" $value)))))
 ; The resolution input of a file with its includes expanded, every file read
 ; under the tagged policy.  Each clause of each file reached is an input whose
 ; occurrence names its own file's digest and index and the include directive
@@ -1202,14 +1202,17 @@
                  ($_ (TPTP:StageFault $stage $admission)))))))
         ($_ (TPTP:StageFault $stage $language))))))
 
+; The value comes unevaluated, so an error reaches the Error branch instead of
+; replacing the call; the case evaluates it once.
+(: tptp:admit-or-propagate (-> Atom Atom Atom Atom %Undefined%))
 (= (tptp:admit-or-propagate
       $stage $language-path $category $value)
    (case $value
      (((Error $source $message)
-        (TPTP:StageFault $stage $value))
-      ($_
+        (TPTP:StageFault $stage (Error $source $message)))
+      ($admitted
         (tptp:admit-stage
-          $stage $language-path $category $value)))))
+          $stage $language-path $category $admitted)))))
 
 ; --------------------------------------------------------------- syntax --
 
@@ -1238,11 +1241,14 @@
                             "langdef/tptp/official_extended_bnf_ast_projection_v1.metta"))
                      (case $projection
                        (((NativeHandle $projection-kind $projection-id)
-                          (let $ast
-                               (langdef:run-deterministic-equations
+                          (case (langdef:run-deterministic-equations
                                  $projection
                                  (LangDef:DeterministicCall
                                    tptp-ebnf-v1:project $cst))
+                               (((Error $source $message)
+                                 (let $_ (langdef:close-deterministic-equations $projection)
+                                   (TPTP:StageFault extended-bnf-ast (Error $source $message))))
+                                ($ast
                             (let $_
                                  (langdef:close-deterministic-equations
                                    $projection)
@@ -1257,7 +1263,7 @@
                                      (TPTP:ExtendedBnfAst
                                        $binding-digest $source-digest
                                        $admitted)))
-                                 ($result $result))))))
+                                 ($result $result))))))))
                         ($_ (TPTP:StageFault
                               extended-bnf-projection $projection))))))
                   ((LangDef:AuthoredParseRejected
@@ -1659,6 +1665,7 @@
 ; includes the resolved formula order, every formula origin and include edge,
 ; and every declared resolution failure.  Admission checks structure only;
 ; the resolver LanguageDef and its agreement theorem remain separate.
+(: tptp:admit-include-resolution-result (-> Atom %Undefined%))
 (= (tptp:admit-include-resolution-result $result)
    (tptp:admit-or-propagate
      include-resolution-result
@@ -1725,6 +1732,7 @@
 ; carrier shared by later transformation and derivation layers.  Extracting
 ; occurrences from a document remains explicit: this function validates the
 ; resulting value, but does not invent an input-selection policy.
+(: tptp:admit-official-annotated-input (-> Atom %Undefined%))
 (= (tptp:admit-official-annotated-input $value)
    (tptp:admit-or-propagate
      official-annotated-input
@@ -1734,6 +1742,7 @@
 ; Admit an all-family official semantic derivation as inert data.  This checks
 ; the carrier shape only: name/occurrence uniqueness, parent topology, rule
 ; support, status, and calculus soundness remain separate obligations.
+(: tptp:admit-official-derivation (-> Atom %Undefined%))
 (= (tptp:admit-official-derivation $value)
    (tptp:admit-or-propagate
      official-derivation

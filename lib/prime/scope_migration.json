@@ -201,8 +201,8 @@
     {
       "source": "lang.metta",
       "output": "lang.metta",
-      "source_sha256": "62cfd966be0c4a890e3336cc831bc265501409ad00c4196fcede283b8d2c37cb",
-      "output_sha256": "7bc6a4bbf63b5b2933c4f74673e862909d45cc023b137406b811ccc8168bbb50",
+      "source_sha256": "ddd8a71b647b24b52e613f406f9e65b9a35be9fef9a12a871d9b2dff70addda8",
+      "output_sha256": "7afb08a9c3088c481420e781759bba223b5ca2e875b064dce63fc544d54eb528",
       "authored": true
     },
     {
@@ -216,7 +216,7 @@
       "source": "lib_bnf.metta",
       "output": "lib_bnf.metta",
       "source_sha256": "763a931b3aba3365a97a47cb1f0d45e707cecf537a7f9914b042f82cb1a92c57",
-      "output_sha256": "b50d82c1c91aeb2a395ee4557c24b021074207caf5f7619b0eeb2f93f9f96a99",
+      "output_sha256": "b0e648bae40361ae2ea32f866becc2c59a02766aa06ba0aa3d8f7757681aebc1",
       "authored": true
     },
     {
@@ -333,8 +333,8 @@
     {
       "source": "lib_tptp.metta",
       "output": "lib_tptp.metta",
-      "source_sha256": "fa7c764a1f8c5f23f0a398fb8f33dbbca83092421fe081f1dc0526cfdfad5763",
-      "output_sha256": "ef27c3d371597e09dd52d5d119d332605655a978e3575d704c173b389c0b23e4",
+      "source_sha256": "66f92580ee9e50dec1325a90dc4c23a6aa1819ede33db520825a3e274944736f",
+      "output_sha256": "f95145b4addf3db2108f91b21ddab1b3f11204ff9c1df78fe8927036d5525cc9",
       "authored": true
     },
     {

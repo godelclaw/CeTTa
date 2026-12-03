@@ -43,6 +43,10 @@
 ; input is not sent to the generated raw fallback.
 !(import! &self ../langdef/he/generated/plain_bnf_semantic_admission_v1.metta)
 
+; A fault keeps its error payload as data: an Error argument of an
+; undeclared constructor would replace the whole fault.
+(: BNF:ReadFault (-> Atom Atom Atom))
+
 (= (bnf:empty-lexical-environment)
    (bnf-v1:lexical-environment
      (bnf-v1:lexical-declarations-nil)))

@@ -3660,6 +3660,7 @@ PRIME_CONFORMANCE_TESTS = \
 	tests/prime/library_history_declarations.metta \
 	tests/prime/stored_variable_identity.metta \
 	tests/prime/error_continues.metta \
+	tests/prime/error_branches.metta \
 	tests/prime/no_value_kinds.metta \
 	tests/prime/atom_result_type.metta \
 	tests/prime/computed_lambda_arguments.metta \
@@ -36920,11 +36921,11 @@ test-he-type-conversion: $(BIN) tests/he/type_conversion_v1.metta tests/he/type_
 .PHONY: test-he-library-faults
 test-he-library-faults: $(BIN) tests/he/library_faults_v1.metta tests/he/library_faults_v1.expected
 	@set -euo pipefail; \
-	for profile in he extended; do \
-		$(CETTA_BIN_INVOKE) --lang he --profile $$profile --fuel 100000000 tests/he/library_faults_v1.metta \
+	for lang in "he --profile he" "he --profile extended" prime; do \
+		$(CETTA_BIN_INVOKE) --lang $$lang --fuel 100000000 tests/he/library_faults_v1.metta \
 			| diff -u tests/he/library_faults_v1.expected -; \
 	done; \
-	echo 'PASS: HE library faults keep their error payload'
+	echo 'PASS: HE and Prime library faults keep their error payload'
 
 .PHONY: test-he-function-minimal
 test-he-function-minimal: $(BIN) tests/he/function_minimal_v1.metta tests/he/function_minimal_v1.expected

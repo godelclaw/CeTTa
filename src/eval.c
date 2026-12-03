@@ -102220,6 +102220,28 @@ static PrimeCaseNext prime_case_cursor_next(
         if (!value)
             return PRIME_CASE_NEXT_FAILED;
         if (atom_is_error(value)) {
+            /* An error answer is taken only by a branch whose pattern is an
+             * Error, the first that matches; otherwise it is the case's
+             * answer, as an argument error is any call's. */
+            for (CettaExprIndex i = frame->first_branch;
+                 branches->kind == ATOM_EXPR && i < branches->expr.len; i++) {
+                Atom *branch = branches->expr.elems[i];
+                if (branch->kind != ATOM_EXPR || branch->expr.len != 2u ||
+                    !atom_is_error(branch->expr.elems[0]))
+                    continue;
+                BindingsBuilder match;
+                if (!bindings_builder_init(&match, &row->env))
+                    return PRIME_CASE_NEXT_FAILED;
+                if (simple_match_builder(branch->expr.elems[0], value,
+                                         &match, arena)) {
+                    bindings_builder_take(&match, environment);
+                    *body = prime_pattern_instantiate_body(
+                        arena, branch->expr.elems[1], branch->expr.elems[0],
+                        NULL, environment, row->result_form);
+                    return *body ? PRIME_CASE_NEXT_BODY : PRIME_CASE_NEXT_FAILED;
+                }
+                bindings_builder_free(&match);
+            }
             *body = value;
             return bindings_clone(environment, &row->env)
                 ? PRIME_CASE_NEXT_ERROR : PRIME_CASE_NEXT_FAILED;

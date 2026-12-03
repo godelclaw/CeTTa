@@ -195,6 +195,9 @@
 (= (lang-internal:repl-print ()) ())
 (= (lang-internal:repl-print (cons $value $rest))
    (let $_ (println! $value) (lang-internal:repl-print $rest)))
+; The results come unevaluated, so a rejected submission reaches the
+; Error branch instead of replacing the call.
+(: lang-internal:repl-results (-> Atom %Undefined%))
 (= (lang-internal:repl-results $results)
    (case $results
      (((Error $call $reason) (println! (SourceSubmissionRejectedV1 $reason)))
@@ -202,8 +205,8 @@
 (= (lang-internal:repl-loop)
    (case (langdef:read-submission)
      (((SourceSubmissionV1 $source $end)
-        (let $results (module:run-source &self $source)
-          (let $_ (lang-internal:repl-results $results) (lang-internal:repl-loop))))
+        (let $_ (lang-internal:repl-results (module:run-source &self $source))
+          (lang-internal:repl-loop)))
       (SourceCancelledV1 (lang-internal:repl-loop))
       (SourceEOFV1 ())
       ((SourceInputIncompleteV1 $source) (println! (SourceInputIncompleteV1 $source)))
