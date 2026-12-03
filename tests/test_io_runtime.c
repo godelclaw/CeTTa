@@ -554,8 +554,11 @@ static void test_incremental_http(CettaIoRuntime *runtime, Arena *arena,
     }
     CHECK(http_error_kind(invalid, "non-utf8-response"),
           "incremental text explicitly refuses malformed UTF-8");
-    id_arg = atom_int(arena, id);
-    event = dispatch(runtime, arena, "__cetta_lib_io_poll", &id_arg, 1u);
+    /* The malformed byte is visible to an incremental read as soon as it
+     * arrives, before the transfer completes, so the final response is
+     * awaited rather than polled once. */
+    Atom *invalid_wait_args[] = {atom_int(arena, id), atom_int(arena, 5000)};
+    event = dispatch(runtime, arena, "__cetta_lib_io_wait", invalid_wait_args, 2u);
     CHECK(event_parts(event, &event_id, &result) && event_id == id &&
           result && result->kind == ATOM_EXPR && result->expr.len == 3u &&
           atom_is_symbol(result->expr.elems[0], "http:response") &&
