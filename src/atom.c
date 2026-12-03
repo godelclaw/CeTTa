@@ -1173,10 +1173,17 @@ enum {
         HASHCONS_SMALL_INT_MAX - HASHCONS_SMALL_INT_MIN + 1,
 };
 
+/* The cache is two-way set associative: a symbol may live in either slot of
+ * its set, so two symbols whose ids hash alike can both stay cached.  With
+ * one slot per symbol, a later symbol colliding with the slot's first owner
+ * in a scalar-cache arena (whose owners are never replaced) was never cached
+ * at all, and which symbols collide shifts whenever the symbol table grows. */
 enum {
     ARENA_SYMBOL_CACHE_LOG2_CAPACITY = 6u,
     ARENA_SYMBOL_CACHE_CAPACITY =
         1u << ARENA_SYMBOL_CACHE_LOG2_CAPACITY,
+    ARENA_SYMBOL_CACHE_WAYS = 2u,
+    ARENA_SYMBOL_CACHE_LOG2_SETS = ARENA_SYMBOL_CACHE_LOG2_CAPACITY - 1u,
 };
 
 _Static_assert(ARENA_SYMBOL_CACHE_CAPACITY <= 64u,
@@ -1191,6 +1198,10 @@ struct ArenaSymbolCache {
     Atom *atoms[ARENA_SYMBOL_CACHE_CAPACITY];
     uint64_t epochs[ARENA_SYMBOL_CACHE_CAPACITY];
     uint64_t occupied;
+    /* Per set, the way most recently stored or found; the other one is
+     * replaced when both hold live entries of an arena without a scalar
+     * cache. */
+    uint32_t recent;
     uint64_t symbol_table_instance;
     /* An arena with a scalar cache keeps its canonical scalars here instead,
      * in storage its own resets never reclaim: one atom per symbol slot and
@@ -4094,9 +4105,41 @@ static void arena_symbol_cache_refresh_table(
     cache->symbol_table_instance = instance;
 }
 
-static uint32_t arena_symbol_cache_slot(SymbolId sym_id) {
+/* The first slot of the set `sym_id` belongs to; the set's slots follow it. */
+static uint32_t arena_symbol_cache_set(SymbolId sym_id) {
     uint32_t mixed = sym_id * UINT32_C(2654435761);
-    return mixed >> (32u - ARENA_SYMBOL_CACHE_LOG2_CAPACITY);
+    return (mixed >> (32u - ARENA_SYMBOL_CACHE_LOG2_SETS)) *
+        ARENA_SYMBOL_CACHE_WAYS;
+}
+
+/* Whether `slot` holds an entry `a` may still answer from: scalar-cache
+ * entries live as long as the symbol table, others until the arena resets. */
+static bool arena_symbol_cache_live(const Arena *a,
+                                    const ArenaSymbolCache *cache,
+                                    uint32_t slot) {
+    return (cache->occupied & (UINT64_C(1) << slot)) != 0u &&
+        (a->scalar_cache || cache->epochs[slot] == a->reset_epoch);
+}
+
+/* A slot of `sym_id`'s set without a live entry, or UINT32_MAX. */
+static uint32_t arena_symbol_cache_free_slot(const Arena *a,
+                                             const ArenaSymbolCache *cache,
+                                             SymbolId sym_id) {
+    uint32_t first = arena_symbol_cache_set(sym_id);
+    for (uint32_t slot = first; slot < first + ARENA_SYMBOL_CACHE_WAYS; slot++) {
+        if (!arena_symbol_cache_live(a, cache, slot))
+            return slot;
+    }
+    return UINT32_MAX;
+}
+
+static void arena_symbol_cache_mark_recent(ArenaSymbolCache *cache,
+                                           uint32_t slot) {
+    uint32_t set = slot / ARENA_SYMBOL_CACHE_WAYS;
+    if (slot % ARENA_SYMBOL_CACHE_WAYS)
+        cache->recent |= UINT32_C(1) << set;
+    else
+        cache->recent &= ~(UINT32_C(1) << set);
 }
 
 static ArenaSymbolCache *arena_symbol_cache_ensure(Arena *a) {
@@ -4121,15 +4164,17 @@ static Atom *arena_symbol_cache_get(Arena *a, SymbolId sym_id) {
         return NULL;
     ArenaSymbolCache *cache = a->symbol_cache;
     arena_symbol_cache_refresh_table(cache);
-    uint32_t slot = arena_symbol_cache_slot(sym_id);
-    uint64_t occupied = UINT64_C(1) << slot;
-    if ((cache->occupied & occupied) == 0u ||
-        (!a->scalar_cache && cache->epochs[slot] != a->reset_epoch))
-        return NULL;
-    Atom *atom = cache->atoms[slot];
-    if (!atom || atom->kind != ATOM_SYMBOL || atom->symbol_number != sym_id)
-        return NULL;
-    return atom;
+    uint32_t first = arena_symbol_cache_set(sym_id);
+    for (uint32_t slot = first; slot < first + ARENA_SYMBOL_CACHE_WAYS; slot++) {
+        if (!arena_symbol_cache_live(a, cache, slot))
+            continue;
+        Atom *atom = cache->atoms[slot];
+        if (atom && atom->kind == ATOM_SYMBOL && atom->symbol_number == sym_id) {
+            arena_symbol_cache_mark_recent(cache, slot);
+            return atom;
+        }
+    }
+    return NULL;
 }
 
 static bool arena_symbol_cache_is_active(const Arena *a) {
@@ -4151,10 +4196,21 @@ static void arena_symbol_cache_store(
     ArenaSymbolCache *cache = arena_symbol_cache_ensure(a);
     if (!cache || !atom)
         return;
-    uint32_t slot = arena_symbol_cache_slot(sym_id);
+    uint32_t slot = arena_symbol_cache_free_slot(a, cache, sym_id);
+    if (slot == UINT32_MAX) {
+        /* Both ways are live.  A scalar-cache arena keeps its owners, which
+         * the never-reset storage holds one atom per slot for; elsewhere the
+         * way not used most recently takes the newcomer. */
+        if (a->scalar_cache)
+            return;
+        uint32_t first = arena_symbol_cache_set(sym_id);
+        uint32_t set = first / ARENA_SYMBOL_CACHE_WAYS;
+        slot = first + ((cache->recent >> set) & 1u ? 0u : 1u);
+    }
     cache->atoms[slot] = atom;
     cache->epochs[slot] = a->reset_epoch;
     cache->occupied |= UINT64_C(1) << slot;
+    arena_symbol_cache_mark_recent(cache, slot);
 }
 
 static Atom *atom_maybe_hashcons(Arena *a, const Atom *temp) {
@@ -4682,8 +4738,7 @@ Atom *atom_symbol_id(Arena *a, SymbolId sym_id) {
      * so a colliding symbol cannot grow the never-reset storage. */
     Arena *owner = NULL;
     if (a->scalar_cache && a->symbol_cache) {
-        uint32_t slot = arena_symbol_cache_slot(sym_id);
-        if ((a->symbol_cache->occupied & (UINT64_C(1) << slot)) == 0u)
+        if (arena_symbol_cache_free_slot(a, a->symbol_cache, sym_id) != UINT32_MAX)
             owner = arena_scalar_owner(a);
     } else if (a->scalar_cache && !a->symbol_cache) {
         owner = arena_scalar_owner(a);
