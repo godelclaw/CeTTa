@@ -8,6 +8,8 @@
 (: http:request (-> Atom Atom Expression %Undefined% Number Number Bool Atom Atom Atom))
 (: http:timeouts (-> Number Number Number Atom))
 (: http:header (-> String String Atom))
+(: http:credential (-> String Atom))
+(: http:credential (-> String String String Atom))
 (: http:credential-url (-> String String Atom))
 (: http:credential-url (-> String String String Atom))
 (: http:field (-> String %Undefined% Atom))

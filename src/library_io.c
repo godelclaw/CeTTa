@@ -676,70 +676,12 @@ static bool io_http_url(const char *url) {
             strncasecmp(url, "https://", 8u) == 0);
 }
 
-/* Host configuration authorizes a credential reference for one URL prefix.
- * Guest code selects an alias, never an environment variable or a token.
- * Prefixes include the complete authority and a trailing '/'; requests with
- * credentials never follow redirects. No secret reaches an Atom or error. */
-static bool io_credential_header(const char *alias, const char *url,
-                                 bool follow, CettaIoHeader *copy) {
-    if (alias && !strncmp(alias, "SIWC:", 5)) {
-        if (follow) return false;
-        char *secret = cetta_siwc_bearer(alias, url);
-        if (!secret || !*secret || !io_valid_header_value(secret) || strlen(secret) > 8000u) {
-            free(secret); return false;
-        }
-        copy->key = io_strdup("Authorization"); copy->credential_secret = secret;
-        copy->value = cetta_malloc(strlen(secret) + 8u);
-        strcpy(copy->value, "Bearer "); strcat(copy->value, secret); return true;
-    }
-    if (!alias || !*alias || strlen(alias) > 48u || follow) return false;
-    for (const unsigned char *p = (const unsigned char *)alias; *p; ++p)
-        if (!((*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_')) return false;
-    char name[128];
-    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_PREFIX", alias);
-    const char *scope = getenv(name);
-    if (!scope || !*scope) return false;
-    size_t length = strlen(scope);
-    const char *authority = strstr(scope, "://");
-    if (!authority || (strncmp(scope, "https://", 8) && strncmp(scope, "http://", 7)) ||
-        scope[length - 1] != '/' || strchr(authority + 3, '@') ||
-        strncmp(url, scope, length) || strlen(url) <= length ||
-        strstr(url, "/../") || strstr(url, "/./") || strchr(url, '\\')) return false;
-    /* Do not let URL normalization escape a path-scoped credential. Encoded
-     * dot/slash/backslash components have the same ambiguity at a server. */
-    for (const char *p = url; *p; p++) {
-        if (*p == '%' && p[1] && p[2] &&
-            ((p[1] == '2' && (p[2] == 'e' || p[2] == 'E' || p[2] == 'f' || p[2] == 'F')) ||
-             (p[1] == '5' && (p[2] == 'c' || p[2] == 'C')))) return false;
-    }
-    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_HEADER", alias);
-    const char *key = getenv(name);
-    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_ENV", alias);
-    const char *variable = getenv(name);
-    if (!key || !io_valid_header_key(key) || !variable || !*variable) return false;
-    char *secret = NULL;
-    if (!cetta_env_lookup_host_dup(variable, &secret, NULL)) return false;
-    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_PREFIX", alias);
-    const char *prefix = getenv(name);
-    if (!prefix) prefix = "";
-    if (!secret || !*secret || !io_valid_header_value(secret) || !io_valid_header_value(prefix) ||
-        strlen(key) + strlen(prefix) + strlen(secret) + 2u > 8192u) {
-        cetta_env_wipe_free(secret);
-        return false;
-    }
-    copy->key = io_strdup(key);
-    copy->credential_secret = secret;
-    copy->value = cetta_malloc(strlen(prefix) + strlen(secret) + 1u);
-    strcpy(copy->value, prefix);
-    strcat(copy->value, secret);
-    return true;
-}
-
-static bool io_url_path_part_safe(const char *s, size_t len) {
+static bool io_url_path_part_safe_ex(const char *s, size_t len, bool allow_at) {
     if (!s) return false;
     for (size_t i = 0u; i < len; ++i) {
         unsigned char c = (unsigned char)s[i];
-        if (c <= 0x20u || c >= 0x7fu || c == '?' || c == '#' || c == '@' || c == '\\')
+        if (c <= 0x20u || c >= 0x7fu || c == '?' || c == '#' || c == '\\' ||
+            (!allow_at && c == '@'))
             return false;
         if (c == '/' && i + 1u < len && s[i + 1u] == '/')
             return false;
@@ -763,12 +705,213 @@ static bool io_url_path_part_safe(const char *s, size_t len) {
     return true;
 }
 
+static bool io_url_path_part_safe(const char *s, size_t len) {
+    return io_url_path_part_safe_ex(s, len, false);
+}
+
 static bool io_url_query_part_safe(const char *s) {
     if (!s) return false;
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
         if (*p <= 0x20u || *p >= 0x7fu || *p == '#' || *p == '\\')
             return false;
     }
+    return true;
+}
+
+/* Unicode 15 Python str.isspace set (identical to crypto:env-trimmed-nonempty?
+ * and str:strip-python). */
+static bool io_python_space(uint32_t c) {
+    return (c >= 9u && c <= 13u) || (c >= 0x1cu && c <= 0x20u) ||
+        c == 0x85u || c == 0xa0u || c == 0x1680u ||
+        (c >= 0x2000u && c <= 0x200au) || c == 0x2028u ||
+        c == 0x2029u || c == 0x202fu || c == 0x205fu || c == 0x3000u;
+}
+
+static char *io_trim_python_dup(const char *raw, size_t len) {
+    if (!raw || !len) return NULL;
+    size_t first = len, last = len;
+    for (size_t at = 0u; at < len;) {
+        uint32_t c = 0u, width = 1u;
+        bool valid = cetta_utf8_decode_one((const uint8_t *)raw, len, at, &c, &width);
+        bool space = valid && io_python_space(c);
+        if (!valid) width = 1u;
+        if (!space) {
+            if (first == len) first = at;
+            last = at + width;
+        }
+        at += width;
+    }
+    if (first >= len || last <= first) return NULL;
+    size_t trimmed_len = last - first;
+    char *copy = cetta_malloc(trimmed_len + 1u);
+    memcpy(copy, raw + first, trimmed_len);
+    copy[trimmed_len] = '\0';
+    return copy;
+}
+
+static bool io_ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool io_header_scope_valid(const char *scope, size_t len) {
+    if (!scope || len == 0u || len > 4096u) return false;
+    size_t scheme_len = 0u;
+    if (len >= 8u && memcmp(scope, "https://", 8u) == 0) scheme_len = 8u;
+    else if (len >= 7u && memcmp(scope, "http://", 7u) == 0) scheme_len = 7u;
+    else return false;
+    const char *auth_start = scope + scheme_len;
+    const char *path_start = memchr(auth_start, '/', len - scheme_len);
+    if (!path_start || path_start == auth_start || scope[len - 1u] != '/')
+        return false;
+    for (const char *p = auth_start; p < path_start; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20u || c >= 0x7fu || c == '@' || c == '?' || c == '#' || c == '\\')
+            return false;
+    }
+    return io_url_path_part_safe_ex(path_start, (size_t)((scope + len) - path_start), false);
+}
+
+static bool io_header_url_matches_scope(const char *url, const char *scope, size_t scope_len) {
+    if (!url || !scope || !scope_len) return false;
+    size_t url_len = strlen(url);
+    if (url_len <= scope_len || memcmp(url, scope, scope_len) != 0)
+        return false;
+    size_t scheme_len = (scope[4] == 's') ? 8u : 7u;
+    const char *path_start = strchr(url + scheme_len, '/');
+    if (!path_start) return false;
+    const char *q = strchr(path_start, '?');
+    size_t path_len = q ? (size_t)(q - path_start) : strlen(path_start);
+    /* Do not let URL normalization escape a path-scoped credential. Encoded
+     * dot/slash/backslash components in the path have the same ambiguity at a
+     * server; query parameters are validated separately so percent-encoded
+     * query cursors remain legal without permitting fragments or controls. */
+    if (!io_url_path_part_safe_ex(path_start, path_len, true))
+        return false;
+    if (q && !io_url_query_part_safe(q + 1))
+        return false;
+    return true;
+}
+
+static bool io_header_scopes_match(const char *alias, const char *url) {
+    char name[128];
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_PREFIX", alias);
+    const char *single = getenv(name);
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_PREFIXES", alias);
+    const char *multi = getenv(name);
+
+    size_t scope_count = 0u;
+    bool matched = false;
+
+    if (single && *single) {
+        size_t len = strlen(single);
+        if (!io_header_scope_valid(single, len)) return false;
+        scope_count++;
+        if (io_header_url_matches_scope(url, single, len)) matched = true;
+    }
+    if (multi && *multi) {
+        size_t multi_count = 0u;
+        const char *p = multi;
+        while (*p) {
+            while (*p && io_ascii_space((unsigned char)*p)) ++p;
+            if (!*p) break;
+            const char *start = p;
+            while (*p && !io_ascii_space((unsigned char)*p)) ++p;
+            size_t len = (size_t)(p - start);
+            if (scope_count >= 32u || !io_header_scope_valid(start, len))
+                return false;
+            scope_count++;
+            multi_count++;
+            if (!matched && io_header_url_matches_scope(url, start, len))
+                matched = true;
+        }
+        if (multi_count == 0u) return false;
+    }
+    return scope_count > 0u && matched;
+}
+
+static bool io_valid_trimmed_header_secret(const char *secret) {
+    if (!secret || !*secret) return false;
+    for (const unsigned char *p = (const unsigned char *)secret; *p; ++p) {
+        if (*p < 0x20u || *p >= 0x7fu) return false;
+    }
+    return true;
+}
+
+/* Host configuration authorizes a credential reference for one or more explicit
+ * URL prefixes (CETTA_IO_AUTH_<ALIAS>_URL_PREFIX and/or whitespace-separated
+ * CETTA_IO_AUTH_<ALIAS>_URL_PREFIXES). Guest code selects an alias — optionally
+ * verifying the authored header name and public prefix via
+ * (http:credential ALIAS HEADER PUBLIC-PREFIX) — never an environment variable
+ * or a token. Optional CETTA_IO_AUTH_<ALIAS>_TRIM (none|python, default none)
+ * trims ASCII and Unicode Python whitespace before validating and guarding the
+ * retained secret. Prefixes include the complete authority and a trailing '/';
+ * requests with credentials never follow redirects. No secret reaches an Atom
+ * or error. */
+static bool io_credential_header(const char *alias, const char *authored_key,
+                                 const char *authored_prefix, const char *url,
+                                 bool follow, CettaIoHeader *copy) {
+    if (alias && !strncmp(alias, "SIWC:", 5)) {
+        if (follow) return false;
+        if (authored_key && (!io_valid_header_key(authored_key) ||
+                             strcasecmp(authored_key, "Authorization") != 0))
+            return false;
+        if (authored_prefix && strcmp(authored_prefix, "Bearer ") != 0)
+            return false;
+        char *secret = cetta_siwc_bearer(alias, url);
+        if (!secret || !*secret || !io_valid_header_value(secret) || strlen(secret) > 8000u) {
+            free(secret); return false;
+        }
+        copy->key = io_strdup("Authorization"); copy->credential_secret = secret;
+        copy->value = cetta_malloc(strlen(secret) + 8u);
+        strcpy(copy->value, "Bearer "); strcat(copy->value, secret); return true;
+    }
+    if (!alias || !*alias || strlen(alias) > 48u || follow) return false;
+    for (const unsigned char *p = (const unsigned char *)alias; *p; ++p)
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_')) return false;
+    if (!io_header_scopes_match(alias, url)) return false;
+    char name[128];
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_TRIM", alias);
+    const char *trim_mode = getenv(name);
+    bool trim_python = false;
+    if (trim_mode && *trim_mode) {
+        if (strcmp(trim_mode, "python") == 0) trim_python = true;
+        else if (strcmp(trim_mode, "none") != 0) return false;
+    }
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_HEADER", alias);
+    const char *key = getenv(name);
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_ENV", alias);
+    const char *variable = getenv(name);
+    if (!key || !io_valid_header_key(key) || !variable || !*variable) return false;
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_PREFIX", alias);
+    const char *prefix = getenv(name);
+    if (!prefix) prefix = "";
+    if (!io_valid_header_value(prefix)) return false;
+    if (authored_key && (!io_valid_header_key(authored_key) ||
+                         strcasecmp(authored_key, key) != 0))
+        return false;
+    if (authored_prefix && strcmp(authored_prefix, prefix) != 0)
+        return false;
+    char *secret = NULL;
+    size_t secret_raw_len = 0u;
+    if (!cetta_env_lookup_host_dup(variable, &secret, &secret_raw_len)) return false;
+    if (trim_python) {
+        char *trimmed = io_trim_python_dup(secret, secret_raw_len);
+        cetta_env_wipe_free(secret);
+        secret = trimmed;
+        if (!secret) return false;
+    }
+    bool secret_ok = trim_python
+        ? io_valid_trimmed_header_secret(secret)
+        : (secret && *secret && io_valid_header_value(secret));
+    if (!secret_ok || strlen(key) + strlen(prefix) + strlen(secret) + 2u > 8192u) {
+        cetta_env_wipe_free(secret);
+        return false;
+    }
+    copy->key = io_strdup(key);
+    copy->credential_secret = secret;
+    copy->value = cetta_malloc(strlen(prefix) + strlen(secret) + 1u);
+    strcpy(copy->value, prefix);
+    strcat(copy->value, secret);
     return true;
 }
 
@@ -808,37 +951,6 @@ static const char *io_url_secret_suffix(const char *secret) {
     if (!colon) return NULL;
     const char *tail = colon + 1;
     return strlen(tail) >= 16u ? tail : NULL;
-}
-
-/* Unicode 15 Python str.isspace set (identical to crypto:env-trimmed-nonempty?
- * and str:strip-python). */
-static bool io_python_space(uint32_t c) {
-    return (c >= 9u && c <= 13u) || (c >= 0x1cu && c <= 0x20u) ||
-        c == 0x85u || c == 0xa0u || c == 0x1680u ||
-        (c >= 0x2000u && c <= 0x200au) || c == 0x2028u ||
-        c == 0x2029u || c == 0x202fu || c == 0x205fu || c == 0x3000u;
-}
-
-static char *io_trim_python_dup(const char *raw, size_t len) {
-    if (!raw || !len) return NULL;
-    size_t first = len, last = len;
-    for (size_t at = 0u; at < len;) {
-        uint32_t c = 0u, width = 1u;
-        bool valid = cetta_utf8_decode_one((const uint8_t *)raw, len, at, &c, &width);
-        bool space = valid && io_python_space(c);
-        if (!valid) width = 1u;
-        if (!space) {
-            if (first == len) first = at;
-            last = at + width;
-        }
-        at += width;
-    }
-    if (first >= len || last <= first) return NULL;
-    size_t trimmed_len = last - first;
-    char *copy = cetta_malloc(trimmed_len + 1u);
-    memcpy(copy, raw + first, trimmed_len);
-    copy[trimmed_len] = '\0';
-    return copy;
 }
 
 /* Host-authorized scoped credential URL for path-segment tokens:
@@ -973,12 +1085,18 @@ static bool io_parse_headers(Atom *atom, const char *url, bool follow,
         return false;
     }
     for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
-        Atom *item = atom->expr.elems[i];
-        if (item && item->kind == ATOM_EXPR && item->expr.len == 2u &&
+        Atom *item = atom_prime_held_payload(atom->expr.elems[i]);
+        if (item && item->kind == ATOM_EXPR &&
+            (item->expr.len == 2u || item->expr.len == 4u) &&
             atom_is_symbol(item->expr.elems[0], "http:credential")) {
+            bool verify_authored = (item->expr.len == 4u);
+            const char *alias = io_text_arg(item->expr.elems[1]);
+            const char *authored_key = verify_authored ? io_text_arg(item->expr.elems[2]) : NULL;
+            const char *authored_prefix = verify_authored ? io_text_arg(item->expr.elems[3]) : NULL;
             CettaIoHeader *copy = cetta_malloc(sizeof(*copy));
             memset(copy, 0, sizeof(*copy));
-            if (!io_credential_header(io_text_arg(item->expr.elems[1]), url, follow, copy)) {
+            if ((verify_authored && (!authored_key || !authored_prefix)) ||
+                !io_credential_header(alias, authored_key, authored_prefix, url, follow, copy)) {
                 io_header_list_free(copy);
                 io_header_list_free(head);
                 snprintf(error, error_size, "credential reference is unavailable or outside its host scope");

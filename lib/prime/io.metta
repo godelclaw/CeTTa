@@ -34,6 +34,21 @@
 (: http:request (-> Atom Atom Expression %Undefined% Number Number Bool Atom Atom Atom))
 (: http:timeouts (-> Number Number Number Atom))
 (: http:header (-> String String Atom))
+; Host-authorized scoped credential header:
+; (http:credential ALIAS) or (http:credential ALIAS HEADER PUBLIC-PREFIX).
+; Authorized strictly by process-environment CETTA_IO_AUTH_<ALIAS>_HEADER,
+; CETTA_IO_AUTH_<ALIAS>_ENV, optional CETTA_IO_AUTH_<ALIAS>_PREFIX (default ""),
+; optional CETTA_IO_AUTH_<ALIAS>_TRIM (none|python, default none; python trims
+; ASCII and Unicode whitespace identically to crypto:env-trimmed-nonempty?
+; before validation and reflection guarding), and one or more explicit trailing-
+; slash scopes in CETTA_IO_AUTH_<ALIAS>_URL_PREFIX and/or whitespace-separated
+; CETTA_IO_AUTH_<ALIAS>_URL_PREFIXES. The 3-argument form verifies that HEADER
+; matches the configured header name (case-insensitively) and PUBLIC-PREFIX
+; matches the configured prefix exactly. Never follows redirects and guards
+; responses, headers, incremental reads, and saved bodies against credential
+; reflection.
+(: http:credential (-> String Atom))
+(: http:credential (-> String String String Atom))
 ; Host-authorized scoped credential URL for path-segment secrets:
 ; (http:credential-url ALIAS PUBLIC-SUFFIX) or
 ; (http:credential-url ALIAS PUBLIC-PREFIX PUBLIC-SUFFIX).
