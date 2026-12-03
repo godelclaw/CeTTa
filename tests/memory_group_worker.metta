@@ -23,6 +23,12 @@
      str:sha256 (|-> ($group $text) (group-test:prepare $profile $dir $file $text))))
 (= (group-test:ids $query $k $rows)
    (map-atom $rows $row (let (Memory $id $_ $_ $_ $_ $_) $row $id)))
+(= (group-test:priority $field $k $rows)
+   (let $weighted (map-atom $rows $row
+     (let (Memory $id $_ $_ $_ $_ $meta) $row
+       (case (memory:field $meta $field) ((($weight) ($weight $id)) (() (0 $id))))))
+     (map-atom (list:take $k (list:sort-by (|-> ($a $b) (> (car-atom $a) (car-atom $b))) $weighted))
+       $pair (index-atom $pair 1))))
 (= (group-test:dispatch $input)
    (case $input
      (((index-file $socket $handle $profile $dir $file) (group-test:index $socket $handle $profile $dir $file))

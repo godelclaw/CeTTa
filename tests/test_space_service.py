@@ -1067,7 +1067,7 @@ class ServiceTests(unittest.TestCase):
         def row(i, vector, extra=()):
             return E("Memory", i, 1, identity, csp.Tensor.vector(vector), i, extra)
         keep = (("source", "f"), ("breadcrumb", "alpha"), ("extra", ("a", "b")))
-        original = [row("far", [10, 0], keep), row("b", [1, 2]), row("a", [1, -2])]
+        original = [row("far", [10, 0], keep), row("b", [1, 2], (("priority", 9),)), row("a", [1, -2])]
         space.batch(*(E("add", r) for r in original))
         legacy = NativeCollection(self.fixture.socket, "historical", profile, WORKER)
         try:
@@ -1103,6 +1103,7 @@ class ServiceTests(unittest.TestCase):
         hits = recall(chunk, "memory:nearest-l2", k=2)
         self.assertEqual([hit[1][1] for hit in hits], ["a", "b"])
         self.assertEqual([plain(hit[0]) for hit in hits], [4., 4.])
+        self.assertEqual(recall(chunk, "group-test:priority", "priority", k=1), ("b",))
         self.assertCountEqual(recall(S("All"), "group-test:ids", "arbitrary query"), ["far", "b", "a", "hash_f"])
         self.assertEqual(recall(E("Kind", "hash"), "group-test:ids", "ignored"), ("hash_f",))
         cosine = recall(chunk, "memory:nearest-cosine", k=3)
