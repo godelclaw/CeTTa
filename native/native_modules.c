@@ -25,12 +25,10 @@
 #include "native/seal_module.h"
 #include "native/interaction_module.h"
 #include "native/megalodon/mg_cetta_module.h"
-#include "native/python/py_compiled_stages.h"
 
 #define CETTA_NATIVE_IMPORT_LANGDEF (1u << 25)
 #define CETTA_NATIVE_IMPORT_HOL_KERNEL (UINT64_C(1) << 32)
 #define CETTA_NATIVE_IMPORT_MM0_KERNEL (UINT64_C(1) << 33)
-#define CETTA_NATIVE_IMPORT_PYTHON_STAGES (UINT64_C(1) << 58)
 
 static Atom *native_module_error(Arena *a, Atom *source, const char *message) {
     return atom_error(a, source, atom_string(a, message));
@@ -1261,8 +1259,6 @@ static const CettaNativeBuiltinModule g_native_modules[] = {
      cetta_interaction_module_call, NULL},
     {"megalodon", CETTA_NATIVE_IMPORT_MEGALODON, NULL, "__cetta_lib_megalodon_",
      cetta_megalodon_module_call, NULL},
-    {"python_stages", CETTA_NATIVE_IMPORT_PYTHON_STAGES, NULL, "__cetta_lib_pystage_",
-     cetta_py_stages_module_call, NULL, true},
 #if CETTA_BUILD_WITH_DURABLE
     {"supervise", 1u << 26, cetta_supervise_dispatch, "__cetta_lib_supervise_", NULL, NULL},
 #endif

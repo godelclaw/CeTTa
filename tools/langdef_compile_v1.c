@@ -2918,7 +2918,6 @@ static bool compile_petta_direct_command_v1(
     const char *admission_language_path = NULL;
     const char *admission_entry = NULL;
     const char *target_name = NULL;
-    const char *safepoint_name = NULL;
     CettaGsltDirectTargetV1 target = CETTA_GSLT_DIRECT_TARGET_PETTA_V1;
     Atom *native_type_packet = NULL;
     const char *output = NULL;
@@ -3001,8 +3000,6 @@ static bool compile_petta_direct_command_v1(
             target_name = value;
         } else if (strcmp(option, "--c-prefix") == 0) {
             cetta_gslt_native_set_prefix_v1(value);
-        } else if (strcmp(option, "--safepoint") == 0 && safepoint_name == NULL) {
-            safepoint_name = value;
         } else if (strcmp(option, "--out") == 0 && output == NULL) {
             output = value;
         } else {
@@ -3021,13 +3018,9 @@ static bool compile_petta_direct_command_v1(
             target = CETTA_GSLT_DIRECT_TARGET_HE_V1;
         } else if (strcmp(target_name, "c") == 0) {
             target = CETTA_GSLT_DIRECT_TARGET_C_V1;
-        } else if (strcmp(target_name, "rulec") == 0) {
-            target = CETTA_GSLT_DIRECT_TARGET_RULEC_V1;
-            cetta_gslt_rulec_set_output_v1(output);
-            cetta_gslt_rulec_set_safepoint_v1(safepoint_name);
         } else if (strcmp(target_name, "petta") != 0) {
             set_error(error, error_size,
-                      "petta-direct --target must be petta, he, c or rulec");
+                      "petta-direct --target must be petta, he or c");
             goto done;
         }
     }

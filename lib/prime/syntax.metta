@@ -3,7 +3,6 @@
 ; value handoff spelled as a forcing case.
 
 (: syntax:read (-> %Undefined% %Undefined%))
-(: syntax:read-in (-> %Undefined% %Undefined% %Undefined%))
 (: syntax:restore (-> %Undefined% %Undefined%))
 (: syntax:freeze (-> %Undefined% %Undefined%))
 (: syntax:write (-> %Undefined% %Undefined%))

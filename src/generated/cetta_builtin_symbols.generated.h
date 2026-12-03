@@ -312,7 +312,6 @@
     cesta_table_apply_0(dag_stats, "dag:stats") \
     cesta_table_apply_0(dag_close, "dag:close") \
     cesta_table_apply_0(syntax_read, "syntax:read") \
-    cesta_table_apply_0(syntax_read_in, "syntax:read-in") \
     cesta_table_apply_0(syntax_restore, "syntax:restore") \
     cesta_table_apply_0(syntax_freeze, "syntax:freeze") \
     cesta_table_apply_0(syntax_write, "syntax:write") \
@@ -829,7 +828,6 @@
     cesta_table_apply_0(dag_stats) \
     cesta_table_apply_0(dag_close) \
     cesta_table_apply_0(syntax_read) \
-    cesta_table_apply_0(syntax_read_in) \
     cesta_table_apply_0(syntax_restore) \
     cesta_table_apply_0(syntax_freeze) \
     cesta_table_apply_0(syntax_write) \

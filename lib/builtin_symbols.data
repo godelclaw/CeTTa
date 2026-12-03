@@ -352,7 +352,6 @@
             (Row dag_stats "dag:stats" false false true false false false false)
             (Row dag_close "dag:close" false false true false false false false)
             (Row syntax_read "syntax:read" false false true false false false false)
-            (Row syntax_read_in "syntax:read-in" false false true false false false false)
             (Row syntax_restore "syntax:restore" false false true false false false false)
             (Row syntax_freeze "syntax:freeze" false false true false false false false)
             (Row syntax_write "syntax:write" false false true false false false false)

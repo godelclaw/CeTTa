@@ -859,7 +859,7 @@ PROC_FORK_SPAWN_CPPFLAGS =
 ifeq ($(CETTA_PROC_FORK_SPAWN),1)
 PROC_FORK_SPAWN_CPPFLAGS = -DCETTA_PROC_FORK_SPAWN=1
 endif
-CPPFLAGS = -Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) $(PROVENANCE_CPPFLAGS) $(PRIME_RECEIPT_INDEX_CPPFLAGS) $(PRIME_NEED_HEAP_INDEX_CPPFLAGS) $(PRIME_NEED_CLOSURE_CAPTURE_CPPFLAGS) $(PRIME_EVAL_STACK_CPPFLAGS) $(PROC_FORK_SPAWN_CPPFLAGS) -DCETTA_PYTHON_V1_FRONTEND_ONLY -DCETTA_MANAGED_SYMBOLS=$(ENABLE_MANAGED_SYMBOLS) -DCETTA_SYMBOL_READ_COVERAGE=$(ENABLE_SYMBOL_READ_COVERAGE) -include $(BUILD_CONFIG_HEADER)
+CPPFLAGS = -Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) $(PROVENANCE_CPPFLAGS) $(PRIME_RECEIPT_INDEX_CPPFLAGS) $(PRIME_NEED_HEAP_INDEX_CPPFLAGS) $(PRIME_NEED_CLOSURE_CAPTURE_CPPFLAGS) $(PRIME_EVAL_STACK_CPPFLAGS) $(PROC_FORK_SPAWN_CPPFLAGS) -DCETTA_MANAGED_SYMBOLS=$(ENABLE_MANAGED_SYMBOLS) -DCETTA_SYMBOL_READ_COVERAGE=$(ENABLE_SYMBOL_READ_COVERAGE) -include $(BUILD_CONFIG_HEADER)
 ifeq ($(CETTA_INTERACTION_COMMIT_CHECKED),1)
 CPPFLAGS += -Dia_commit_run_CHECKED=1
 endif
@@ -941,13 +941,10 @@ PETTA_COMPILED_READER_RUNTIME_SRC = \
 PRIME_COMPILED_READER_RUNTIME_SRC = \
 	src/prime_compiled_reader.c \
 	src/generated/prime_reader_direct_v1.generated.c
-PRESENTATION_READER_RUNTIME_SRC = \
-	src/gslt_presentation_v1.c
 COMPILED_READER_RUNTIME_SRC = \
 	$(HE_COMPILED_READER_RUNTIME_SRC) \
 	$(PETTA_COMPILED_READER_RUNTIME_SRC) \
-	$(PRIME_COMPILED_READER_RUNTIME_SRC) \
-	$(PRESENTATION_READER_RUNTIME_SRC)
+	$(PRIME_COMPILED_READER_RUNTIME_SRC)
 JSON_SOURCE_EMBED_TOOL_V1 = runtime/bootstrap/embed_c_sources_v1
 JSON_SOURCE_EMBED_TOOL_V1_SRC = tools/embed_c_sources_v1.c
 LDPP_COMPILER_SOURCE_V1 = langdef/bnf/language_def_parser_compiler_v1.metta
@@ -2571,11 +2568,6 @@ LANGDEF_GSLT_COMPOSITION_V1_OBJ = runtime/bootstrap/langdef_gslt_composition_v1.
 LANGDEF_GSLT_PETTA_DIRECT_V1_OBJ = runtime/bootstrap/langdef_gslt_petta_direct_v1.$(BUILD_OBJ_TAG)$(if $(filter 1,$(ENABLE_RUNTIME_STATS)),.runtime-stats,).o
 LANGDEF_GSLT_RHOMETTA_DIRECT_V1_OBJ = runtime/bootstrap/langdef_gslt_rhometta_direct_v1.$(BUILD_OBJ_TAG)$(if $(filter 1,$(ENABLE_RUNTIME_STATS)),.runtime-stats,).o
 LANGDEF_GSLT_NATIVE_DIRECT_V1_OBJ = runtime/bootstrap/langdef_gslt_native_direct_v1.$(BUILD_OBJ_TAG)$(if $(filter 1,$(ENABLE_RUNTIME_STATS)),.runtime-stats,).o
-LANGDEF_GSLT_RULEC_DIRECT_V1_OBJ = runtime/bootstrap/langdef_gslt_rulec_direct_v1.$(BUILD_OBJ_TAG)$(if $(filter 1,$(ENABLE_RUNTIME_STATS)),.runtime-stats,).o
-RULEC_COMPILER_SRC = $(wildcard tools/rulec/compiler/*.c)
-RULEC_LIBRARY_OBJ = runtime/bootstrap/rulec_library.$(BUILD_OBJ_TAG).o
-RULEC_VALIDATE_BIN = runtime/rulec-validate-$(BUILD_OBJ_TAG)
-include native/python/build.mk
 LANGDEF_ARTIFACT_V1_OBJ = runtime/bootstrap/langdef_artifact_v1.$(BUILD_OBJ_TAG)$(if $(filter 1,$(ENABLE_RUNTIME_STATS)),.runtime-stats,).o
 LANGDEF_PARSER_V1_OBJ = runtime/bootstrap/langdef_parser_v1.$(BUILD_OBJ_TAG)$(if $(filter 1,$(ENABLE_RUNTIME_STATS)),.runtime-stats,).o
 # Parser bootstrap clients need both atom and term-ID parsing dependencies.
@@ -8546,7 +8538,7 @@ endef
 
 
 %.$(BUILD_OBJ_TAG).stage0.o: %.c $(STAGE0_BUILD_CONFIG_HEADER)
-	$(call compile_c_object,-Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) -DCETTA_PYTHON_V1_FRONTEND_ONLY -include $(STAGE0_BUILD_CONFIG_HEADER) $(CFLAGS) $(DEPFLAGS) -DCETTA_NO_STDLIB)
+	$(call compile_c_object,-Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) -include $(STAGE0_BUILD_CONFIG_HEADER) $(CFLAGS) $(DEPFLAGS) -DCETTA_NO_STDLIB)
 
 $(STAGE0_BIN): $(STAGE0_OBJ) $(BRIDGE_DEPS)
 	@mkdir -p $(BOOTSTRAP_TMPDIR) $(dir $@)
@@ -10310,28 +10302,6 @@ $(LANGDEF_GSLT_NATIVE_DIRECT_V1_OBJ): \
 	@mkdir -p $(dir $@)
 	$(call compile_c_object,$(CPPFLAGS) $(CFLAGS) $(DEPFLAGS))
 
-$(LANGDEF_GSLT_RULEC_DIRECT_V1_OBJ): \
-		native/gslt_rulec_direct_v1.c \
-		native/gslt_direct_internal_v1.h \
-		native/gslt_composition_v1.h \
-		$(BUILD_CONFIG_HEADER)
-	@mkdir -p $(dir $@)
-	$(call compile_c_object,$(CPPFLAGS) $(CFLAGS) $(DEPFLAGS))
-
-$(RULEC_LIBRARY_OBJ): $(RULEC_COMPILER_SRC) tools/rulec/compiler/rulec.h
-	@mkdir -p $(dir $@) $(BOOTSTRAP_TMPDIR)
-	@set -eu; \
-	work=$$(mktemp -d "$(BOOTSTRAP_TMPDIR)/rulec-library.XXXXXX"); \
-	trap 'rm -rf "$$work"' EXIT INT TERM; \
-	for source in $(RULEC_COMPILER_SRC); do \
-		$(CC) -O2 -DRULEC_LIBRARY -c "$$source" -o "$$work/$$(basename "$$source" .c).o"; \
-	done; \
-	ld -r -o "$$work/rulec.o" "$$work"/*.o; \
-	objcopy --keep-global-symbol=rulec_main "$$work/rulec.o" $@
-
-$(RULEC_VALIDATE_BIN): tools/rulec/rulec_validate.c
-	@mkdir -p $(dir $@)
-	$(CC) -O2 -o $@ $<
 
 $(LANGDEF_GSLT_RHOMETTA_DIRECT_V1_OBJ): \
 		native/gslt_rhometta_direct_v1.c \
@@ -10379,7 +10349,6 @@ $(LANGDEF_COMPILER_V1_BIN): $(LANGDEF_COMPILER_V1_OBJ) \
 		$(LANGDEF_GSLT_COMPOSITION_V1_OBJ) \
 		$(LANGDEF_GSLT_PETTA_DIRECT_V1_OBJ) \
 		$(LANGDEF_GSLT_NATIVE_DIRECT_V1_OBJ) \
-		$(LANGDEF_GSLT_RULEC_DIRECT_V1_OBJ) $(RULEC_LIBRARY_OBJ) \
 		$(LANGDEF_GSLT_RHOMETTA_DIRECT_V1_OBJ) \
 		$(LANGDEF_COMPILER_V1_LINK_OBJ) $(BRIDGE_DEPS) \
 		$(RHO_ABSTRACT_SYNTAX_V1) $(RHO_RUNTIME_TERM_ABI_V1) \
