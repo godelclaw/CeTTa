@@ -584,7 +584,7 @@
     {
       "source": "space_service.metta",
       "output": "space_service.metta",
-      "source_sha256": "ad575d0f3902c6b1a5f911e4275bc2a251f43e78d75e32834010e6bdcc1efa13",
+      "source_sha256": "f9a80ef1592ee3fd414acb4e0d547f678202955591fb1c80ea2579f89451aa9c",
       "output_sha256": "978919b22bbe629b160921562803ec1c06f452d7f1a9ba9d435307c2201cbac1",
       "authored": true
     },
