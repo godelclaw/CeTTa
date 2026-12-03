@@ -22,6 +22,7 @@ enum { MORE_ROWS = 128 };
 typedef struct { int8_t *codes; Certificate *cert; ExactRow *exact; } RowBlock;
 struct CettaRecallIndex {
     size_t capacity, used, width, extra_count, extra_room;
+    uint64_t preparations;
     bool compact;
     RowBlock base, *extra;
     double *scratch;
@@ -117,8 +118,12 @@ bool cetta_recall_append(CettaRecallIndex *ix, const double *raw) {
                                 &c->scale, &c->error, &copy_norm, &norm)) return false;
         c->error = fmax(c->error, nextafter(copy_norm - 1., INFINITY));
     }
-    ix->used++;
+    ix->used++; ix->preparations++;
     return true;
+}
+
+uint64_t cetta_recall_preparations(const CettaRecallIndex *ix) {
+    return ix->preparations;
 }
 
 void cetta_recall_remove(CettaRecallIndex *ix,size_t slot) {
@@ -276,26 +281,32 @@ const char *cetta_recall_nearest(const CettaRecallIndex *ix, CettaRecallView vie
         dot = cetta_int8_prepare_dot(codes,d,&correction);
     }
     double slack = (64.*(double)d+128.)*DBL_EPSILON;
-    for (size_t i = 0; i < n; ++i) {
-        stats->examined++;
-        if (view.eligible && !view.eligible(view.context,i)) {
-            if (screened) bounds[i] = NAN;
-            continue;
+    for (size_t first=0;first<n;) {
+        size_t start=first;
+        const RowBlock *block=block_at(ix,&start);
+        size_t available=(first<ix->capacity ? ix->capacity : MORE_ROWS)-start;
+        size_t count=n-first<available ? n-first : available;
+        for (size_t j=0;j<count;j++) {
+            size_t i=first+j, offset=start+j;
+            stats->examined++;
+            if (view.eligible && !view.eligible(view.context,i)) {
+                if (screened) bounds[i] = NAN;
+                continue;
+            }
+            stats->eligible++;
+            const Certificate *row=&block->cert[offset];
+            if (metric == RECALL_COSINE && !row->length) { *bad_row=i; failure="zero-norm"; goto done; }
+            if (screened) {
+                double hi;
+                int32_t product = dot(block->codes+offset*d, codes, d, correction);
+                distance_bounds(metric,row,&q,product,query_factor,slack,&bounds[i],&hi);
+                stats->code_bytes += d; stats->certificate_bytes += sizeof(*row);
+                /* Equal upper endpoints are interchangeable as witnesses. */
+                if (kept < k || hi < hits[0].distance)
+                    offer(hits,&kept,k,(CettaRecallView){0},(CettaRecallHit){.row=i,.distance=hi});
+            }
         }
-        stats->eligible++;
-        size_t offset=i;
-        RowBlock *block=block_at(ix,&offset);
-        const Certificate *row=&block->cert[offset];
-        if (metric == RECALL_COSINE && !row->length) { *bad_row=i; failure="zero-norm"; goto done; }
-        if (screened) {
-            double hi;
-            int32_t product = dot(block->codes+offset*d, codes, d, correction);
-            distance_bounds(metric,row,&q,product,query_factor,slack,&bounds[i],&hi);
-            stats->code_bytes += d; stats->certificate_bytes += sizeof(*row);
-            /* Equal upper endpoints are interchangeable as witnesses. */
-            if (kept < k || hi < hits[0].distance)
-                offer(hits,&kept,k,(CettaRecallView){0},(CettaRecallHit){.row=i,.distance=hi});
-        }
+        first+=count;
     }
     /* Exact witness distances tighten the kth upper bound. Each witness is
      * removed from the second pass only after its exact value is retained. */

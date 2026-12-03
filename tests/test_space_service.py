@@ -1310,6 +1310,15 @@ class ServiceTests(unittest.TestCase):
                            (E("remove",row(1)),), (E("remove", row(4)),)]:
                 space.batch(*writes)
                 check()
+            # Compare the cache with the owner's own enumeration after mixed
+            # edits, including unrelated facts, duplicate rows and no-ops.
+            rng = random.Random(7381)
+            facts = [row(i) for i in range(24)] + [E("Other",i) for i in range(6)]
+            for step in range(100):
+                edits = tuple(E("add" if rng.randrange(2) else "remove", rng.choice(facts))
+                              for _ in range(1 + step % 4))
+                space.batch(*edits)
+                check()
             reader.close()
 
     @unittest.skipUnless(WORKER, "provide native worker")

@@ -18,6 +18,7 @@ CettaRecallIndex *cetta_recall_create(size_t rows, size_t width);
 void cetta_recall_free(CettaRecallIndex *index);
 bool cetta_recall_append(CettaRecallIndex *index, const double *vector);
 /* Swap the last prepared slot into a deleted slot. No scoring or quantization. */
+uint64_t cetta_recall_preparations(const CettaRecallIndex *index);
 void cetta_recall_remove(CettaRecallIndex *index, size_t slot);
 /* Borrowed row attachment follows its prepared slot through swap removal. */
 void cetta_recall_attach(CettaRecallIndex *index,size_t slot,void *payload);

@@ -26,7 +26,8 @@ typedef struct {
     Arena owner;
     Atom *profile;
     size_t width, count, used, span, invalid;
-    size_t prepared, last_prepared, last_removed;
+    uint64_t last_prepared;
+    size_t last_removed;
     size_t revision;
     uint64_t serial;
     CettaRecallIndex *index;
@@ -185,7 +186,7 @@ static bool put(Records *s,Atom *row,size_t pos) {
         size_t b=id_bucket(r,s->bucket_count); r->sibling=s->buckets[b]; s->buckets[b]=r;
     }
     r->slot=s->used; r->position=pos; r->priority=node_priority(s->serial++);
-    cetta_recall_attach(s->index,s->used++,r); s->order=join(s->order,r); s->prepared++;
+    cetta_recall_attach(s->index,s->used++,r); s->order=join(s->order,r);
     return true;
 fail:
     free_record(r); return false;
@@ -222,7 +223,7 @@ static bool append(Records *s,Atom *row) {
     }
     if (!put(s,row,position)) return false;
     if (!s->positioned) s->span++;
-    s->last_prepared++;
+    s->last_prepared=cetta_recall_preparations(s->index);
     return true;
 }
 static bool word(Atom *a, const char *text) {
@@ -415,7 +416,7 @@ static Atom *search(Arena *a,Space *space,Records *s,Atom *query,Atom *karg,Atom
         atom_int(a,stats.certificate_bytes),atom_int(a,stats.exact_bytes),atom_int(a,stats.heap_peak)},8);
     Atom *answer=atom_expr3(a,atom_symbol(a,"RecallAnswer"),result,counters);
     if (!maintenance) return answer;
-    return atom_expr(a,(Atom *[]){atom_symbol(a,"RecallMaintenance"),atom_int(a,s->prepared),
+    return atom_expr(a,(Atom *[]){atom_symbol(a,"RecallMaintenance"),atom_int(a,cetta_recall_preparations(s->index)),
         atom_int(a,s->last_prepared),atom_int(a,s->last_removed),answer},5);
 }
 
@@ -448,7 +449,7 @@ static Atom *apply_changes(Arena *a,Records *s,Atom **args,bool local) {
     if (local && args[4]->kind==ATOM_GROUNDED && args[4]->ground.gkind==GV_SPACE)
         span=space_length64(args[4]->ground.ptr);
     else if (!natural(args[4],&span)) return fault(a,NULL,"invalid-projection-span");
-    size_t old=s->prepared;
+    uint64_t old=cetta_recall_preparations(s->index);
     s->last_removed=0;
     for (size_t b=(!local && batches->expr.len && atom_is_symbol(batches->expr.elems[0],"edits"));b<batches->expr.len;b++) {
         Atom *ops=batches->expr.elems[b];
@@ -456,7 +457,7 @@ static Atom *apply_changes(Arena *a,Records *s,Atom **args,bool local) {
         for (size_t i=0;i<ops->expr.len;i++) if (!apply_edit(s,ops->expr.elems[i],local)) goto invalid;
     }
     if (s->span!=span) goto invalid;
-    s->revision=after; s->last_prepared=s->prepared-old; s->count=s->used;
+    s->revision=after; s->last_prepared=cetta_recall_preparations(s->index)-old; s->count=s->used;
     return atom_int(a,s->count);
 invalid:
     s->poisoned=true; return fault(a,NULL,"incomplete-projection-change");
@@ -568,8 +569,8 @@ Atom *cetta_recall_dispatch(CettaLibraryContext *ctx,Space *space,Arena *a,Atom 
     }
     if (n<2) return fault(a,NULL,"invalid-command");
     bool add=atom_is_symbol(args[0],"append"), bind=atom_is_symbol(args[0],"bind");
-    bool local=atom_is_symbol(args[0],"local"), patch=local || atom_is_symbol(args[0],"patch");
-    bool writer=add || bind || patch;
+    bool local=atom_is_symbol(args[0],"local");
+    bool writer=add || bind || local;
     CettaNativeHandleUse use={0};
     if (!cetta_native_handle_acquire_owned(ctx,kind,args[1],CETTA_NATIVE_HANDLE_USE_LIFETIME,&use))
         return fault(a,NULL,"closed-or-busy-index");
@@ -587,7 +588,7 @@ Atom *cetta_recall_dispatch(CettaLibraryContext *ctx,Space *space,Arena *a,Atom 
             result=s->poisoned ? fault(a,NULL,"invalid-record") : atom_int(a,s->used);
         } else if (bind && n==3 && !s->positioned && s->used==s->count && natural(args[2],&s->revision))
             result=atom_int(a,s->count);
-        else if (patch && n==6) result=apply_changes(a,s,args,local);
+        else if (local && n==6) result=apply_changes(a,s,args,true);
         else if (atom_is_symbol(args[0],"query") && (n==6 || n==7)) {
             size_t rev;
             result=n==7 && (!natural(args[6],&rev) || rev!=s->revision) ? fault(a,NULL,"stale-projection")

@@ -109,6 +109,7 @@ static void check_incremental_slots(void) {
                   "moved certificate and vector agree");
             size_t slot=used/3;
             cetta_recall_remove(ix,slot); model[slot]=model[--used];
+            check(cetta_recall_preparations(ix)==(round+1)*rows,"deletion re-prepared vector rows");
             if (slot<used) check(cetta_recall_payload(ix,slot)==&data[model[slot]],"moved attachment");
         }
     }
