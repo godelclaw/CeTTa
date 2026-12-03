@@ -34,6 +34,16 @@
 (: http:request (-> Atom Atom Expression %Undefined% Number Number Bool Atom Atom Atom))
 (: http:timeouts (-> Number Number Number Atom))
 (: http:header (-> String String Atom))
+; Host-authorized scoped credential URL for path-segment secrets:
+; (http:credential-url ALIAS PUBLIC-SUFFIX) or
+; (http:credential-url ALIAS PUBLIC-PREFIX PUBLIC-SUFFIX).
+; Authorized strictly by process-environment CETTA_IO_AUTH_<ALIAS>_URL_CREDENTIAL=path-segment,
+; CETTA_IO_AUTH_<ALIAS>_URL_PREFIX, CETTA_IO_AUTH_<ALIAS>_ENV, and optional
+; CETTA_IO_AUTH_<ALIAS>_URL_SUFFIX_PREFIX (default "/"). Never follows redirects
+; and guards responses, headers, incremental reads, and saved bodies against
+; credential reflection.
+(: http:credential-url (-> String String Atom))
+(: http:credential-url (-> String String String Atom))
 (: http:field (-> String %Undefined% Atom))
 (: http:file (-> String String Atom))
 (: http:file (-> String String String Atom))

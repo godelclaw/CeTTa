@@ -165,6 +165,7 @@ typedef struct CettaIoRequest {
     uint64_t id;
     char *method;
     char *url;
+    char *url_credential_secret; /* host bytes only; never an evaluator Atom */
     char *ca_file;          /* a TLS connection's trust anchors, else the default store */
     CettaIoHeader *headers;
     CettaByteFragment *body;  /* shared with the string it came from, never copied */
@@ -440,7 +441,18 @@ static void io_request_free(CettaIoRuntime *runtime, CettaIoRequest *request) {
     (void)runtime;
 #endif
     free(request->method);
-    free(request->url);
+    if (request->url) {
+        volatile char *p = request->url;
+        size_t n = strlen(request->url);
+        while (n--) *p++ = 0;
+        free(request->url);
+    }
+    if (request->url_credential_secret) {
+        volatile char *p = request->url_credential_secret;
+        size_t n = strlen(request->url_credential_secret);
+        while (n--) *p++ = 0;
+        free(request->url_credential_secret);
+    }
     free(request->ca_file);
     io_header_list_free(request->headers);
     cetta_fragment_release(request->body);
@@ -722,6 +734,188 @@ static bool io_credential_header(const char *alias, const char *url,
     return true;
 }
 
+static bool io_url_path_part_safe(const char *s, size_t len) {
+    if (!s) return false;
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20u || c >= 0x7fu || c == '?' || c == '#' || c == '@' || c == '\\')
+            return false;
+        if (c == '/' && i + 1u < len && s[i + 1u] == '/')
+            return false;
+        if (c == '%' && i + 2u < len) {
+            char a = s[i + 1u], b = s[i + 2u];
+            if ((a == '2' && (b == 'e' || b == 'E' || b == 'f' || b == 'F')) ||
+                (a == '5' && (b == 'c' || b == 'C')))
+                return false;
+        }
+    }
+    size_t seg_start = 0u;
+    for (size_t i = 0u; i <= len; ++i) {
+        if (i == len || s[i] == '/') {
+            size_t seg_len = i - seg_start;
+            if ((seg_len == 1u && s[seg_start] == '.') ||
+                (seg_len == 2u && s[seg_start] == '.' && s[seg_start + 1u] == '.'))
+                return false;
+            seg_start = i + 1u;
+        }
+    }
+    return true;
+}
+
+static bool io_url_query_part_safe(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p <= 0x20u || *p >= 0x7fu || *p == '#' || *p == '\\')
+            return false;
+    }
+    return true;
+}
+
+static bool io_url_credential_secret_safe(const char *secret) {
+    if (!secret || !*secret) return false;
+    size_t len = strlen(secret);
+    if (len > 4096u) return false;
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char c = (unsigned char)secret[i];
+        if (c <= 0x20u || c >= 0x7fu || c == '/' || c == '?' || c == '#' ||
+            c == '@' || c == '\\' || c == '%')
+            return false;
+    }
+    return true;
+}
+
+static bool io_credential_url_scope_valid(const char *scope) {
+    if (!scope || !*scope) return false;
+    size_t scheme_len = 0u;
+    if (strncmp(scope, "https://", 8u) == 0) scheme_len = 8u;
+    else if (strncmp(scope, "http://", 7u) == 0) scheme_len = 7u;
+    else return false;
+    const char *auth_start = scope + scheme_len;
+    const char *path_start = strchr(auth_start, '/');
+    if (!path_start || path_start == auth_start) return false;
+    for (const char *p = auth_start; p < path_start; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20u || c >= 0x7fu || c == '@' || c == '?' || c == '#' || c == '\\')
+            return false;
+    }
+    return io_url_path_part_safe(path_start, strlen(path_start));
+}
+
+static const char *io_url_secret_suffix(const char *secret) {
+    if (!secret) return NULL;
+    const char *colon = strchr(secret, ':');
+    if (!colon) return NULL;
+    const char *tail = colon + 1;
+    return strlen(tail) >= 16u ? tail : NULL;
+}
+
+/* Host-authorized scoped credential URL for path-segment tokens:
+ *   (http:credential-url ALIAS PUBLIC-SUFFIX)
+ *   (http:credential-url ALIAS PUBLIC-PREFIX PUBLIC-SUFFIX)
+ * Requires explicit host opt-in CETTA_IO_AUTH_<ALIAS>_URL_CREDENTIAL=path-segment,
+ * CETTA_IO_AUTH_<ALIAS>_URL_PREFIX (scheme://authority/path-before-secret),
+ * CETTA_IO_AUTH_<ALIAS>_ENV (host secret variable), and optional
+ * CETTA_IO_AUTH_<ALIAS>_URL_SUFFIX_PREFIX (default "/"). Never follows redirects
+ * and never exposes secret bytes to evaluator Atoms or diagnostics. */
+static bool io_credential_url(Atom *url_atom, bool follow,
+                              char **url_out, char **sanitized_out, char **secret_out) {
+    *url_out = NULL;
+    *sanitized_out = NULL;
+    *secret_out = NULL;
+    url_atom = atom_prime_held_payload(url_atom);
+    if (follow || !url_atom || url_atom->kind != ATOM_EXPR ||
+        (url_atom->expr.len != 3u && url_atom->expr.len != 4u) ||
+        !atom_is_symbol(url_atom->expr.elems[0], "http:credential-url"))
+        return false;
+    const char *alias = io_text_arg(atom_prime_held_payload(url_atom->expr.elems[1]));
+    const char *req_prefix = url_atom->expr.len == 4u
+        ? io_text_arg(atom_prime_held_payload(url_atom->expr.elems[2])) : NULL;
+    const char *suffix = io_text_arg(atom_prime_held_payload(
+        url_atom->expr.elems[url_atom->expr.len == 4u ? 3u : 2u]));
+    if (!alias || !*alias || strlen(alias) > 48u || !suffix ||
+        (url_atom->expr.len == 4u && (!req_prefix || !*req_prefix)))
+        return false;
+    for (const unsigned char *p = (const unsigned char *)alias; *p; ++p)
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_')) return false;
+
+    char name[128];
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_CREDENTIAL", alias);
+    const char *url_mode = getenv(name);
+    if (!url_mode || strcmp(url_mode, "path-segment") != 0) return false;
+
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_PREFIX", alias);
+    const char *scope = getenv(name);
+    if (!io_credential_url_scope_valid(scope)) return false;
+
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_ENV", alias);
+    const char *variable = getenv(name);
+    if (!variable || !*variable) return false;
+
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_SUFFIX_PREFIX", alias);
+    const char *suffix_prefix = getenv(name);
+    if (!suffix_prefix || !*suffix_prefix) suffix_prefix = "/";
+    size_t sp_len = strlen(suffix_prefix);
+    if (suffix_prefix[0] != '/' || !io_url_path_part_safe(suffix_prefix, sp_len))
+        return false;
+
+    size_t scope_len = strlen(scope);
+    const char *chosen_prefix = scope;
+    if (req_prefix) {
+        if (strcmp(req_prefix, scope) == 0) {
+            chosen_prefix = req_prefix;
+        } else if (scope[scope_len - 1u] == '/' &&
+                   strncmp(req_prefix, scope, scope_len) == 0) {
+            const char *extra = req_prefix + scope_len;
+            if (!*extra || extra[0] == '/' || !io_url_path_part_safe(extra, strlen(extra)))
+                return false;
+            chosen_prefix = req_prefix;
+        } else {
+            return false;
+        }
+    }
+
+    const char *q = strchr(suffix, '?');
+    size_t path_len = q ? (size_t)(q - suffix) : strlen(suffix);
+    if (path_len < sp_len || strncmp(suffix, suffix_prefix, sp_len) != 0 ||
+        (path_len >= 2u && suffix[0] == '/' && suffix[1] == '/') ||
+        !io_url_path_part_safe(suffix, path_len))
+        return false;
+    if (q && !io_url_query_part_safe(q + 1))
+        return false;
+
+    char *secret = NULL;
+    if (!cetta_env_lookup_host_dup(variable, &secret, NULL)) return false;
+    if (!io_url_credential_secret_safe(secret)) {
+        cetta_env_wipe_free(secret);
+        return false;
+    }
+
+    size_t prefix_len = strlen(chosen_prefix);
+    size_t secret_len = strlen(secret);
+    size_t suffix_len = strlen(suffix);
+    if (prefix_len > 8192u || secret_len > 8192u - prefix_len ||
+        suffix_len > 8192u - prefix_len - secret_len) {
+        cetta_env_wipe_free(secret);
+        return false;
+    }
+    char *assembled = cetta_malloc(prefix_len + secret_len + suffix_len + 1u);
+    memcpy(assembled, chosen_prefix, prefix_len);
+    memcpy(assembled + prefix_len, secret, secret_len);
+    memcpy(assembled + prefix_len + secret_len, suffix, suffix_len + 1u);
+
+    static const char placeholder[] = "redacted";
+    size_t ph_len = sizeof(placeholder) - 1u;
+    char *sanitized = cetta_malloc(prefix_len + ph_len + suffix_len + 1u);
+    memcpy(sanitized, chosen_prefix, prefix_len);
+    memcpy(sanitized + prefix_len, placeholder, ph_len);
+    memcpy(sanitized + prefix_len + ph_len, suffix, suffix_len + 1u);
+
+    *url_out = assembled;
+    *sanitized_out = sanitized;
+    *secret_out = secret;
+    return true;
+}
+
 static bool io_parse_headers(Atom *atom, const char *url, bool follow,
                              CettaIoHeader **headers_out, char *error, size_t error_size) {
     CettaIoHeader *head = NULL;
@@ -908,10 +1102,14 @@ static char *io_parse_save_path(Atom *option) {
 static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
                                              size_t error_size) {
     const char *method;
-    const char *url;
+    const char *url = NULL;
     const char *body = NULL;
     int64_t timeout_ms;
     int64_t max_bytes;
+    Atom *url_atom = atom && atom->kind == ATOM_EXPR && atom->expr.len > 2u
+        ? atom_prime_held_payload(atom->expr.elems[2]) : NULL;
+    bool is_cred_url = url_atom && url_atom->kind == ATOM_EXPR && url_atom->expr.len >= 1u &&
+                       atom_is_symbol(url_atom->expr.elems[0], "http:credential-url");
     Atom *body_atom = atom && atom->kind == ATOM_EXPR && atom->expr.len > 4u
         ? atom->expr.elems[4] : NULL;
     bool multipart = body_atom && body_atom->kind == ATOM_EXPR && body_atom->expr.len &&
@@ -919,7 +1117,7 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
     if (!atom || atom->kind != ATOM_EXPR || (atom->expr.len < 7u || atom->expr.len > 10u) ||
         !atom_is_symbol(atom->expr.elems[0], "http:request") ||
         !(method = io_text_arg(atom->expr.elems[1])) ||
-        !(url = io_text_arg(atom->expr.elems[2])) ||
+        (!is_cred_url && !(url = io_text_arg(url_atom))) ||
         (!multipart && !(body = io_text_arg(body_atom))) ||
         !io_nonnegative_int_arg(atom->expr.elems[5], &timeout_ms) ||
         !io_nonnegative_int_arg(atom->expr.elems[6], &max_bytes) ||
@@ -947,13 +1145,13 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
         snprintf(error, error_size, "invalid HTTP method");
         return NULL;
     }
-    if (!io_http_url(url)) {
+    if (!is_cred_url && !io_http_url(url)) {
         snprintf(error, error_size, "only http and https URLs are supported");
         return NULL;
     }
     size_t body_size = multipart ? 0u
         : body_atom->kind == ATOM_GROUNDED ? body_atom->ground.slen : strlen(body);
-    if (strlen(url) > 8192u || body_size > 8u * 1024u * 1024u ||
+    if ((!is_cred_url && strlen(url) > 8192u) || body_size > 8u * 1024u * 1024u ||
         timeout_ms > INT_MAX || max_bytes >= INT_MAX) {
         snprintf(error, error_size, "HTTP request exceeds admission limits");
         return NULL;
@@ -962,15 +1160,25 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
         snprintf(error, error_size, "a multipart body needs a method that sends one, not GET or HEAD");
         return NULL;
     }
+    char *cred_url = NULL;
+    char *sanitized_url = NULL;
+    char *cred_secret = NULL;
+    if (is_cred_url && !io_credential_url(url_atom, follow_redirects,
+                                          &cred_url, &sanitized_url, &cred_secret)) {
+        snprintf(error, error_size, "credential URL reference is unavailable or outside its host scope");
+        return NULL;
+    }
     CettaIoRequest *request = cetta_malloc(sizeof(*request));
     memset(request, 0, sizeof(*request));
     request->retry_after = -1;
     request->method = io_strdup(method);
-    request->url = io_strdup(url);
+    request->url = is_cred_url ? cred_url : io_strdup(url);
+    request->url_credential_secret = cred_secret;
     request->body = multipart ? cetta_fragment_copy("", 0u)
         : body_atom->kind == ATOM_GROUNDED ? atom_string_fragment(body_atom)
                                            : cetta_fragment_copy(body, body_size);
     if (!request->body) {
+        free(sanitized_url);
         snprintf(error, error_size, "cannot allocate the HTTP request body");
         io_request_free(NULL, request);
         return NULL;
@@ -980,11 +1188,13 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
     request->follow_redirects = follow_redirects;
 #if CETTA_BUILD_HTTP_PROVIDER_CURL
     if (multipart && !io_parse_multipart(body_atom, request, error, error_size)) {
+        free(sanitized_url);
         io_request_free(NULL, request);
         return NULL;
     }
 #else
     if (multipart) {
+        free(sanitized_url);
         snprintf(error, error_size, "multipart bodies require the native HTTP provider");
         io_request_free(NULL, request);
         return NULL;
@@ -1006,12 +1216,14 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
             !request->save_path && !request->binary_response) {
 #if CETTA_BUILD_HTTP_PROVIDER_CURL
             if (!(request->save_path = io_parse_save_path(options))) {
+                free(sanitized_url);
                 snprintf(error, error_size,
                          "expected (http:save PATH), PATH a file in an existing directory");
                 io_request_free(NULL, request); return NULL;
             }
             continue;
 #else
+            free(sanitized_url);
             snprintf(error, error_size, "saving a response requires the native HTTP provider");
             io_request_free(NULL, request); return NULL;
 #endif
@@ -1024,6 +1236,7 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
             !io_nonnegative_int_arg(options->expr.elems[2],&first) ||
             !io_nonnegative_int_arg(options->expr.elems[3],&idle) ||
             connect>INT_MAX || first>INT_MAX || idle>INT_MAX) {
+            free(sanitized_url);
             snprintf(error,error_size,
                      "expected (http:timeouts connect-ms first-byte-ms idle-ms) and (http:save PATH) or (http:binary), each at most once");
             io_request_free(NULL,request); return NULL;
@@ -1031,6 +1244,7 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
         timeouts = true;
 #if CETTA_BUILD_HTTP_PROVIDER_EMSCRIPTEN
         if (connect || first || idle) {
+            free(sanitized_url);
             snprintf(error,error_size,"independent HTTP timeouts require the native provider");
             io_request_free(NULL,request); return NULL;
         }
@@ -1038,6 +1252,7 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
         if (options->expr.len==5u) {
             Atom *metadata=options->expr.elems[4];
             if (!atom_is_symbol(metadata,"retry-after")) {
+                free(sanitized_url);
                 snprintf(error,error_size,"expected retry-after response metadata option");
                 io_request_free(NULL,request); return NULL;
             }
@@ -1047,8 +1262,12 @@ static CettaIoRequest *io_parse_http_request(Atom *atom, char *error,
         request->first_byte_timeout_ms=(uint32_t)first;
         request->idle_timeout_ms=(uint32_t)idle;
     }
-    if (!io_parse_headers(atom->expr.elems[3], url, follow_redirects, &request->headers,
-                          error, error_size)) {
+    bool headers_ok = io_parse_headers(atom->expr.elems[3],
+                                       is_cred_url ? sanitized_url : url,
+                                       follow_redirects, &request->headers,
+                                       error, error_size);
+    free(sanitized_url);
+    if (!headers_ok) {
         io_request_free(NULL, request);
         return NULL;
     }
@@ -1091,6 +1310,13 @@ static bool io_response_has_credential(const CettaIoRequest *request,
                                        const unsigned char *bytes,
                                        size_t size) {
     if (request->response_credential_reflected) return true;
+    if (request->url_credential_secret) {
+        if (io_bytes_contain(bytes, size, request->url_credential_secret))
+            return true;
+        const char *suffix = io_url_secret_suffix(request->url_credential_secret);
+        if (suffix && io_bytes_contain(bytes, size, suffix))
+            return true;
+    }
     for (CettaIoHeader *header = request->headers; header; header = header->next)
         if (header->credential_secret &&
             io_bytes_contain(bytes, size, header->credential_secret))
@@ -1159,6 +1385,11 @@ static bool io_http_start(CettaIoRuntime *runtime, CettaIoRequest *request,
     /* A saved body must not hold a credential the request sends. */
     const char *guards[16];
     size_t guard_count = 0;
+    if (request->url_credential_secret) {
+        guards[guard_count++] = request->url_credential_secret;
+        const char *suffix = io_url_secret_suffix(request->url_credential_secret);
+        if (suffix && guard_count < 16u) guards[guard_count++] = suffix;
+    }
     for (CettaIoHeader *h = request->headers; h && guard_count < 16u; h = h->next)
         if (h->credential_secret) guards[guard_count++] = h->credential_secret;
     CettaHttpRequest input = {
@@ -1406,6 +1637,10 @@ static CettaHttpReadStatus io_http_request_read(CettaIoRuntime *runtime,
 
 static size_t io_http_credential_guard(const CettaIoRequest *request) {
     size_t longest = 0u;
+    if (request->url_credential_secret) {
+        size_t size = strlen(request->url_credential_secret);
+        if (size > longest) longest = size;
+    }
     for (CettaIoHeader *header = request->headers; header; header = header->next)
         if (header->credential_secret) {
             size_t size = strlen(header->credential_secret);

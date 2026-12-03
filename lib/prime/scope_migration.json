@@ -182,8 +182,8 @@
     {
       "source": "io.metta",
       "output": "io.metta",
-      "source_sha256": "2250584014ccfb1af1ce10c2c3af4f60f8782136313da5c610b6fb22fc84890c",
-      "output_sha256": "c93a8f36d7f8615ff33cceb52a3a290f8520dc7d011a29944bd697304aad7faf",
+      "source_sha256": "e37fe609d6c0b0e9edc845ef373e8911024835881b6d9ec84f53d6c14329a22b",
+      "output_sha256": "9fde919bcb62e1d8b7526559c229025122d9962fe10bae863b6c4c011096f4c1",
       "edits": 17,
       "code_diagnostics": 0
     },
