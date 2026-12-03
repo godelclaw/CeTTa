@@ -84,6 +84,37 @@ static void check_boundary_ties(void) {
     cetta_recall_free(ix);
 }
 
+/* Cross extension blocks repeatedly from a tiny initial snapshot. Compare
+ * both the moved attachment and its actual score with the source model. */
+static void check_incremental_slots(void) {
+    enum { rows=400 };
+    double data[rows][2], q[2]={0,0};
+    size_t model[rows], used=0;
+    CettaRecallIndex *ix=cetta_recall_create(1,2);
+    check(ix!=NULL,"small initial index");
+    for (size_t round=0;round<2;round++) {
+        for (size_t i=0;i<rows;i++) {
+            data[i][0]=(double)i; data[i][1]=1;
+            check(cetta_recall_append(ix,data[i]),"incremental append");
+            model[used]=i;
+            cetta_recall_attach(ix,used++,&data[i]);
+        }
+        while (used) {
+            CettaRecallHit hits[1]; CettaRecallStats stats; size_t n,bad;
+            size_t best=0;
+            for (size_t j=1;j<used;j++) if (model[j]<model[best]) best=j;
+            check(!cetta_recall_nearest(ix,(CettaRecallView){0},RECALL_SQUARED_L2,q,1,false,hits,&n,&bad,&stats),
+                  "incremental query");
+            check(n==1 && hits[0].row==best && hits[0].distance==1.+data[model[best]][0]*data[model[best]][0],
+                  "moved certificate and vector agree");
+            size_t slot=used/3;
+            cetta_recall_remove(ix,slot); model[slot]=model[--used];
+            if (slot<used) check(cetta_recall_payload(ix,slot)==&data[model[slot]],"moved attachment");
+        }
+    }
+    cetta_recall_free(ix);
+}
+
 int main(int argc,char **argv) {
     bool historical=argc==5 && strcmp(argv[4],"historical")==0;
     if (argc!=4 && argc!=6 && !historical) {
@@ -156,6 +187,7 @@ int main(int argc,char **argv) {
     }
     check_streaming_top_k(n);
     check_boundary_ties();
+    check_incremental_slots();
     for (unsigned m=0;m<2;m++) {
         CettaRecallMetric metric=m ? RECALL_SQUARED_L2 : RECALL_COSINE;
         for (size_t qi=0;qi<queries;qi++) {

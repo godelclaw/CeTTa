@@ -2275,7 +2275,7 @@ static Atom *projection_read(Service *s, Client *c, Arena *a, Atom *request, Sto
             if (ch->store!=st->id) continue;
             if (ch->revision!=needed || ch->edits.size>s->max_query_bytes-bytes) break;
             bytes+=ch->edits.size;
-            if (bytes>page_byte_budget(1)/2 || (s->max_account_view_bytes && bytes>s->max_account_view_bytes)) break;
+            if (bytes>page_byte_budget(1) || (s->max_account_view_bytes && bytes>s->max_account_view_bytes)) break;
             chain[used++]=ch;needed--;
         }
         if (needed==base) {
