@@ -9,6 +9,7 @@
 #include "space_path_index.h"
 #include "symbol.h"
 #include "term_universe.h"
+#include "tensor_dense_v1.h"
 #include "mork_space_bridge_runtime.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1839,7 +1840,7 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
     /* The consumer already has matching slots at the fenced revision. A
      * source-ordered cursor needs no permutation. Other access paths are
      * observed below using exactly the cursor and matcher of ordinary query. */
-    if (order && space_occurrence_cursor_in_slot_order(&cursor)) {
+    if (order && space_length64(st->space)<=limit && space_occurrence_cursor_in_slot_order(&cursor)) {
         space_occurrence_cursor_release(&cursor);
         return reply(a,request,true,atom_symbol(a,"slot-order"));
     }
@@ -1854,6 +1855,22 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
          * Capture its remaining allowance once, not once per returned row. */
         const char *refused=view_room(s,uid,original_records ? 0 : 1,&account_room);
         if (refused) { space_occurrence_cursor_release(&cursor); return error(a,request,refused); }
+    }
+    /* An order read generally fits in a single packed coordinate vector.
+     * Retain the snapshot paging path when the upper bound exceeds a frame
+     * or a storage allowance. No row payload enters either representation. */
+    size_t coordinate_capacity=0;
+    int64_t *coordinates=NULL;
+    bool increasing=true;
+    if (order) {
+        uint64_t extent=space_length64(st->space);
+        if (extent>limit) extent=limit;
+        if (extent && extent<=page_byte_budget(1)/sizeof(*coordinates) &&
+            extent<=s->max_query_bytes/sizeof(*coordinates) &&
+            extent<=account_room/sizeof(*coordinates) && extent<=total_room/sizeof(*coordinates)) {
+            coordinate_capacity=(size_t)extent;
+            coordinates=malloc(coordinate_capacity*sizeof(*coordinates));
+        }
     }
     uint64_t matches = 0, examined = 0, payload_bytes=0;
     const char *failure = NULL;
@@ -1877,7 +1894,13 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
             ++matches;
             if (!counting) {
                 if (q.count == limit) failure="query-row-limit";
-                else {
+                else if (coordinates) {
+                    if (q.count==coordinate_capacity || index>INT64_MAX) failure="backend";
+                    else {
+                        if (q.count && coordinates[q.count-1]>=(int64_t)index) increasing=false;
+                        coordinates[q.count++]=(int64_t)index;
+                    }
+                } else {
                     Atom *value = order ? atom_int(&scratch,index) :
                         original_records ? source : bindings_apply(&bindings,&scratch,projection);
                     if (value && positioned) {
@@ -1915,6 +1938,20 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
     }
     space_occurrence_cursor_release(&cursor);
     if (!failure && step != SPACE_OCCURRENCE_CURSOR_ITEM && step != SPACE_OCCURRENCE_CURSOR_END) failure="backend";
+    if (coordinates) {
+        Atom *value=NULL;
+        if (!failure && increasing) value=atom_symbol(a,"slot-order");
+        else if (!failure) {
+            CettaDenseTensorV1 *packed=NULL;
+            if (cetta_dense_tensor_v1_new(CETTA_DENSE_TENSOR_V1_I64,&q.count,1u,coordinates,
+                    q.count*sizeof(*coordinates),&packed)==CETTA_DENSE_TENSOR_V1_OK) {
+                value=atom_expr2(a,atom_symbol(a,"slot-permutation"),atom_tensor(a,packed));
+                cetta_dense_tensor_v1_release(packed);
+            }
+        }
+        free(coordinates);
+        return value ? reply(a,request,true,value) : error(a,request,failure ? failure : "memory");
+    }
     if (failure) {
         for (size_t i = 0; i < q.count; ++i) bytes_free(&q.rows[i]);
         free(q.rows); return error(a,request,failure);

@@ -33,6 +33,8 @@
    (case (memory:field $metadata $field) ((($priority) (- 0 $priority)) (() 0))))
 ; A nonconstant score records the order in which the caller sees rows.
 !(bind! &group-test-visits (new-state 0))
+(= (group-test:returns-reopen $q $k $rows)
+   (let $_ (change-state! &group-test-visits (+ 1 (get-state &group-test-visits))) Reopen))
 (= (group-test:visit-rank $q $row)
    (let $next (+ 1 (get-state &group-test-visits))
      (let $_ (change-state! &group-test-visits $next) $next)))
@@ -40,7 +42,8 @@
    (map-atom $rows $row (let (Memory $_ $_ $_ $_ $doc $_) $row $doc)))
 (= (group-test:dispatch $input)
    (case $input
-     (((resident $cmd) (memory:dispatch $cmd))
+     (((visits) (get-state &group-test-visits))
+      ((resident $cmd) (memory:dispatch $cmd))
       ((resident-docs) (collapse (match &memory-records (Memory $id $rev $p $v $doc $meta) $doc)))
       ((index-file $socket $handle $profile $dir $file) (group-test:index $socket $handle $profile $dir $file))
       ((profile $socket $handle $id $desc) (memory:ensure-profile $socket $handle $id $desc))

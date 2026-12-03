@@ -1353,6 +1353,9 @@ class ServiceTests(unittest.TestCase):
                             found = recall(method, k)
                             self.assertEqual([hit[1][3] for hit in found], expected[:k], method)
                 check()
+                visits = reader.call(E("visits"))
+                self.assertEqual(recall(S("group-test:returns-reopen"), 1), S("Reopen"))
+                self.assertEqual(reader.call(E("visits")), visits + 1)
                 space.batch(E("remove", a), E("remove", b), E("add", c), E("add", a))
                 check()
                 space.batch(*(E("remove", r) for r in [a, b, c, a] * 4))
@@ -1360,13 +1363,22 @@ class ServiceTests(unittest.TestCase):
                 reader.close()
 
     def test_paired_cursor_order_on_cold_and_warm_reads(self):
+        self.check_paired_cursor_order(paged=False)
+
+    def test_paired_cursor_order_with_bounded_pages(self):
+        self.restart_with(max_query_bytes=512)
+        self.check_paired_cursor_order(paged=True)
+
+    def check_paired_cursor_order(self, paged):
         pattern = E("Memory", *(Var(j) for j in range(6)))
         for backend in ("native", "native-ordered"):
             oracle = self.client.open("ordinary-"+backend, backend)
             coordinates = self.client.open("coordinates-"+backend, backend)
             q = csp.Tensor.vector([1.,0.])
             row = lambda name: E("Memory", "id", 1, "p", q, name, ())
-            slots = [E("Unrelated", 0), *[row(n) for n in ("A","B","C","A")]*6]
+            slots = [E("Unrelated", 0), *[row(n) for n in ("A","B","C","A")]*6,
+                     *(E("Other", i) for i in range(64))]
+            matching = [i for i, record in enumerate(slots) if record[0] == S("Memory")]
             ops = [E("add", r) for r in slots]
             for store in (oracle, coordinates):
                 store.batch(*ops)
@@ -1377,8 +1389,13 @@ class ServiceTests(unittest.TestCase):
                 reply = self.client.call("query-order", coordinates.uuid, coordinates.id, pattern,
                                          E("version",boot,coordinates.revision), 128, 30000)
                 if reply == S("slot-order"):
-                    positions = list(range(1, len(slots)))
+                    positions = matching
+                elif reply[0] == S("slot-permutation"):
+                    self.assertFalse(paged)
+                    self.assertEqual(reply[1].shape, (len(expected),))
+                    positions = list(struct.unpack_from("<" + "q"*len(expected),reply[1].encoded,17))
                 else:
+                    self.assertTrue(paged)
                     positions = []
                     try:
                         while True:
@@ -1388,7 +1405,7 @@ class ServiceTests(unittest.TestCase):
                                 break
                     finally:
                         coordinates.close_query(reply)
-                self.assertCountEqual(positions, range(1,len(slots)))
+                self.assertCountEqual(positions, matching)
                 self.assertEqual([slots[pos][5] for pos in positions], expected)
             self.denied("stale-order", self.client.call, "query-order", coordinates.uuid, coordinates.id,
                         pattern, E("version",boot,coordinates.revision-1), 128, 30000)

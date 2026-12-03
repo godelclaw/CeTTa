@@ -154,15 +154,16 @@
             (((Tracked $key $boot $token $index)
               (memory:read-tracked $socket $handle $boot $token $index $limit $lease $query $k $filter $selector))
              ($_ Reopen)))))
-     (case $found
-       ((Reopen (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease))
-        ($answer $answer)))))
+     (memory:finish-selector $selector $query $k
+       (case $found
+         ((Reopen (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease))
+          ($answer $answer))))))
 
 (= (memory:read-tracked $socket $handle $boot $token $index $limit $lease $query $k $filter $selector)
    (case (__cetta_lib_store_recall live $index $socket $handle $boot $token $limit $lease $query $k $filter $selector)
      (((RecallOrderRequired $rev)
-       (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector))
-      ((RecallRows $rows) (eval ($selector $query $k $rows)))
+       (case (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
+         (((MemoryFailure query stale-projection) Reopen) ($observed $observed))))
       ($answer $answer))))
 
 (= (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
@@ -172,13 +173,15 @@
           ($reply (space:query-order $socket $h $pat $boot $rev $limit $lease)))
      (case $reply
        (((reply $_ ok slot-order)
-         (memory:select-view (OwnerOrder $index $rev slot-order) $query $k $filter $selector))
+         (memory:select-result (OwnerOrder $index $rev slot-order) $query $k $filter $selector))
+        ((reply $_ ok (slot-permutation $positions))
+         (memory:select-result (OwnerOrder $index $rev $positions) $query $k $filter $selector))
         ((reply $_ ok $snapshot)
          (case $snapshot
            (((snapshot $boot $_ $sid $rev $_ $_)
              (case (space-tx:read-snapshot $socket $h $snapshot)
                (((SpaceRows $positions)
-                 (memory:select-view (OwnerOrder $index $rev $positions) $query $k $filter $selector))
+                 (memory:select-result (OwnerOrder $index $rev $positions) $query $k $filter $selector))
                 ($failure $failure))))
             ($_ (let $_ (space:close $socket $snapshot) (SpaceRefused stale-observation))))))
         ((reply $_ error stale-order) Reopen)
@@ -188,7 +191,7 @@
              (((reply $_ ok (service $_ $_ $_ $_ $caps))
                (if (memory:member query-order (cdr-atom $caps)) $reply
                  (case (memory:build-recall-view $socket $boot $h $limit $lease False)
-                   (((RecallView $_ $old) (memory:select-view $old $query $k $filter $selector))
+                   (((RecallView $_ $old) (memory:select-result $old $query $k $filter $selector))
                     ($failure $failure)))))
               ($failure $failure)))))
         ($failure $failure)))))
@@ -208,7 +211,7 @@
          (((TrackedView $idx $boot $token $h)
            (case (memory:read-tracked $socket $h $boot $token $idx $limit $lease $query $k $filter $selector)
              ((Reopen (SpaceRefused stale-observation)) ($answer $answer))))
-          ((RecallView $_ $index) (memory:select-view $index $query $k $filter $selector))
+          ((RecallView $_ $index) (memory:select-result $index $query $k $filter $selector))
           ($error $error))))))
 
 (= (memory:prior-protocol-view $socket $handle $limit $lease)

@@ -424,8 +424,9 @@ can skip the enumeration request.
 
 The read-authorized `space:query-order` operation takes the pattern, expected
 boot and revision, row allowance and lease. It returns `slot-order` when the
-cursor certifies ascending slots, or a paged snapshot of its matching slot
-coordinates in traversal order. The worker validates the coordinates before
+cursor certifies ascending slots, or its matching slot coordinates in traversal
+order. Coordinates travel as an i64 vector when they fit the frame and as
+a paged snapshot otherwise. The worker validates the coordinates before
 running a callback or settling a duplicate-ID tie. Fetching order reuses the
 prepared vectors and certificates. An older owner can supply an ordinary row
 snapshot for an order-sensitive read.

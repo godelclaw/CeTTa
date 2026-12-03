@@ -755,7 +755,13 @@
       ((Versioned $h $rev) (__cetta_lib_store_recall query $h $query $k $filter $method $rev))
       ($h (__cetta_lib_store_recall query $h $query $k $filter $method)))))
 
+(= (memory:finish-selector $selector $query $k $selection)
+   (case $selection (((RecallRows $rows) (eval ($selector $query $k $rows))) ($answer $answer))))
+
 (= (memory:select-view $h $query $k $filter $selector)
+   (memory:finish-selector $selector $query $k (memory:select-result $h $query $k $filter $selector)))
+
+(= (memory:select-result $h $query $k $filter $selector)
    (case $selector
      (((Measured $method) (memory:query-view $h $query $k $filter $method))
       ($method
@@ -765,7 +771,8 @@
            (((RecallAnswer $hits $_) $hits) ($error $error)))
          (case (memory:query-view $h $query $k $filter eligible)
            (((MemoryFailure $id $why) (MemoryFailure $id $why))
-            ($rows (eval ($method $query $k $rows))))))))))
+            ((RecallOrderRequired $rev) (RecallOrderRequired $rev))
+            ($rows (RecallRows $rows)))))))))
 
 (= (memory:squared-l2 $query $vector)
    (let $diff (tensor:add $vector (tensor:scale $query -1.0))

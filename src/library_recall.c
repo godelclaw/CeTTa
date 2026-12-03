@@ -354,26 +354,30 @@ static bool custom_score(void *context,size_t i,CettaRecallHit *hit) {
     }
     free(values); arena_reset(a,mark); return ok;
 }
-/* Translate a coordinate from the owner's cursor to a prepared slot.
- * Pending suffix shifts belong to descendants; readers never push a shift. */
-static Record *find_position(const Records *s, size_t position) {
-    int64_t shift=0;
-    for (Record *r=s->order;r;) {
-        size_t at=(size_t)((int64_t)r->position+shift);
-        if (at==position) return r;
-        shift+=r->shift;
-        r=position<at ? r->left : r->right;
-    }
-    return NULL;
+/* Build the inverse slot map from the sparse tree in one pass. Its storage
+ * scales with matching occurrences even when the owner has many other rows. */
+typedef struct { size_t position, slot_plus_one; } OrderEntry;
+static OrderEntry *order_entry(OrderEntry *map,size_t mask,size_t position) {
+    size_t i=(size_t)node_priority(position)&mask;
+    while (map[i].slot_plus_one && map[i].position!=position) i=(i+1)&mask;
+    return &map[i];
+}
+static void index_positions(const Record *root,int64_t shift,OrderEntry *map,size_t mask) {
+    if (!root) return;
+    size_t at=(size_t)((int64_t)root->position+shift);
+    *order_entry(map,mask,at)=(OrderEntry){at,root->slot+1};
+    shift+=root->shift;
+    index_positions(root->left,shift,map,mask);
+    index_positions(root->right,shift,map,mask);
 }
 static void free_order(Scan *scan) {
     free(scan->sequence); free(scan->rank);
 }
-static bool add_ordinal(Scan *scan,size_t ordinal,size_t position) {
-    Record *r=find_position(scan->s,position);
-    if (!r || ordinal>=scan->s->used || scan->rank[r->slot]!=SIZE_MAX) return false;
-    scan->rank[r->slot]=ordinal;
-    if (scan->sequence) scan->sequence[ordinal]=r->slot;
+static bool add_ordinal(Scan *scan,OrderEntry *map,size_t mask,size_t ordinal,size_t position) {
+    size_t key=order_entry(map,mask,position)->slot_plus_one;
+    if (!key || ordinal>=scan->s->used || scan->rank[key-1]!=SIZE_MAX) return false;
+    scan->rank[key-1]=ordinal;
+    if (scan->sequence) scan->sequence[ordinal]=key-1;
     return true;
 }
 
@@ -401,23 +405,41 @@ static Atom *prepare_order(Scan *scan,bool iterate,Atom *owner_order) {
     if (slots) {
         if (iterate) { size_t n=0; order_slots(s->order,scan->sequence,&n); valid=n==s->used; }
     } else {
-        scan->rank=malloc(s->used*sizeof(*scan->rank));
-        if (!scan->rank) {
-            space_occurrence_cursor_release(&cursor); return fault(scan->output,NULL,"allocation-failure");
+        size_t capacity=1;
+        while (capacity<=s->used && capacity<=SIZE_MAX/2) capacity*=2;
+        if (capacity<=s->used || capacity>SIZE_MAX/2/sizeof(OrderEntry)) {
+            space_occurrence_cursor_release(&cursor); return fault(scan->output,NULL,"capacity");
         }
+        capacity*=2;
+        size_t mask=capacity-1;
+        OrderEntry *map=calloc(capacity,sizeof(*map));
+        scan->rank=malloc(s->used*sizeof(*scan->rank));
+        if (!map || !scan->rank) {
+            free(map); space_occurrence_cursor_release(&cursor); return fault(scan->output,NULL,"allocation-failure");
+        }
+        index_positions(s->order,0,map,mask);
         for (size_t i=0;i<s->used;i++) scan->rank[i]=SIZE_MAX;
         if (local) {
             CettaIndex at; size_t n=0; SpaceOccurrenceCursorStep step;
             while ((step=space_occurrence_cursor_next(&cursor,&at,NULL))==SPACE_OCCURRENCE_CURSOR_ITEM)
-                if (!add_ordinal(scan,n++,at)) { valid=false; break; }
+                if (!add_ordinal(scan,map,mask,n++,at)) { valid=false; break; }
             valid=valid && step==SPACE_OCCURRENCE_CURSOR_END && n==s->used;
+        } else if (owner_order->kind==ATOM_GROUNDED && owner_order->ground.gkind==GV_TENSOR) {
+            CettaDenseTensorV1 *packed=owner_order->ground.ptr;
+            valid=cetta_dense_tensor_v1_dtype(packed)==CETTA_DENSE_TENSOR_V1_I64 &&
+                  cetta_dense_tensor_v1_rank(packed)==1 && cetta_dense_tensor_v1_count(packed)==s->used;
+            const int64_t *positions=cetta_dense_tensor_v1_data(packed);
+            for (size_t i=0;valid && i<s->used;i++)
+                valid=positions[i]>=0 && (uint64_t)positions[i]<=SIZE_MAX &&
+                      add_ordinal(scan,map,mask,i,(size_t)positions[i]);
         } else {
             valid=owner_order->kind==ATOM_EXPR && owner_order->expr.len==s->used;
             for (size_t i=0;valid && i<s->used;i++) {
                 size_t at;
-                valid=natural(owner_order->expr.elems[i],&at) && add_ordinal(scan,i,at);
+                valid=natural(owner_order->expr.elems[i],&at) && add_ordinal(scan,map,mask,i,at);
             }
         }
+        free(map);
     }
     space_occurrence_cursor_release(&cursor);
     if (local && !space_read_token_is_current(s->local_read)) valid=false;
