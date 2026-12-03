@@ -954,7 +954,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(base(), prepared)
         replacement = (row("one", "new"),)
         expected = E("SpaceCommitted", E("GroupVersion", 2, "hash2", ("one",)))
+        journal = self.fixture.data / "journal.csl"
+        prefix = journal.read_bytes()
         self.assertEqual(publish(prepared, "second", "hash2", replacement), expected)
+        durable = journal.read_bytes()
+        self.assertTrue(durable.startswith(prefix))
+        self.assertGreater(len(durable), len(prefix) + 2)
         self.client.close()
         self.fixture.restart(crash=True)
         self.client = Client(sock)
@@ -965,6 +970,29 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(publish(prepared, "stale", "late", original), E("SpaceRefused", S("stale-group-version")))
         pattern = E("Memory", *(Var(j) for j in range(6)))
         self.assertCountEqual(space.match(pattern, pattern), [*replacement, personal])
+
+        # Reopen independent copies at real byte cuts in the replacement's
+        # journal record. The head, rows and application receipt move together.
+        self.client.close()
+        self.fixture.stop()
+        original_data = self.fixture.data
+        cuts = [len(prefix), len(prefix) + 1, (len(prefix) + len(durable)) // 2, len(durable) - 1, len(durable)]
+        for cut in cuts:
+            with self.subTest(cut=cut):
+                self.fixture.data = self.fixture.root / f"cut-{cut}"
+                shutil.copytree(original_data, self.fixture.data)
+                (self.fixture.data / "journal.csl").write_bytes(durable[:cut])
+                self.fixture.start()
+                try:
+                    with Client(sock) as recovered:
+                        view = recovered.open("test-native")
+                        new = cut == len(durable)
+                        self.assertCountEqual(view.match(pattern, pattern), [*(replacement if new else original), personal])
+                        head = worker.call(E("read", sock, view.describe(), "file"))
+                        self.assertEqual(head[4:6], (2, "hash2") if new else (1, "hash1"))
+                        self.assertEqual(view.match_count(E("SpaceReceiptV1", "second", Var(0), Var(1))), int(new))
+                finally:
+                    self.fixture.stop()
 
     @unittest.skipUnless(WORKER, "provide native worker")
     def test_group_indexing_concurrent_recall_and_unchanged_sources(self):
@@ -1172,6 +1200,17 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(recall("wrong", q[0], S("All")), E("MemoryFailure", S("query"), S("profile-mismatch")))
         self.assertEqual(recall("p", vec([float("nan"), 0]), S("All"))[0], S("MemoryFailure"))
         self.assertEqual(recall("p", vec([1]), S("All"))[0], S("MemoryFailure"))
+
+        for magnitude in (5e-324, 1e-300, 1e300, 1e308):
+            vector = vec([magnitude, 0.])
+            scaled = row("scaled", [magnitude, 0.], (("type", "scaled"),))
+            ops = worker.call(E("upsert", "p", 2, S("finite"), scaled))
+            self.assertEqual(worker.call(E("apply", ops))[0], S("Applied"))
+            found = worker.call(E("MemoryRecall", "p", vector, 1, E("Kind", "scaled"), S("memory:nearest-cosine")))
+            self.assertAlmostEqual(plain(found[0][0]), 0.)
+            opposite = worker.call(E("MemoryRecall", "p", vec([-magnitude, 0.]), 1,
+                                     E("Kind", "scaled"), S("memory:nearest-cosine")))
+            self.assertAlmostEqual(plain(opposite[0][0]), 2.)
 
     def transaction_worker(self):
         module = self.fixture.root / "transactions.metta"

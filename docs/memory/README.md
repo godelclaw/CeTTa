@@ -357,7 +357,7 @@ The two built-in selectors return ascending pairs
 `(distance (MemoryInfo id revision document metadata))`. Select
 `memory:nearest-l2` for the sum of squared coordinate differences or
 `memory:nearest-cosine` for one minus cosine similarity. Both use the raw f64
-vectors. Squared L2 admits a zero vector. Cosine requires nonzero finite norms.
+vectors. Squared L2 admits a zero vector. Cosine requires nonzero directions and rescales them before taking a norm.
 A failed eligible row fails the query. A normalized matrix alone cannot recover
 the lengths needed for raw-vector recall. The legacy packed cosine query and its
 scan tiers remain available for those matrices.
@@ -369,7 +369,7 @@ rows stored as ordinary vector records. Filtering happens before ranking and
 before taking k. Both built-ins settle equal computed distances by lexicographic
 order of the IDs' canonical binary encodings. Tests compare reference and f64
 distances on their inputs at absolute or relative tolerance 1e-12. Tolerance
-does not merge nearby distances into a tie. More extreme inputs can overflow.
+does not merge nearby distances into a tie. A squared distance too large for f64 yields a failure.
 
 A caller can pass its own MeTTa function in the selector position. It receives
 `(query k eligibleRows)` from one captured revision. Each row has the form
