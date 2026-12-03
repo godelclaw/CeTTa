@@ -1322,8 +1322,11 @@ static bool he_instruction_complete_function_return(HeInstructionFrame *frame,
             }
         }
     } else if (eval_failure_values()) {
+        /* NoReturn diagnoses a successful fall-through; a failure that
+         * reaches the function's end is its answer. */
         ai_publish_error(frame->arena, frame->target,
-            atom_error(frame->arena, frame->syntax, atom_symbol(frame->arena, "NoReturn")),
+            atom_is_error(result) ? result : atom_error(frame->arena, frame->syntax,
+                atom_symbol(frame->arena, "NoReturn")),
             &source->env);
         return true;
     } else
@@ -1518,7 +1521,7 @@ static void he_instruction_resume(CettaOwnedFrameStack *stack) {
     } else if (control.operation == CETTA_CONTROL_RETURN_SCOPE) {
         Atom *body = expr_arg(atom, control.source);
         if (body->kind != ATOM_EXPR) {
-            Atom *error = he_function_is_minimal()
+            Atom *error = active_profile_uses_rust_he_compat_semantics()
                 ? call_signature_error(a,frame->syntax,"(function (: <body> Expression))")
                 : atom_error(a,frame->syntax,atom_symbol(a,"IncorrectNumberOfArguments"));
             ai_publish_error(a, os, error, &frame->env);

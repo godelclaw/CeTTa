@@ -486,11 +486,11 @@
 (: __cetta_lib_language_def_rewrite_term_at_data (-> %Undefined% %Undefined% %Undefined% %Undefined% %Undefined% Atom Atom %Undefined%))
 (= (langdef:rewrite-term-at-data $handle $source-category $target-category
       $context-fuel $work-limit $relation-rows $term)
-   (case (__cetta_lib_language_def_rewrite_term_at_data
+   (function (chain (context-space) $context (chain (metta (case (__cetta_lib_language_def_rewrite_term_at_data
              $handle $source-category $target-category
              $context-fuel $work-limit $relation-rows $term)
      (((return $result) $result)
-      ($result $result))))
+      ($result $result))) %Undefined% $context) $value (return $value)))))
 
 ; Compile a bounded structural tree relabeler from the selected equations of
 ; a source LanguageDef.  The compiled plan contains no guest-language
