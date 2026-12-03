@@ -488,16 +488,25 @@ static bool sha256_checked_range(size_t offset, size_t len, size_t total) {
     return offset <= total && len <= total - offset;
 }
 
-static bool sha256_feed_tensor(CettaNativeSha256 *sha, CettaTensor *tensor,
-                               size_t offset, size_t len) {
+typedef void (*CryptoHashFeedFn)(void *hash_ctx, const uint8_t *bytes, size_t len);
+
+static void sha256_feed_cb(void *hash_ctx, const uint8_t *bytes, size_t len) {
+    cetta_native_sha256_update((CettaNativeSha256 *)hash_ctx, bytes, len);
+}
+
+static void md5_feed_cb(void *hash_ctx, const uint8_t *bytes, size_t len) {
+    cetta_crypto_md5_update((CettaCryptoMd5 *)hash_ctx, bytes, len);
+}
+
+static bool hash_feed_tensor(void *hash_ctx, CryptoHashFeedFn feed_fn, CettaTensor *tensor,
+                             size_t offset, size_t len) {
     if (len == 0u) return true;
     CettaTensorDenseSpan span;
     if (cetta_tensor_dense_span(tensor, &span) && span.allocation && span.strides &&
         span.strides[0] == 1 && span.offset <= span.allocation_bytes &&
         offset <= span.allocation_bytes - span.offset &&
         len <= span.allocation_bytes - span.offset - offset) {
-        cetta_native_sha256_update(
-            sha, (const uint8_t *)span.allocation + span.offset + offset, len);
+        feed_fn(hash_ctx, (const uint8_t *)span.allocation + span.offset + offset, len);
         return true;
     }
     uint8_t chunk[4096];
@@ -512,57 +521,44 @@ static bool sha256_feed_tensor(CettaNativeSha256 *sha, CettaTensor *tensor,
             if (st != CETTA_TENSOR_OK || !present) return false;
             chunk[i] = value.u8;
         }
-        cetta_native_sha256_update(sha, chunk, step);
+        feed_fn(hash_ctx, chunk, step);
         done += step;
     }
     return true;
 }
 
-static Atom *sha256_update(CettaLibraryContext *ctx, Arena *a, Atom **x, bool sliced) {
-    CettaNativeHandleUse use;
-    CettaNativeSha256 *sha = acquire_sha256(ctx, x[0], &use);
-    if (!sha)
-        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
-    Atom *answer = NULL;
+static Atom *hash_feed_source(CettaLibraryContext *ctx, Arena *a, void *hash_ctx,
+                              CryptoHashFeedFn feed_fn, Atom **x, bool sliced) {
     size_t offset = 0u, req_len = 0u;
-    if (sliced && (!sha256_size_arg(x[2], &offset) || !sha256_size_arg(x[3], &req_len))) {
-        answer = failure(a, "crypto:invalid-argument", "expected nonnegative integer offset and length");
-        goto done;
-    }
+    if (sliced && (!sha256_size_arg(x[2], &offset) || !sha256_size_arg(x[3], &req_len)))
+        return failure(a, "crypto:invalid-argument", "expected nonnegative integer offset and length");
     Atom *src = atom_prime_held_payload(x[1]);
     if (src && src->kind == ATOM_GROUNDED && src->ground.gkind == GV_STRING) {
         size_t total = atom_string_len(src);
-        if (sliced && !sha256_checked_range(offset, req_len, total)) {
-            answer = failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
-            goto done;
-        }
+        if (sliced && !sha256_checked_range(offset, req_len, total))
+            return failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
         size_t len = sliced ? req_len : total;
         size_t off = sliced ? offset : 0u;
         if (len > 0u)
-            cetta_native_sha256_update(sha, (const uint8_t *)src->ground.sval + off, len);
-        answer = boolean_value(ctx, a, true);
-        goto done;
+            feed_fn(hash_ctx, (const uint8_t *)src->ground.sval + off, len);
+        return boolean_value(ctx, a, true);
     }
     CettaTensor *tensor = src ? cetta_tensor_from_atom(src) : NULL;
     if (tensor) {
         if (cetta_tensor_dtype(tensor) != CETTA_TENSOR_U8 ||
             cetta_tensor_rank(tensor) != 1u ||
             cetta_tensor_stored(tensor) != cetta_tensor_count(tensor)) {
-            answer = failure(a, "crypto:invalid-argument",
-                             "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
-            goto done;
+            return failure(a, "crypto:invalid-argument",
+                           "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
         }
         size_t total = cetta_tensor_count(tensor);
-        if (sliced && !sha256_checked_range(offset, req_len, total)) {
-            answer = failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
-            goto done;
-        }
+        if (sliced && !sha256_checked_range(offset, req_len, total))
+            return failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
         size_t len = sliced ? req_len : total;
         size_t off = sliced ? offset : 0u;
-        answer = sha256_feed_tensor(sha, tensor, off, len)
+        return hash_feed_tensor(hash_ctx, feed_fn, tensor, off, len)
             ? boolean_value(ctx, a, true)
             : failure(a, "crypto:unavailable", "failed to read byte vector");
-        goto done;
     }
     uint64_t buf_id = 0u;
     if (src && cetta_native_handle_arg(src, "host-buffer", &buf_id)) {
@@ -571,32 +567,35 @@ static Atom *sha256_update(CettaLibraryContext *ctx, Arena *a, Atom **x, bool sl
         if (sliced) {
             uint8_t *ptr = NULL;
             if (cetta_host_buffer_acquire_fixed_slice(ctx, src, offset, req_len, &buf_use, &ptr, &buf_err)) {
-                if (req_len > 0u) cetta_native_sha256_update(sha, ptr, req_len);
+                if (req_len > 0u) feed_fn(hash_ctx, ptr, req_len);
                 cetta_host_buffer_release_slice(&buf_use);
-                answer = boolean_value(ctx, a, true);
-            } else if (buf_err == ERANGE) {
-                answer = failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
-            } else {
-                answer = failure(a, "crypto:invalid-argument",
-                                 "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
+                return boolean_value(ctx, a, true);
             }
-        } else {
-            const uint8_t *ptr = NULL;
-            size_t len = 0u;
-            if (cetta_host_buffer_acquire_fixed_bytes(ctx, src, &buf_use, &ptr, &len, &buf_err)) {
-                if (len > 0u) cetta_native_sha256_update(sha, ptr, len);
-                cetta_host_buffer_release_slice(&buf_use);
-                answer = boolean_value(ctx, a, true);
-            } else {
-                answer = failure(a, "crypto:invalid-argument",
-                                 "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
-            }
+            if (buf_err == ERANGE)
+                return failure(a, "crypto:out-of-range", "slice offset and length exceed byte source length");
+            return failure(a, "crypto:invalid-argument",
+                           "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
         }
-        goto done;
+        const uint8_t *ptr = NULL;
+        size_t len = 0u;
+        if (cetta_host_buffer_acquire_fixed_bytes(ctx, src, &buf_use, &ptr, &len, &buf_err)) {
+            if (len > 0u) feed_fn(hash_ctx, ptr, len);
+            cetta_host_buffer_release_slice(&buf_use);
+            return boolean_value(ctx, a, true);
+        }
+        return failure(a, "crypto:invalid-argument",
+                       "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
     }
-    answer = failure(a, "crypto:invalid-argument",
-                     "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
-done:
+    return failure(a, "crypto:invalid-argument",
+                   "expected a raw byte string, rank-1 U8 byte vector, or live fixed host-buffer handle");
+}
+
+static Atom *sha256_update(CettaLibraryContext *ctx, Arena *a, Atom **x, bool sliced) {
+    CettaNativeHandleUse use;
+    CettaNativeSha256 *sha = acquire_sha256(ctx, x[0], &use);
+    if (!sha)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
+    Atom *answer = hash_feed_source(ctx, a, sha, sha256_feed_cb, x, sliced);
     (void)cetta_native_handle_use_release(&use);
     return answer;
 }
@@ -650,6 +649,106 @@ static Atom *sha256_close(CettaLibraryContext *ctx, Arena *a, Atom *handle) {
         : failure(a, "crypto:invalid-handle", "expected a live owned crypto-sha256 handle");
 }
 
+/* ── incremental MD5 (RFC 1321) ────────────────────────────────────────── */
+
+static const char md5_kind[] = "crypto-md5";
+
+static void release_md5(void *resource) {
+    CettaCryptoMd5 *md5 = resource;
+    if (!md5) return;
+    cetta_crypto_wipe(md5, sizeof(*md5));
+    free(md5);
+}
+
+static Atom *own_md5(CettaLibraryContext *ctx, Arena *a, const CettaCryptoMd5 *initial) {
+    if (!ctx) return failure(a, "crypto:unavailable", "missing library context");
+    CettaCryptoMd5 *md5 = malloc(sizeof(*md5));
+    if (!md5) return failure(a, "crypto:unavailable", "out of memory");
+    if (initial) *md5 = *initial;
+    else cetta_crypto_md5_init(md5);
+    uint64_t id = 0u;
+    if (!cetta_native_handle_alloc_sized(ctx, md5_kind, md5, release_md5,
+            sizeof(*md5), &id)) {
+        release_md5(md5);
+        return failure(a, "crypto:unavailable", "out of memory");
+    }
+    Atom *owned = cetta_native_handle_owned_atom(ctx, a, md5_kind, id);
+    if (!owned) {
+        (void)cetta_native_handle_close(ctx, md5_kind, id);
+        return failure(a, "crypto:unavailable", "out of memory");
+    }
+    return owned;
+}
+
+static CettaCryptoMd5 *acquire_md5(CettaLibraryContext *ctx, Atom *handle,
+                                   CettaNativeHandleUse *use) {
+    memset(use, 0, sizeof(*use));
+    if (!ctx || !handle) return NULL;
+    if (!cetta_native_handle_acquire_owned(ctx, md5_kind, handle,
+            CETTA_NATIVE_HANDLE_USE_EXCLUSIVE, use))
+        return NULL;
+    return (CettaCryptoMd5 *)cetta_native_handle_use_resource(use);
+}
+
+static Atom *md5_update(CettaLibraryContext *ctx, Arena *a, Atom **x, bool sliced) {
+    CettaNativeHandleUse use;
+    CettaCryptoMd5 *md5 = acquire_md5(ctx, x[0], &use);
+    if (!md5)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-md5 handle");
+    Atom *answer = hash_feed_source(ctx, a, md5, md5_feed_cb, x, sliced);
+    (void)cetta_native_handle_use_release(&use);
+    return answer;
+}
+
+static Atom *md5_snapshot(CettaLibraryContext *ctx, Arena *a, Atom *handle, bool as_hex) {
+    CettaNativeHandleUse use;
+    CettaCryptoMd5 *md5 = acquire_md5(ctx, handle, &use);
+    if (!md5)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-md5 handle");
+    CettaCryptoMd5 snapshot = *md5;
+    (void)cetta_native_handle_use_release(&use);
+    Atom *value;
+    if (as_hex) {
+        char hex[33];
+        cetta_crypto_md5_finish_hex(&snapshot, hex);
+        value = atom_string_n(a, hex, 32u);
+        cetta_crypto_wipe(hex, sizeof(hex));
+    } else {
+        uint8_t raw[16];
+        cetta_crypto_md5_finish(&snapshot, raw);
+        value = atom_string_n(a, (const char *)raw, 16u);
+        cetta_crypto_wipe(raw, sizeof(raw));
+    }
+    cetta_crypto_wipe(&snapshot, sizeof(snapshot));
+    return value;
+}
+
+static Atom *md5_copy(CettaLibraryContext *ctx, Arena *a, Atom *handle) {
+    CettaNativeHandleUse use;
+    CettaCryptoMd5 *md5 = acquire_md5(ctx, handle, &use);
+    if (!md5)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-md5 handle");
+    CettaCryptoMd5 snapshot = *md5;
+    (void)cetta_native_handle_use_release(&use);
+    Atom *value = own_md5(ctx, a, &snapshot);
+    cetta_crypto_wipe(&snapshot, sizeof(snapshot));
+    return value;
+}
+
+static Atom *md5_close(CettaLibraryContext *ctx, Arena *a, Atom *handle) {
+    CettaNativeHandleUse use;
+    CettaCryptoMd5 *md5 = acquire_md5(ctx, handle, &use);
+    if (!md5)
+        return failure(a, "crypto:invalid-handle", "expected a live owned crypto-md5 handle");
+    uint64_t id = 0u;
+    bool closed = cetta_native_handle_arg(handle, md5_kind, &id) &&
+        cetta_native_handle_close(ctx, md5_kind, id);
+    (void)cetta_native_handle_use_release(&use);
+    return closed
+        ? boolean_value(ctx, a, true)
+        : failure(a, "crypto:invalid-handle", "expected a live owned crypto-md5 handle");
+}
+
 bool cetta_crypto_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **args,
                        uint32_t nargs, CettaCallOutcome *out) {
     if (!head || head->kind != ATOM_SYMBOL || atom_symbol_current_id(head) != g_builtin_syms.lib_crypto)
@@ -683,6 +782,20 @@ bool cetta_crypto_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **ar
         value = sha256_copy(ctx, a, x[0]);
     else if (!strcmp(operation, "sha256-close") && count == 1u)
         value = sha256_close(ctx, a, x[0]);
+    else if (!strcmp(operation, "md5-new") && count == 0u)
+        value = own_md5(ctx, a, NULL);
+    else if (!strcmp(operation, "md5-update") && count == 2u)
+        value = md5_update(ctx, a, x, false);
+    else if (!strcmp(operation, "md5-update-slice") && count == 4u)
+        value = md5_update(ctx, a, x, true);
+    else if (!strcmp(operation, "md5-digest") && count == 1u)
+        value = md5_snapshot(ctx, a, x[0], false);
+    else if (!strcmp(operation, "md5-hexdigest") && count == 1u)
+        value = md5_snapshot(ctx, a, x[0], true);
+    else if (!strcmp(operation, "md5-copy") && count == 1u)
+        value = md5_copy(ctx, a, x[0]);
+    else if (!strcmp(operation, "md5-close") && count == 1u)
+        value = md5_close(ctx, a, x[0]);
     else if (!curve())
         value = failure(a, "crypto:unavailable", "the curve context could not be created");
     else if (!strcmp(operation, "xonly-public-key") && count == 1u)

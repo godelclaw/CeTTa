@@ -1,7 +1,7 @@
 ; Cryptographic primitives: BIP-340 Schnorr signatures over secp256k1 (NIP-01),
 ; NIP-44 v2 encryption, constant-time comparison, OS entropy, and owned
-; incremental SHA-256 hashing over exact raw bytes.  A refusal is
-; (crypto:failed KIND DETAIL).
+; incremental SHA-256 and MD5 (RFC 1321 compatibility digest) hashing over
+; exact raw bytes.  A refusal is (crypto:failed KIND DETAIL).
 
 (: __cetta_lib_crypto (-> Atom Atom Atom))
 (: crypto:xonly-public-key (-> %Undefined% Atom))
@@ -21,6 +21,13 @@
 (: crypto:sha256-hexdigest (-> %Undefined% Atom))
 (: crypto:sha256-copy (-> %Undefined% Atom))
 (: crypto:sha256-close (-> %Undefined% Atom))
+(: crypto:md5-new (-> Atom))
+(: crypto:md5-update (-> %Undefined% %Undefined% Atom))
+(: crypto:md5-update-slice (-> %Undefined% %Undefined% %Undefined% %Undefined% Atom))
+(: crypto:md5-digest (-> %Undefined% Atom))
+(: crypto:md5-hexdigest (-> %Undefined% Atom))
+(: crypto:md5-copy (-> %Undefined% Atom))
+(: crypto:md5-close (-> %Undefined% Atom))
 
 ; The x-only public key of a 32-byte secret key.
 (= (crypto:xonly-public-key $secret)
@@ -101,3 +108,33 @@
 ; Explicitly close and wipe an owned crypto-sha256 handle.
 (= (crypto:sha256-close $hasher)
    (function (chain (eval (__cetta_lib_crypto sha256-close ($hasher))) $value (return $value))))
+
+; Create an owned incremental MD5 (RFC 1321) hasher handle (NativeHandle crypto-md5 id).
+(= (crypto:md5-new)
+   (function (chain (eval (__cetta_lib_crypto md5-new ())) $value (return $value))))
+
+; Feed exact raw bytes (byte-string, rank-1 U8 byte vector, or owned fixed
+; host-buffer) into HASHER in place without UTF-8 validation.
+(= (crypto:md5-update $hasher $bytes)
+   (function (chain (eval (__cetta_lib_crypto md5-update ($hasher $bytes))) $value (return $value))))
+
+; Feed exact raw bytes [OFFSET, OFFSET + LENGTH) from a byte-string, rank-1 U8
+; byte vector, or owned fixed host-buffer into HASHER in place.
+(= (crypto:md5-update-slice $hasher $bytes $offset $length)
+   (function (chain (eval (__cetta_lib_crypto md5-update-slice ($hasher $bytes $offset $length))) $value (return $value))))
+
+; Non-consuming raw 16-byte MD5 digest snapshot of HASHER.
+(= (crypto:md5-digest $hasher)
+   (function (chain (eval (__cetta_lib_crypto md5-digest ($hasher))) $value (return $value))))
+
+; Non-consuming 32-character lowercase hexadecimal MD5 digest snapshot of HASHER.
+(= (crypto:md5-hexdigest $hasher)
+   (function (chain (eval (__cetta_lib_crypto md5-hexdigest ($hasher))) $value (return $value))))
+
+; Clone HASHER's current state into an independent owned crypto-md5 handle.
+(= (crypto:md5-copy $hasher)
+   (function (chain (eval (__cetta_lib_crypto md5-copy ($hasher))) $value (return $value))))
+
+; Explicitly close and wipe an owned crypto-md5 handle.
+(= (crypto:md5-close $hasher)
+   (function (chain (eval (__cetta_lib_crypto md5-close ($hasher))) $value (return $value))))
