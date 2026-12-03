@@ -3591,6 +3591,407 @@ static Atom *fs_remove_at_op(CettaLibraryContext *ctx, Arena *arena,
     return atom_unit(arena);
 }
 
+static Atom *fs_remove_directory_at_op(CettaLibraryContext *ctx, Arena *arena,
+                                       Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "remove-directory-at", "", 0, 0u, true,
+                      "expected (fs:remove-directory-at owner name)");
+    int dfd = AT_FDCWD;
+    const char *base_path = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &dfd, &base_path))
+        return failed(arena, "fs:invalid-handle", "remove-directory-at", "", 0, 0u, false,
+                      "expected cwd or a live directory-reader owner");
+    const char *name = path_arg(atom_prime_held_payload(args[1]));
+    if (!name)
+        return failed(arena, "fs:invalid-argument", "remove-directory-at", "", 0, 0u, true,
+                      "expected a NUL-free path");
+    if (unlinkat(dfd, name, AT_REMOVEDIR) < 0)
+        return os_failed(arena, "remove-directory-at", name, errno, 0u, true);
+    return atom_unit(arena);
+}
+
+typedef struct {
+    char *name;
+    unsigned char d_type;
+} FsTreeEntry;
+
+typedef struct {
+    int fd;
+    int parent_fd;
+    dev_t device;
+    ino_t inode;
+    char *name;
+    char *full_path;
+    FsTreeEntry *entries;
+    size_t entry_count;
+    size_t entry_index;
+} FsTreeFrame;
+
+static void fs_tree_free_frame(FsTreeFrame *frame) {
+    if (frame->fd >= 0) {
+        (void)close(frame->fd);
+        frame->fd = -1;
+    }
+    for (size_t i = 0u; i < frame->entry_count; ++i)
+        free(frame->entries[i].name);
+    free(frame->entries);
+    free(frame->name);
+    free(frame->full_path);
+    memset(frame, 0, sizeof(*frame));
+    frame->fd = -1;
+}
+
+static void fs_tree_unwind_all(FsTreeFrame *stack, size_t depth) {
+    while (depth > 0u) {
+        depth--;
+        fs_tree_free_frame(&stack[depth]);
+    }
+    free(stack);
+}
+
+static char *fs_tree_trim_trailing_slashes(const char *path) {
+    size_t len = strlen(path);
+    while (len > 1u && path[len - 1u] == '/') len--;
+    char *copy = malloc(len + 1u);
+    if (!copy) return NULL;
+    memcpy(copy, path, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+static bool fs_tree_enter_dir(int parent_fd, const char *name, const char *full_path,
+                              FsTreeFrame **stack_io, size_t *depth_io, size_t *cap_io,
+                              int *err_out, const char **msg_out, bool *interrupted_out) {
+    *err_out = 0;
+    *msg_out = NULL;
+    *interrupted_out = false;
+
+    struct stat orig_st;
+    if (fstatat(parent_fd, name, &orig_st, AT_SYMLINK_NOFOLLOW) < 0) {
+        *err_out = errno;
+        return false;
+    }
+    if (S_ISLNK(orig_st.st_mode)) {
+        *err_out = ELOOP;
+        *msg_out = "cannot remove a symbolic link as a directory tree";
+        return false;
+    }
+    if (!S_ISDIR(orig_st.st_mode)) {
+        *err_out = ENOTDIR;
+        return false;
+    }
+
+    int fd = open_owned_at(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK, 0);
+    if (fd < 0) {
+        if (errno == EINTR && eval_native_interrupted()) {
+            *interrupted_out = true;
+            return false;
+        }
+        *err_out = errno;
+        return false;
+    }
+
+    struct stat opened_st;
+    if (fstat(fd, &opened_st) < 0) {
+        *err_out = errno;
+        (void)close(fd);
+        return false;
+    }
+    if (!S_ISDIR(opened_st.st_mode) ||
+        opened_st.st_dev != orig_st.st_dev ||
+        opened_st.st_ino != orig_st.st_ino) {
+        *err_out = ELOOP;
+        *msg_out = "directory identity changed during tree removal";
+        (void)close(fd);
+        return false;
+    }
+    for (size_t i = 0u; i < *depth_io; ++i) {
+        if ((*stack_io)[i].device == opened_st.st_dev &&
+            (*stack_io)[i].inode == opened_st.st_ino) {
+            *err_out = ELOOP;
+            *msg_out = "directory cycle detected during tree removal";
+            (void)close(fd);
+            return false;
+        }
+    }
+
+    int scan_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (scan_fd < 0) {
+        *err_out = errno;
+        (void)close(fd);
+        return false;
+    }
+    DIR *dir = fdopendir(scan_fd);
+    if (!dir) {
+        *err_out = errno;
+        (void)close(scan_fd);
+        (void)close(fd);
+        return false;
+    }
+
+    FsTreeEntry *entries = NULL;
+    size_t count = 0u, ecap = 0u;
+    int read_err = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (!ent) {
+            read_err = errno;
+            break;
+        }
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        if (count == ecap) {
+            size_t next_cap = ecap ? ecap * 2u : 16u;
+            FsTreeEntry *grown = realloc(entries, next_cap * sizeof(*entries));
+            if (!grown) {
+                read_err = ENOMEM;
+                break;
+            }
+            entries = grown;
+            ecap = next_cap;
+        }
+        char *ename = strdup(ent->d_name);
+        if (!ename) {
+            read_err = ENOMEM;
+            break;
+        }
+        entries[count].name = ename;
+        entries[count].d_type = ent->d_type;
+        count++;
+    }
+    (void)closedir(dir);
+    if (read_err) {
+        for (size_t i = 0u; i < count; ++i) free(entries[i].name);
+        free(entries);
+        (void)close(fd);
+        *err_out = read_err;
+        return false;
+    }
+
+    if (*depth_io == *cap_io) {
+        size_t next_cap = *cap_io ? (*cap_io) * 2u : 16u;
+        FsTreeFrame *grown = realloc(*stack_io, next_cap * sizeof(*grown));
+        if (!grown) {
+            for (size_t i = 0u; i < count; ++i) free(entries[i].name);
+            free(entries);
+            (void)close(fd);
+            *err_out = ENOMEM;
+            return false;
+        }
+        *stack_io = grown;
+        *cap_io = next_cap;
+    }
+
+    char *name_copy = strdup(name);
+    char *path_copy = strdup(full_path);
+    if (!name_copy || !path_copy) {
+        free(name_copy);
+        free(path_copy);
+        for (size_t i = 0u; i < count; ++i) free(entries[i].name);
+        free(entries);
+        (void)close(fd);
+        *err_out = ENOMEM;
+        return false;
+    }
+
+    FsTreeFrame *slot = &(*stack_io)[*depth_io];
+    slot->fd = fd;
+    slot->parent_fd = parent_fd;
+    slot->device = opened_st.st_dev;
+    slot->inode = opened_st.st_ino;
+    slot->name = name_copy;
+    slot->full_path = path_copy;
+    slot->entries = entries;
+    slot->entry_count = count;
+    slot->entry_index = 0u;
+    (*depth_io)++;
+    return true;
+}
+
+static Atom *fs_remove_tree_op(CettaLibraryContext *ctx, Arena *arena,
+                               Atom **args, uint32_t nargs) {
+    if (nargs != 3u || !args[0] || !args[1] || !args[2])
+        return failed(arena, "fs:invalid-argument", "remove-tree", "", 0, 0u, true,
+                      "expected (fs:remove-tree owner path strict|ignore-errors)");
+    int root_dfd = AT_FDCWD;
+    const char *base_path = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &root_dfd, &base_path))
+        return failed(arena, "fs:invalid-handle", "remove-tree", "", 0, 0u, false,
+                      "expected cwd or a live directory-reader owner");
+    const char *raw_path = path_arg(atom_prime_held_payload(args[1]));
+    Atom *mode_atom = atom_prime_held_payload(args[2]);
+    bool strict = atom_is_symbol(mode_atom, "strict");
+    bool ignore_errors = atom_is_symbol(mode_atom, "ignore-errors");
+    if (!raw_path || (!strict && !ignore_errors))
+        return failed(arena, "fs:invalid-argument", "remove-tree", raw_path ? raw_path : "",
+                      0, 0u, true, "expected a NUL-free path and strict or ignore-errors policy");
+
+    char *clean_path = fs_tree_trim_trailing_slashes(raw_path);
+    if (!clean_path)
+        return os_failed(arena, "remove-tree", raw_path, ENOMEM, 0u, true);
+
+    if (strcmp(clean_path, "/") == 0) {
+        free(clean_path);
+        if (ignore_errors)
+            return atom_expr3(arena, atom_symbol(arena, "fs:tree-removed"),
+                              atom_int(arena, 0), atom_int(arena, 1));
+        return failed(arena, fault_kind(EBUSY), "remove-tree", "/", EBUSY, 0u, true,
+                      "cannot remove root directory");
+    }
+    const char *slash = strrchr(clean_path, '/');
+    const char *leaf = slash ? slash + 1 : clean_path;
+    if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+        Atom *res = ignore_errors
+            ? atom_expr3(arena, atom_symbol(arena, "fs:tree-removed"),
+                         atom_int(arena, 0), atom_int(arena, 1))
+            : failed(arena, fault_kind(EINVAL), "remove-tree", clean_path, EINVAL, 0u, true,
+                     "cannot remove '.' or '..' directory entry");
+        free(clean_path);
+        return res;
+    }
+
+    FsTreeFrame *stack = NULL;
+    size_t depth = 0u, cap = 0u;
+    uint64_t removed = 0u, refused = 0u;
+    int err = 0;
+    const char *err_msg = NULL;
+    bool interrupted = false;
+
+    if (!fs_tree_enter_dir(root_dfd, clean_path, clean_path,
+                           &stack, &depth, &cap, &err, &err_msg, &interrupted)) {
+        if (interrupted) {
+            free(clean_path);
+            fs_tree_unwind_all(stack, depth);
+            return NULL;
+        }
+        Atom *res = ignore_errors
+            ? atom_expr3(arena, atom_symbol(arena, "fs:tree-removed"),
+                         atom_int(arena, 0), atom_int(arena, 1))
+            : (err_msg
+                ? failed(arena, fault_kind(err), "remove-tree", clean_path, err, 0u, true, err_msg)
+                : os_failed(arena, "remove-tree", clean_path, err, 0u, true));
+        free(clean_path);
+        fs_tree_unwind_all(stack, depth);
+        return res;
+    }
+    free(clean_path);
+
+    while (depth > 0u) {
+        if (eval_native_interrupted()) {
+            fs_tree_unwind_all(stack, depth);
+            return NULL;
+        }
+        FsTreeFrame *top = &stack[depth - 1u];
+        if (top->entry_index < top->entry_count) {
+            FsTreeEntry *ent = &top->entries[top->entry_index++];
+            char *child_path = joined_path(top->full_path, ent->name);
+            if (!child_path) {
+                int jerr = errno ? errno : ENOMEM;
+                if (ignore_errors) {
+                    refused++;
+                    continue;
+                }
+                Atom *res = os_failed(arena, "remove-tree", top->full_path, jerr, removed, true);
+                fs_tree_unwind_all(stack, depth);
+                return res;
+            }
+            bool is_dir = false;
+            if (ent->d_type == DT_DIR) {
+                is_dir = true;
+            } else if (ent->d_type == DT_UNKNOWN) {
+                struct stat est;
+                if (fstatat(top->fd, ent->name, &est, AT_SYMLINK_NOFOLLOW) < 0) {
+                    int serr = errno;
+                    if (ignore_errors) {
+                        refused++;
+                        free(child_path);
+                        continue;
+                    }
+                    Atom *res = os_failed(arena, "remove-tree", child_path, serr, removed, true);
+                    free(child_path);
+                    fs_tree_unwind_all(stack, depth);
+                    return res;
+                }
+                is_dir = S_ISDIR(est.st_mode);
+            }
+            if (is_dir) {
+                err = 0;
+                err_msg = NULL;
+                interrupted = false;
+                if (!fs_tree_enter_dir(top->fd, ent->name, child_path,
+                                       &stack, &depth, &cap, &err, &err_msg, &interrupted)) {
+                    if (interrupted) {
+                        free(child_path);
+                        fs_tree_unwind_all(stack, depth);
+                        return NULL;
+                    }
+                    if (ignore_errors) {
+                        refused++;
+                        free(child_path);
+                        continue;
+                    }
+                    Atom *res = err_msg
+                        ? failed(arena, fault_kind(err), "remove-tree", child_path, err, removed, true, err_msg)
+                        : os_failed(arena, "remove-tree", child_path, err, removed, true);
+                    free(child_path);
+                    fs_tree_unwind_all(stack, depth);
+                    return res;
+                }
+                free(child_path);
+                continue;
+            }
+            if (unlinkat(top->fd, ent->name, 0) < 0) {
+                int uerr = errno;
+                if (ignore_errors) {
+                    refused++;
+                } else {
+                    Atom *res = os_failed(arena, "remove-tree", child_path, uerr, removed, true);
+                    free(child_path);
+                    fs_tree_unwind_all(stack, depth);
+                    return res;
+                }
+            } else {
+                removed++;
+            }
+            free(child_path);
+            continue;
+        }
+
+        int close_st = close(top->fd);
+        int close_err = errno;
+        top->fd = -1;
+        if (close_st < 0) {
+            if (ignore_errors) {
+                refused++;
+            } else {
+                Atom *res = os_failed(arena, "remove-tree", top->full_path, close_err, removed, true);
+                fs_tree_unwind_all(stack, depth);
+                return res;
+            }
+        }
+        if (unlinkat(top->parent_fd, top->name, AT_REMOVEDIR) < 0) {
+            int rerr = errno;
+            if (ignore_errors) {
+                refused++;
+            } else {
+                Atom *res = os_failed(arena, "remove-tree", top->full_path, rerr, removed, true);
+                fs_tree_unwind_all(stack, depth);
+                return res;
+            }
+        } else {
+            removed++;
+        }
+        fs_tree_free_frame(top);
+        depth--;
+    }
+
+    free(stack);
+    return atom_expr3(arena, atom_symbol(arena, "fs:tree-removed"),
+                      atom_int(arena, (int64_t)removed),
+                      atom_int(arena, (int64_t)refused));
+}
+
 static Atom *fs_truncate_op(CettaLibraryContext *ctx, Arena *arena,
                             Atom **args, uint32_t nargs) {
     if (nargs != 2u || !args[0] || !args[1])
@@ -3869,6 +4270,8 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         bool stat_at_op = atom_is_symbol(head, "__cetta_lib_fs_stat_at");
         bool rename_at_op = atom_is_symbol(head, "__cetta_lib_fs_rename_at");
         bool remove_at_op = atom_is_symbol(head, "__cetta_lib_fs_remove_at");
+        bool remove_dir_at_op = atom_is_symbol(head, "__cetta_lib_fs_remove_directory_at");
+        bool remove_tree_op = atom_is_symbol(head, "__cetta_lib_fs_remove_tree");
         bool truncate_op = atom_is_symbol(head, "__cetta_lib_fs_truncate");
         bool set_owner_op = atom_is_symbol(head, "__cetta_lib_fs_set_owner");
         bool fd_getxattr_op = atom_is_symbol(head, "__cetta_lib_fs_fd_getxattr");
@@ -3882,7 +4285,8 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         if (!abi && !apply && !glob_op && !os_encode_op && !os_decode_op &&
             !make_dir_op && !stream_info_op && !open_dir_at_op && !make_dir_at_op &&
             !open_at_op && !fd_stat_op && !stat_at_op && !rename_at_op &&
-            !remove_at_op && !truncate_op && !set_owner_op &&
+            !remove_at_op && !remove_dir_at_op && !remove_tree_op &&
+            !truncate_op && !set_owner_op &&
             !fd_getxattr_op && !fd_setxattr_op && !fd_removexattr_op &&
             !open_stream_op && !flush_op && !tell_op &&
             !open_temp_file_op && !fd_number_op) return false;
@@ -3902,6 +4306,8 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
             stat_at_op ? fs_stat_at_op(ctx, arena, args, nargs) :
             rename_at_op ? fs_rename_at_op(ctx, arena, args, nargs) :
             remove_at_op ? fs_remove_at_op(ctx, arena, args, nargs) :
+            remove_dir_at_op ? fs_remove_directory_at_op(ctx, arena, args, nargs) :
+            remove_tree_op ? fs_remove_tree_op(ctx, arena, args, nargs) :
             truncate_op ? fs_truncate_op(ctx, arena, args, nargs) :
             set_owner_op ? fs_set_owner_op(ctx, arena, args, nargs) :
             fd_getxattr_op ? fs_fd_getxattr_op(ctx, arena, args, nargs) :

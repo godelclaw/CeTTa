@@ -599,3 +599,24 @@
    (function (chain (eval (__cetta_lib_fs_open_temp_file $dir $buffering)) $result (return $result)){$result}))
 (= (fs:fd-number $owner)
    (function (chain (eval (__cetta_lib_fs_fd_number $owner)) $result (return $result)){$result}))
+
+; Descriptor-relative empty directory removal and safe iterative tree removal.
+; Where OWNER is a directory base, pass symbol cwd (AT_FDCWD) or a live
+; directory-reader owner.
+;
+; (fs:remove-directory-at OWNER NAME) runs unlinkat(dfd, name, AT_REMOVEDIR).
+; (fs:remove-tree OWNER PATH strict|ignore-errors) recursively removes a
+; directory tree via owned descriptor-relative traversal without following
+; symbolic links (refusing a top-level symlink with ELOOP and non-directories
+; with ENOTDIR). In strict mode it stops on the first failure and returns a
+; structured (fs:failed KIND remove-tree PATH ERRNO PROGRESS MSG). In
+; ignore-errors mode it performs best-effort cleanup of all removable entries
+; and returns (fs:tree-removed REMOVED-COUNT REFUSED-COUNT).
+(: __cetta_lib_fs_remove_directory_at (-> Atom Atom Atom))
+(: __cetta_lib_fs_remove_tree (-> Atom Atom Atom Atom))
+(: fs:remove-directory-at (-> %Undefined% %Undefined% Atom))
+(: fs:remove-tree (-> %Undefined% %Undefined% %Undefined% Atom))
+(= (fs:remove-directory-at $owner $name)
+   (function (chain (eval (__cetta_lib_fs_remove_directory_at $owner $name)) $result (return $result)){$result}))
+(= (fs:remove-tree $owner $path $mode)
+   (function (chain (eval (__cetta_lib_fs_remove_tree $owner $path $mode)) $result (return $result)){$result}))

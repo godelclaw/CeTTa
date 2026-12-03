@@ -90,3 +90,5 @@
 (= (fs:tell $owner) (__cetta_lib_fs_tell $owner))
 (= (fs:open-temp-file $dir $buffering) (__cetta_lib_fs_open_temp_file $dir $buffering))
 (= (fs:fd-number $owner) (__cetta_lib_fs_fd_number $owner))
+(= (fs:remove-directory-at $owner $name) (__cetta_lib_fs_remove_directory_at $owner $name))
+(= (fs:remove-tree $owner $path $mode) (__cetta_lib_fs_remove_tree $owner $path $mode))
