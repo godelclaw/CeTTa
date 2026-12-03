@@ -610,6 +610,31 @@ typedef struct {
     uint32_t len;
 } DttHeld;
 
+/* The held scopes alive now, innermost last: a held variable is known by
+ * its symbol's identity in one of them, so an ordinary symbol keeps its
+ * meaning. */
+static _Thread_local const DttHeld **g_dtt_held_live;
+static _Thread_local uint32_t g_dtt_held_live_len, g_dtt_held_live_cap;
+
+static void dtt_held_enter(const DttHeld *held) {
+    if (g_dtt_held_live_len == g_dtt_held_live_cap) {
+        g_dtt_held_live_cap = g_dtt_held_live_cap ? g_dtt_held_live_cap * 2u : 8u;
+        g_dtt_held_live = cetta_realloc(g_dtt_held_live,
+                                        sizeof(*g_dtt_held_live) * g_dtt_held_live_cap);
+    }
+    g_dtt_held_live[g_dtt_held_live_len++] = held;
+}
+
+static void dtt_held_leave(const DttHeld *held) {
+    for (uint32_t i = g_dtt_held_live_len; i-- > 0u;) {
+        if (g_dtt_held_live[i] != held) continue;
+        memmove(g_dtt_held_live + i, g_dtt_held_live + i + 1u,
+                sizeof(*g_dtt_held_live) * (g_dtt_held_live_len - i - 1u));
+        g_dtt_held_live_len--;
+        return;
+    }
+}
+
 static void dtt_held_init(Arena *a, DttHeld *held, const DttAtoms *vars) {
     uint32_t depth = ++g_dtt_scope;
     held->len = 0u;
@@ -626,6 +651,7 @@ static void dtt_held_init(Arena *a, DttHeld *held, const DttAtoms *vars) {
         held->symbols[held->len] = atom_symbol(a, name);
         held->len++;
     }
+    dtt_held_enter(held);
 }
 
 static void dtt_held_all(Arena *a, DttHeld *held, Atom *atom) {
@@ -636,6 +662,7 @@ static void dtt_held_all(Arena *a, DttHeld *held, Atom *atom) {
 }
 
 static void dtt_held_free(DttHeld *held) {
+    dtt_held_leave(held);
     free(held->vars);
     free(held->symbols);
     held->vars = held->symbols = NULL;
@@ -854,8 +881,11 @@ static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
 
 /* A held variable is open: evaluation may not decide anything about it. */
 static bool dtt_is_held_symbol(const Atom *atom) {
-    return atom->kind == ATOM_SYMBOL && atom_symbol_length(atom) > 5u &&
-        memcmp(atom_symbol_bytes(atom), "held:", 5u) == 0;
+    if (atom->kind != ATOM_SYMBOL) return false;
+    for (uint32_t i = 0u; i < g_dtt_held_live_len; i++)
+        for (uint32_t j = 0u; j < g_dtt_held_live[i]->len; j++)
+            if (atom_eq((Atom *)atom, g_dtt_held_live[i]->symbols[j])) return true;
+    return false;
 }
 
 /* ── Conversion with unknowns ──────────────────────────────────────────── */
@@ -881,26 +911,27 @@ typedef struct {
 /* How deeply arguments may nest while they are brought to normal form. */
 #define DTT_CONVERSION_DEPTH 2048u
 
-static bool dtt_conv_holds_unknown(Atom *atom) {
-    if (!atom) return false;
-    if (atom->kind == ATOM_SYMBOL) return dtt_is_held_symbol(atom);
-    if (atom->kind != ATOM_EXPR) return false;
-    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
-        if (dtt_conv_holds_unknown(atom->expr.elems[i])) return true;
-    return false;
-}
-
 static bool dtt_conv_is_stuck(DttConversion *c, Atom *atom) {
+    if (atom->kind != ATOM_SYMBOL) return false;
     for (uint32_t i = 0u; i < c->stuck_symbols.len; i++)
         if (atom_eq(c->stuck_symbols.items[i], atom)) return true;
     return false;
 }
 
-/* The unknown that stands for `computation`. */
+static bool dtt_conv_holds_unknown(DttConversion *c, Atom *atom) {
+    if (!atom) return false;
+    if (atom->kind == ATOM_SYMBOL)
+        return dtt_is_held_symbol(atom) || dtt_conv_is_stuck(c, atom);
+    if (atom->kind != ATOM_EXPR) return false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (dtt_conv_holds_unknown(c, atom->expr.elems[i])) return true;
+    return false;
+}
+
+/* A fresh unknown for this evaluation of `computation`: a computation may
+ * give a different value each time it runs, so the same unknown is the same
+ * value only for the same evaluation. */
 static Atom *dtt_conv_unknown(DttConversion *c, Atom *computation) {
-    for (uint32_t i = 0u; i < c->stuck.len; i++)
-        if (atom_eq(c->stuck.items[i], computation))
-            return c->stuck_symbols.items[i];
     char name[48];
     snprintf(name, sizeof name, "held:stuck:%u:%u", g_dtt_scope, c->stuck.len);
     Atom *symbol = atom_symbol(c->d->arena, name);
@@ -910,14 +941,6 @@ static Atom *dtt_conv_unknown(DttConversion *c, Atom *computation) {
         return computation;
     }
     return symbol;
-}
-
-/* The atom with each stuck computation written out again. */
-static Atom *dtt_conv_written(DttConversion *c, Atom *atom) {
-    for (uint32_t i = c->stuck.len; i-- > 0u;)
-        atom = dtt_replace_symbols(c->d->arena, atom, &c->stuck_symbols.items[i],
-                                   &c->stuck.items[i], 1u);
-    return atom;
 }
 
 /* The atom for every value of its unknowns, each of them a variable, or for
@@ -941,14 +964,13 @@ static Atom *dtt_conv_instance(DttConversion *c, Atom *atom, bool every_value,
         }
         return elems ? atom_expr(a, elems, atom->expr.len) : atom;
     }
-    if (!dtt_is_held_symbol(atom)) return atom;
     if (dtt_conv_is_stuck(c, atom)) {
         if (every_value) return atom_var_with_id(a, "unknown", fresh_var_id());
         char name[48];
         snprintf(name, sizeof name, "held:value:%u:%u", g_dtt_scope, c->values++);
         return atom_symbol(a, name);
     }
-    if (!every_value) return atom;
+    if (!every_value || !dtt_is_held_symbol(atom)) return atom;
     for (uint32_t i = 0u; i < held->len; i++)
         if (atom_eq(held->items[i], atom)) return vars->items[i];
     Atom *var = atom_var_with_id(a, "unknown", fresh_var_id());
@@ -979,13 +1001,13 @@ static CettaCount dtt_conv_applying(DttConversion *c, Atom *atom) {
 }
 
 /* Whether a comparison of `left` and `right` has one answer for every
- * value of their unknowns: they are written alike, and a computation gives
- * one value each time, or they differ for every value of them, each stuck
- * computation standing for any atom. */
+ * value of their unknowns: they are the same atom, a held variable being one
+ * atom and an unknown one evaluation, or they do not unify with each unknown
+ * open, each evaluation of a computation standing for any atom. */
 static bool dtt_conv_comparison_decided(DttConversion *c, Atom *left,
                                         Atom *right, bool *equal) {
     Arena *a = c->d->arena;
-    if (atom_eq(dtt_conv_written(c, left), dtt_conv_written(c, right))) {
+    if (atom_eq(left, right)) {
         *equal = true;
         return true;
     }
@@ -1021,24 +1043,29 @@ static bool dtt_conv_is_value_native(Atom *head) {
     return false;
 }
 
-/* Whether HE passes argument `index` of an application of `head` as
- * written: one of the head's function types asks for `Atom` there, or for a
- * meta-type the argument's kind meets. */
+/* A symbolic step can use an argument's evaluation rule only when the
+ * signatures of this arity agree on it. Applicability may still depend on
+ * the unknowns, so mixed demands leave the call as written. */
 static bool dtt_conv_as_written(DttConversion *c, Atom *head, Atom *arg,
                                 uint32_t index, uint32_t arity) {
     DttTypings types = {0};
     dtt_atom_types(c->d, head, &types, false);
-    bool written = false;
-    for (uint32_t i = 0u; i < types.len && !written; i++) {
+    bool written = false, evaluated = false;
+    for (uint32_t i = 0u; i < types.len && !(written && evaluated); i++) {
         Atom *type = types.items[i].type;
         if (!dtt_is_func(type) || type->expr.len != arity + 2u) continue;
         Atom *param = type->expr.elems[index + 1u];
         if (param->kind == ATOM_EXPR && param->expr.len == 3u &&
             atom_is_symbol_named(param->expr.elems[0], ":"))
             param = param->expr.elems[2];
-        written = dtt_is_meta_type(param) && dtt_check_meta_type(c->d->arena, arg, param);
+        bool holds = dtt_is_atom_type(param) ||
+            (!dtt_is_held_symbol(arg) && dtt_is_meta_type(param) &&
+             dtt_check_meta_type(c->d->arena, arg, param));
+        written |= holds;
+        evaluated |= !holds;
     }
     dtt_typings_free(&types);
+    if (written && evaluated) c->failed = true;
     return written;
 }
 
@@ -1053,9 +1080,12 @@ static Atom *dtt_conv_arguments(DttConversion *c, Atom *atom) {
     for (CettaExprIndex i = 0u; i < atom->expr.len && !c->failed; i++) {
         Atom *part = atom->expr.elems[i];
         Atom *next = part;
-        if (part->kind == ATOM_EXPR &&
-            (i == 0u || !dtt_conv_as_written(c, head, part, (uint32_t)i - 1u, arity)))
-            next = dtt_conv_normal(c, part);
+        if (part->kind == ATOM_EXPR || dtt_is_held_symbol(part)) {
+            bool written = i != 0u &&
+                dtt_conv_as_written(c, head, part, (uint32_t)i - 1u, arity);
+            if (c->failed) return atom;
+            if (!written) next = dtt_conv_normal(c, part);
+        }
         if (next != part && !elems) {
             elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
             if (!elems) { c->failed = true; return atom; }
@@ -1064,6 +1094,18 @@ static Atom *dtt_conv_arguments(DttConversion *c, Atom *atom) {
         if (elems) elems[i] = next;
     }
     return elems ? atom_expr(a, elems, atom->expr.len) : atom;
+}
+
+/* Whether the atom calls a native that conversion may not run. */
+static bool dtt_conv_mentions_forbidden(Atom *atom) {
+    if (atom->kind != ATOM_EXPR || atom->expr.len == 0u) return false;
+    Atom *head = atom->expr.elems[0];
+    if (dtt_conv_is_native(head) &&
+        !space_he_dtt_conversion_allows(atom_symbol_current_id(head)))
+        return true;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (dtt_conv_mentions_forbidden(atom->expr.elems[i])) return true;
+    return false;
 }
 
 /* A built-in operation on atoms with unknowns: its result, or NULL with
@@ -1093,20 +1135,27 @@ static Atom *dtt_conv_native(DttConversion *c, Atom *atom, Atom **next) {
         Atom *elems[] = {head, condition, atom->expr.elems[2], atom->expr.elems[3]};
         return dtt_conv_unknown(c, atom_expr(a, elems, 4u));
     }
-    if (!dtt_conv_is_value_native(head))
+    /* A native conversion may not run, such as an effect, ends it: running
+     * it later or dropping it would change what the type means. */
+    if (!space_he_dtt_conversion_allows(atom_symbol_current_id(head))) {
+        c->failed = true;
+        return atom;
+    }
+    if (!dtt_conv_is_value_native(head)) {
+        /* Its arguments are left as they are, so one HE would run that may
+         * not run in conversion ends it here too. */
+        if (dtt_conv_mentions_forbidden(atom)) {
+            c->failed = true;
+            return atom;
+        }
         return dtt_conv_unknown(c, atom);
+    }
     Atom *applied = dtt_conv_arguments(c, atom);
     if (c->failed) return atom;
-    bool equal = false;
-    if (dtt_conv_holds_unknown(applied) &&
-        !(atom_is_symbol_named(head, "==") && applied->expr.len == 3u &&
-          dtt_conv_comparison_decided(c, applied->expr.elems[1], applied->expr.elems[2], &equal)))
+    /* Eager operations need the values, including when both operands have
+     * the same syntax. Only if-equal above compares held syntax. */
+    if (dtt_conv_holds_unknown(c, applied))
         return dtt_conv_unknown(c, applied);
-    if (dtt_conv_holds_unknown(applied)) {
-        /* The answer HE's == gives two atoms that are, or are not, equal. */
-        Atom *same[] = {head, atom_true(a), equal ? atom_true(a) : atom_false(a)};
-        applied = atom_expr(a, same, 3u);
-    }
     *next = applied;
     return NULL;
 }
@@ -1115,7 +1164,7 @@ static Atom *dtt_conv_native(DttConversion *c, Atom *atom, Atom **next) {
  * `*next` the atom its evaluation goes on with. */
 static Atom *dtt_conv_step(DttConversion *c, Atom *atom, Atom **next) {
     *next = NULL;
-    if (!dtt_conv_holds_unknown(atom)) {
+    if (!dtt_conv_holds_unknown(c, atom)) {
         Atom *normal = NULL;
         if (space_session_type_normal_form &&
             space_session_type_normal_form(c->d->space, c->d->arena, atom, &normal) && normal)
@@ -1127,11 +1176,12 @@ static Atom *dtt_conv_step(DttConversion *c, Atom *atom, Atom **next) {
     if (dtt_conv_is_native(head)) return dtt_conv_native(c, atom, next);
     Atom *applied = dtt_conv_arguments(c, atom);
     if (c->failed) return atom;
-    if (!dtt_conv_holds_unknown(applied) || !dtt_is_reducible(applied)) {
+    if (!dtt_conv_holds_unknown(c, applied) || !dtt_is_reducible(applied)) {
         *next = applied;
         return NULL;
     }
-    if (dtt_is_held_symbol(applied->expr.elems[0]))
+    if (dtt_conv_holds_unknown(c, applied->expr.elems[0]) &&
+        applied->expr.elems[0]->kind == ATOM_SYMBOL)
         return dtt_conv_unknown(c, applied);
     CettaCount each = dtt_conv_applying(c, dtt_conv_frozen(c, applied));
     if (dtt_conv_applying(c, dtt_conv_opened(c, applied)) > each)
@@ -1173,6 +1223,31 @@ static Atom *dtt_conv_normal(DttConversion *c, Atom *atom) {
         result = next;
     }
     c->depth--;
+    /* An index names syntax. Each demand for its value can evaluate that
+     * syntax independently once the index has been instantiated. */
+    if (!c->failed && dtt_is_held_symbol(result))
+        return dtt_conv_unknown(c, result);
+    return result;
+}
+
+/* Stop at two occurrences. Restoration needs exactly one. */
+static unsigned dtt_conv_occurrences(Atom *atom, Atom *symbol) {
+    if (atom->kind != ATOM_EXPR) return atom_eq(atom, symbol) ? 1u : 0u;
+    unsigned count = 0u;
+    for (CettaExprIndex i = 0u; i < atom->expr.len && count < 2u; i++)
+        count += dtt_conv_occurrences(atom->expr.elems[i], symbol);
+    return count < 2u ? count : 2u;
+}
+
+/* A later suspension can contain an earlier one. Restore them in reverse
+ * order and check the identity of each evaluation before writing it out. */
+static Atom *dtt_conv_restore(DttConversion *c, Atom *result) {
+    for (uint32_t i = c->stuck.len; i-- > 0u;) {
+        if (dtt_conv_occurrences(result, c->stuck_symbols.items[i]) != 1u)
+            return NULL;
+        result = dtt_replace_symbols(c->d->arena, result, &c->stuck_symbols.items[i],
+                                     &c->stuck.items[i], 1u);
+    }
     return result;
 }
 
@@ -1182,17 +1257,17 @@ static Atom *dtt_conv_normal(DttConversion *c, Atom *atom) {
 static Atom *dtt_conv_whole(Dtt *d, Atom *type) {
     /* he and extended evaluate only the parts of a type without variables;
      * the steps that hold for every value of them are he-dtt's. */
+    DttConversion none = {.d = d};
     if (!space_he_dtt_active() &&
-        (atom_has_vars(type) || dtt_conv_holds_unknown(type)))
+        (atom_has_vars(type) || dtt_conv_holds_unknown(&none, type)))
         return NULL;
     DttHeld held;
     dtt_held_all(d->arena, &held, type);
     DttConversion c = {.d = d, .fuel = DTT_CONVERSION_STEPS};
     Atom *normal = dtt_conv_normal(&c, dtt_hold(d->arena, &held, type));
-    if (!c.failed && normal && !atom_is_empty(normal) && !atom_is_error(normal))
-        normal = dtt_release(d->arena, &held, dtt_conv_written(&c, normal));
-    else
-        normal = NULL;
+    normal = !c.failed && normal && !atom_is_empty(normal) && !atom_is_error(normal)
+        ? dtt_conv_restore(&c, normal) : NULL;
+    if (normal) normal = dtt_release(d->arena, &held, normal);
     dtt_atoms_free(&c.stuck_symbols);
     dtt_atoms_free(&c.stuck);
     dtt_held_free(&held);

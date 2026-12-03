@@ -20,7 +20,12 @@ Unversioned language names retain their existing defaults.
                  variables held: a step may not decide anything about a
                  held variable, so an equation applies only if it applies
                  for every value of it, and (plus (S $n) Z) becomes
-                 (S (plus $n Z)) while (plus $n Z) stays. Whether a call is
+                 (S (plus $n Z)) while (plus $n Z) stays. Each demand for
+                 a held index's value is a separate suspended evaluation.
+                 Each suspension survives exactly once. Atom parameters
+                 hold syntax, which if-equal can compare. A symbolic call
+                 stays as written when its signatures disagree on whether
+                 an argument is held. Whether a call is
                  well typed, and how, does not depend on where each
                  argument stands: a typing that a parameter rejects while a
                  part of it conversion could reduce is still open is checked
