@@ -887,7 +887,11 @@ CFLAGS = -O3 -Wall -Werror -std=c11 -pthread $(OPTIMIZE_CFLAGS)
 DEPFLAGS = -MMD -MP
 # Libraries a binary does not use are not recorded as its dependencies, with
 # either compiler (some distributions' gcc passes this by default).
-LDFLAGS = -Wl,--as-needed $(BRIDGE_LDFLAGS) -ldl -lm -pthread $(GMP_LDFLAGS) $(LIB_PROLOG_LDFLAGS) $(LIB_PROLOG_RPATH) $(HTTP_LDFLAGS) $(SIWC_LDFLAGS) $(DURABLE_LDFLAGS) $(CHROMA_LDFLAGS) $(ZLIB_LDFLAGS) $(PY_LDFLAGS) $(PY_RPATH)
+# libc is the first library: on ELF the executable's NEEDED order is the
+# symbol search order when binding at startup, and most lookups of every
+# loaded object end in libc.  Only libm also defines libc symbols, with
+# the same implementations.
+LDFLAGS = -Wl,--as-needed -lc $(BRIDGE_LDFLAGS) -ldl -lm -pthread $(GMP_LDFLAGS) $(LIB_PROLOG_LDFLAGS) $(LIB_PROLOG_RPATH) $(HTTP_LDFLAGS) $(SIWC_LDFLAGS) $(DURABLE_LDFLAGS) $(CHROMA_LDFLAGS) $(PY_LDFLAGS) $(PY_RPATH) $(ZLIB_LDFLAGS)
 # Where the toolchain packs relative relocations into a bitmap (DT_RELR),
 # the loader reads a few kilobytes at start in place of an entry for every
 # pointer the binary's data holds.
