@@ -22,6 +22,10 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
+#if __has_include(<sys/xattr.h>)
+#include <sys/xattr.h>
+#define CETTA_FS_HAS_XATTR 1
+#endif
 #endif
 
 typedef struct {
@@ -35,8 +39,14 @@ typedef struct {
 
 static const char *file_kind = "file-reader";
 static const char *writer_kind = "file-writer";
+static const char *read_write_kind = "file-read-write";
 static const char *directory_kind = "directory-reader";
 static const char *walk_kind = "directory-walker";
+
+static inline int cursor_fd(const FsCursor *cursor) {
+    if (!cursor) return -1;
+    return cursor->directory ? dirfd(cursor->directory) : cursor->fd;
+}
 
 typedef struct FsWalkDirectory {
     struct FsWalkDirectory *parent;
@@ -213,21 +223,26 @@ static Atom *landlock_apply(Arena *arena, Atom *mask, Atom *paths) {
 #endif
 }
 
-static Atom *open_cursor(CettaLibraryContext *ctx, Arena *arena, const char *path,
-                          const char *kind, int flags, mode_t mode,
-                          bool reject_directory) {
+static char *joined_path(const char *parent, const char *name);
+
+static Atom *open_cursor_at(CettaLibraryContext *ctx, Arena *arena,
+                            int dirfd, const char *base_path, const char *name,
+                            const char *kind, const char *operation,
+                            int flags, mode_t mode, bool reject_directory) {
     bool directory = kind == directory_kind;
-    const char *operation = directory ? "open-directory" :
-        kind == writer_kind ? "open-write" : "open-read";
     FsCursor *cursor = calloc(1u, sizeof(*cursor));
-    if (!cursor) return os_failed(arena, operation, path, ENOMEM, 0u, true);
+    if (!cursor) return os_failed(arena, operation, name, ENOMEM, 0u, true);
     cursor->fd = -1;
-    cursor->path = strdup(path);
+    if (dirfd != AT_FDCWD && base_path && base_path[0] != '\0' && name[0] != '/')
+        cursor->path = joined_path(base_path, name);
+    else
+        cursor->path = strdup(name);
     if (!cursor->path) {
+        int code = errno ? errno : ENOMEM;
         release_cursor(cursor);
-        return os_failed(arena, operation, path, ENOMEM, 0u, true);
+        return os_failed(arena, operation, name, code, 0u, true);
     }
-    cursor->fd = open_owned(path, flags, mode);
+    cursor->fd = open_owned_at(dirfd, name, flags, mode);
     if (cursor->fd < 0) goto refused;
     if (reject_directory) {
         struct stat info;
@@ -250,8 +265,18 @@ static Atom *open_cursor(CettaLibraryContext *ctx, Arena *arena, const char *pat
 refused: {
     int code = errno;
     release_cursor(cursor);
-    return os_failed(arena, operation, path, code, 0u, true);
+    if (code == EINTR && eval_native_interrupted()) return NULL;
+    return os_failed(arena, operation, name, code, 0u, true);
 }
+}
+
+static Atom *open_cursor(CettaLibraryContext *ctx, Arena *arena, const char *path,
+                          const char *kind, int flags, mode_t mode,
+                          bool reject_directory) {
+    const char *operation = kind == directory_kind ? "open-directory" :
+        kind == writer_kind ? "open-write" : "open-read";
+    return open_cursor_at(ctx, arena, AT_FDCWD, NULL, path, kind, operation,
+                          flags, mode, reject_directory);
 }
 
 static const char *mode_kind(mode_t mode) {
@@ -699,7 +724,7 @@ static Atom *seek_cursor(Arena *arena, FsCursor *cursor, const char *kind,
     if ((uintmax_t)pos > (uint64_t)INT64_MAX)
         return os_failed(arena, "seek", cursor->path, EOVERFLOW,
                          cursor->observed, false);
-    if (kind == file_kind)
+    if (kind == file_kind || kind == read_write_kind)
         cursor->observed = (uint64_t)pos;
     return atom_expr2(arena, atom_symbol(arena, "fs:offset"),
                       atom_int(arena, (int64_t)pos));
@@ -2336,9 +2361,9 @@ static Atom *fs_make_directory_op(Arena *arena, Atom **args, uint32_t nargs) {
     return atom_unit(arena);
 }
 
-/* Read-only descriptor observation for live file-writer or file-reader owners:
- * preferred I/O block size from fstat(2) and terminal status from isatty(3).
- * Never mutates the descriptor offset or cursor progress. */
+/* Read-only descriptor observation for live file-writer, file-reader, or
+ * file-read-write owners: preferred I/O block size from fstat(2) and terminal
+ * status from isatty(3). Never mutates the descriptor offset or progress. */
 static Atom *fs_stream_info_op(CettaLibraryContext *ctx, Arena *arena,
                                Atom **args, uint32_t nargs) {
     if (nargs != 1u || !args[0])
@@ -2351,6 +2376,8 @@ static Atom *fs_stream_info_op(CettaLibraryContext *ctx, Arena *arena,
         kind = writer_kind;
     else if (cetta_native_handle_arg(handle, file_kind, &id))
         kind = file_kind;
+    else if (cetta_native_handle_arg(handle, read_write_kind, &id))
+        kind = read_write_kind;
     else
         return failed(arena, "fs:invalid-handle", "stream-info", "", 0, 0u, false,
                       "expected a live file reader or writer owner");
@@ -2368,6 +2395,460 @@ static Atom *fs_stream_info_op(CettaLibraryContext *ctx, Arena *arena,
     return atom_expr3(arena, atom_symbol(arena, "fs:stream-observed"),
                       atom_int(arena, (int64_t)info.st_blksize),
                       tty ? atom_true(arena) : atom_false(arena));
+}
+
+/* ── Descriptor-relative (*at), descriptor stat/truncate/fchown, and xattr ── */
+
+static bool fs_resolve_dir_owner(CettaLibraryContext *ctx, Atom *arg,
+                                 int *dfd_out, const char **base_path_out) {
+    arg = atom_prime_held_payload(arg);
+    if (!arg) return false;
+    if (atom_is_symbol(arg, "cwd")) {
+        *dfd_out = AT_FDCWD;
+        *base_path_out = NULL;
+        return true;
+    }
+    uint64_t id = 0u;
+    if (!cetta_native_handle_arg(arg, directory_kind, &id))
+        return false;
+    FsCursor *cursor = cetta_native_handle_get(ctx, directory_kind, id);
+    if (!cursor || !cursor->directory)
+        return false;
+    int dfd = dirfd(cursor->directory);
+    if (dfd < 0) return false;
+    *dfd_out = dfd;
+    *base_path_out = cursor->path;
+    return true;
+}
+
+static bool fs_resolve_fd_cursor(CettaLibraryContext *ctx, Atom *arg,
+                                 bool allow_dir, bool require_writable,
+                                 FsCursor **cursor_out) {
+    arg = atom_prime_held_payload(arg);
+    if (!arg) return false;
+    uint64_t id = 0u;
+    const char *kind = NULL;
+    if (cetta_native_handle_arg(arg, read_write_kind, &id))
+        kind = read_write_kind;
+    else if (cetta_native_handle_arg(arg, writer_kind, &id))
+        kind = writer_kind;
+    else if (!require_writable && cetta_native_handle_arg(arg, file_kind, &id))
+        kind = file_kind;
+    else if (!require_writable && allow_dir && cetta_native_handle_arg(arg, directory_kind, &id))
+        kind = directory_kind;
+    else
+        return false;
+    FsCursor *cursor = cetta_native_handle_get(ctx, kind, id);
+    if (!cursor || cursor_fd(cursor) < 0)
+        return false;
+    *cursor_out = cursor;
+    return true;
+}
+
+static bool fs_dir_open_flags(Atom *list, int *flags_out) {
+    list = atom_prime_held_payload(list);
+    if (!list || list->kind != ATOM_EXPR) return false;
+    int flags = O_RDONLY | O_DIRECTORY;
+    for (CettaExprLen i = 0u; i < list->expr.len; ++i) {
+        Atom *flag = atom_prime_held_payload(list->expr.elems[i]);
+        if (!flag || flag->kind != ATOM_GROUNDED || flag->ground.gkind != GV_STRING)
+            return false;
+        if (atom_string_equals_cstr(flag, "no-follow")) flags |= O_NOFOLLOW;
+        else return false;
+    }
+    *flags_out = flags;
+    return true;
+}
+
+static bool fs_open_at_flags(Atom *list, int *flags_out) {
+    list = atom_prime_held_payload(list);
+    if (!list || list->kind != ATOM_EXPR) return false;
+    int flags = 0;
+    for (CettaExprLen i = 0u; i < list->expr.len; ++i) {
+        Atom *flag = atom_prime_held_payload(list->expr.elems[i]);
+        if (!flag || flag->kind != ATOM_GROUNDED || flag->ground.gkind != GV_STRING)
+            return false;
+        if (atom_string_equals_cstr(flag, "append")) flags |= O_APPEND;
+        else if (atom_string_equals_cstr(flag, "create")) flags |= O_CREAT;
+        else if (atom_string_equals_cstr(flag, "truncate")) flags |= O_TRUNC;
+        else if (atom_string_equals_cstr(flag, "exclusive")) flags |= O_EXCL;
+        else if (atom_string_equals_cstr(flag, "no-follow")) flags |= O_NOFOLLOW;
+        else if (atom_string_equals_cstr(flag, "non-block")) flags |= O_NONBLOCK;
+        else return false;
+    }
+    *flags_out = flags;
+    return true;
+}
+
+static Atom *fs_stat_observed_value(Arena *arena, const struct stat *info,
+                                    const char *operation, const char *path,
+                                    uint64_t observed, bool position_known) {
+    if (info->st_size < 0 || (uintmax_t)info->st_size > (uint64_t)INT64_MAX ||
+        (uintmax_t)info->st_mode > (uint64_t)INT64_MAX ||
+        (uintmax_t)info->st_nlink > (uint64_t)INT64_MAX ||
+        (uintmax_t)info->st_uid > (uint64_t)INT64_MAX ||
+        (uintmax_t)info->st_gid > (uint64_t)INT64_MAX)
+        return os_failed(arena, operation, path, EOVERFLOW, observed, position_known);
+    char device[3u * sizeof(uintmax_t) + 1u], inode[sizeof(device)];
+    snprintf(device, sizeof(device), "%ju", (uintmax_t)info->st_dev);
+    snprintf(inode, sizeof(inode), "%ju", (uintmax_t)info->st_ino);
+    Atom *identity = atom_expr3(arena, atom_symbol(arena, "fs:identity"),
+        atom_string(arena, device), atom_string(arena, inode));
+    return atom_expr(arena, (Atom *[]){
+        atom_symbol(arena, "fs:stat-observed"),
+        atom_symbol(arena, mode_kind(info->st_mode)),
+        atom_int(arena, (int64_t)info->st_mode),
+        atom_int(arena, (int64_t)info->st_size),
+        identity,
+        atom_int(arena, (int64_t)info->st_nlink),
+        atom_int(arena, (int64_t)info->st_uid),
+        atom_int(arena, (int64_t)info->st_gid)
+    }, 8u);
+}
+
+static Atom *fs_open_directory_at_op(CettaLibraryContext *ctx, Arena *arena,
+                                     Atom **args, uint32_t nargs) {
+    if (nargs != 3u || !args[0] || !args[1] || !args[2])
+        return failed(arena, "fs:invalid-argument", "open-directory-at", "", 0, 0u, true,
+                      "expected (fs:open-directory-at owner name flags)");
+    int dfd = AT_FDCWD;
+    const char *base_path = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &dfd, &base_path))
+        return failed(arena, "fs:invalid-handle", "open-directory-at", "", 0, 0u, false,
+                      "expected cwd or a live directory-reader owner");
+    const char *name = path_arg(atom_prime_held_payload(args[1]));
+    int flags = 0;
+    if (!name || !fs_dir_open_flags(args[2], &flags))
+        return failed(arena, "fs:invalid-argument", "open-directory-at", name ? name : "",
+                      0, 0u, true, "expected a NUL-free path and directory flag list (no-follow)");
+    return open_cursor_at(ctx, arena, dfd, base_path, name, directory_kind,
+                          "open-directory-at", flags, 0, false);
+}
+
+static Atom *fs_make_directory_at_op(CettaLibraryContext *ctx, Arena *arena,
+                                     Atom **args, uint32_t nargs) {
+    if (nargs != 3u || !args[0] || !args[1] || !args[2])
+        return failed(arena, "fs:invalid-argument", "make-directory-at", "", 0, 0u, true,
+                      "expected (fs:make-directory-at owner name mode)");
+    int dfd = AT_FDCWD;
+    const char *base_path = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &dfd, &base_path))
+        return failed(arena, "fs:invalid-handle", "make-directory-at", "", 0, 0u, false,
+                      "expected cwd or a live directory-reader owner");
+    const char *name = path_arg(atom_prime_held_payload(args[1]));
+    mode_t mode = 0;
+    if (!name || !mode_arg(atom_prime_held_payload(args[2]), &mode))
+        return failed(arena, "fs:invalid-argument", "make-directory-at", name ? name : "",
+                      0, 0u, true, "expected a NUL-free path and mode integer 0..07777");
+    int status;
+    do status = mkdirat(dfd, name, mode);
+    while (status < 0 && errno == EINTR && !eval_native_interrupted());
+    if (status < 0) {
+        if (errno == EINTR && eval_native_interrupted()) return NULL;
+        return os_failed(arena, "make-directory-at", name, errno, 0u, true);
+    }
+    return atom_unit(arena);
+}
+
+static Atom *fs_open_at_op(CettaLibraryContext *ctx, Arena *arena,
+                           Atom **args, uint32_t nargs) {
+    if (nargs != 5u || !args[0] || !args[1] || !args[2] || !args[3] || !args[4])
+        return failed(arena, "fs:invalid-argument", "open-at", "", 0, 0u, true,
+                      "expected (fs:open-at owner name read|write|read-write flags mode)");
+    int dfd = AT_FDCWD;
+    const char *base_path = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &dfd, &base_path))
+        return failed(arena, "fs:invalid-handle", "open-at", "", 0, 0u, false,
+                      "expected cwd or a live directory-reader owner");
+    const char *name = path_arg(atom_prime_held_payload(args[1]));
+    Atom *access_atom = atom_prime_held_payload(args[2]);
+    int access_flag = 0;
+    const char *kind = NULL;
+    if (atom_is_symbol(access_atom, "read")) {
+        access_flag = O_RDONLY;
+        kind = file_kind;
+    } else if (atom_is_symbol(access_atom, "write")) {
+        access_flag = O_WRONLY;
+        kind = writer_kind;
+    } else if (atom_is_symbol(access_atom, "read-write")) {
+        access_flag = O_RDWR;
+        kind = read_write_kind;
+    }
+    int extra_flags = 0;
+    mode_t mode = 0;
+    if (!name || !kind || !fs_open_at_flags(args[3], &extra_flags) ||
+        !mode_arg(atom_prime_held_payload(args[4]), &mode))
+        return failed(arena, "fs:invalid-argument", "open-at", name ? name : "",
+                      0, 0u, true,
+                      "expected a NUL-free path, read|write|read-write, flag list, and mode 0..07777");
+    return open_cursor_at(ctx, arena, dfd, base_path, name, kind, "open-at",
+                          access_flag | extra_flags, mode, false);
+}
+
+static Atom *fs_fd_stat_op(CettaLibraryContext *ctx, Arena *arena,
+                           Atom **args, uint32_t nargs) {
+    if (nargs != 1u || !args[0])
+        return failed(arena, "fs:invalid-argument", "fd-stat", "", 0, 0u, true,
+                      "expected (fs:fd-stat owner)");
+    FsCursor *cursor = NULL;
+    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+        return failed(arena, "fs:invalid-handle", "fd-stat", "", 0, 0u, false,
+                      "expected a live file or directory owner");
+    struct stat info;
+    if (fstat(cursor_fd(cursor), &info) < 0)
+        return os_failed(arena, "fd-stat", cursor->path, errno, cursor->observed, !cursor->fault);
+    return fs_stat_observed_value(arena, &info, "fd-stat", cursor->path,
+                                  cursor->observed, !cursor->fault);
+}
+
+static Atom *fs_stat_at_op(CettaLibraryContext *ctx, Arena *arena,
+                           Atom **args, uint32_t nargs) {
+    if (nargs != 3u || !args[0] || !args[1] || !args[2])
+        return failed(arena, "fs:invalid-argument", "stat-at", "", 0, 0u, true,
+                      "expected (fs:stat-at owner name follow|no-follow)");
+    int dfd = AT_FDCWD;
+    const char *base_path = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &dfd, &base_path))
+        return failed(arena, "fs:invalid-handle", "stat-at", "", 0, 0u, false,
+                      "expected cwd or a live directory-reader owner");
+    const char *name = path_arg(atom_prime_held_payload(args[1]));
+    Atom *pol = atom_prime_held_payload(args[2]);
+    bool follow = atom_is_symbol(pol, "follow");
+    bool no_follow = atom_is_symbol(pol, "no-follow");
+    if (!name || (!follow && !no_follow))
+        return failed(arena, "fs:invalid-argument", "stat-at", name ? name : "",
+                      0, 0u, true, "expected a NUL-free path and follow or no-follow policy");
+    struct stat info;
+    if (fstatat(dfd, name, &info, follow ? 0 : AT_SYMLINK_NOFOLLOW) < 0)
+        return os_failed(arena, "stat-at", name, errno, 0u, true);
+    return fs_stat_observed_value(arena, &info, "stat-at", name, 0u, true);
+}
+
+static Atom *fs_rename_at_op(CettaLibraryContext *ctx, Arena *arena,
+                             Atom **args, uint32_t nargs) {
+    if (nargs != 4u || !args[0] || !args[1] || !args[2] || !args[3])
+        return failed(arena, "fs:invalid-argument", "rename-at", "", 0, 0u, true,
+                      "expected (fs:rename-at src-owner src-name dst-owner dst-name)");
+    int src_dfd = AT_FDCWD, dst_dfd = AT_FDCWD;
+    const char *src_base = NULL, *dst_base = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &src_dfd, &src_base) ||
+        !fs_resolve_dir_owner(ctx, args[2], &dst_dfd, &dst_base))
+        return failed(arena, "fs:invalid-handle", "rename-at", "", 0, 0u, false,
+                      "expected cwd or live directory-reader owners");
+    const char *src_name = path_arg(atom_prime_held_payload(args[1]));
+    const char *dst_name = path_arg(atom_prime_held_payload(args[3]));
+    if (!src_name || !dst_name)
+        return failed(arena, "fs:invalid-argument", "rename-at", src_name ? src_name : "",
+                      0, 0u, true, "expected NUL-free source and destination paths");
+    if (renameat(src_dfd, src_name, dst_dfd, dst_name) < 0)
+        return os_failed(arena, "rename-at", src_name, errno, 0u, true);
+    return atom_unit(arena);
+}
+
+static Atom *fs_remove_at_op(CettaLibraryContext *ctx, Arena *arena,
+                             Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "remove-at", "", 0, 0u, true,
+                      "expected (fs:remove-at owner name)");
+    int dfd = AT_FDCWD;
+    const char *base_path = NULL;
+    if (!fs_resolve_dir_owner(ctx, args[0], &dfd, &base_path))
+        return failed(arena, "fs:invalid-handle", "remove-at", "", 0, 0u, false,
+                      "expected cwd or a live directory-reader owner");
+    const char *name = path_arg(atom_prime_held_payload(args[1]));
+    if (!name)
+        return failed(arena, "fs:invalid-argument", "remove-at", "", 0, 0u, true,
+                      "expected a NUL-free path");
+    if (unlinkat(dfd, name, 0) < 0)
+        return os_failed(arena, "remove-at", name, errno, 0u, true);
+    return atom_unit(arena);
+}
+
+static Atom *fs_truncate_op(CettaLibraryContext *ctx, Arena *arena,
+                            Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "truncate", "", 0, 0u, true,
+                      "expected (fs:truncate owner length)");
+    FsCursor *cursor = NULL;
+    if (!fs_resolve_fd_cursor(ctx, args[0], false, true, &cursor))
+        return failed(arena, "fs:invalid-handle", "truncate", "", 0, 0u, false,
+                      "expected a live writable file owner");
+    Atom *len_atom = atom_prime_held_payload(args[1]);
+    if (!len_atom || len_atom->kind != ATOM_GROUNDED)
+        return failed(arena, "fs:invalid-argument", "truncate", cursor->path, 0,
+                      cursor->observed, !cursor->fault, "expected a nonnegative integer length");
+    if (len_atom->ground.gkind == GV_BIGINT)
+        return os_failed(arena, "truncate", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+    if (len_atom->ground.gkind != GV_INT || len_atom->ground.ival < 0)
+        return failed(arena, "fs:invalid-argument", "truncate", cursor->path, 0,
+                      cursor->observed, !cursor->fault, "expected a nonnegative integer length");
+    int64_t len = len_atom->ground.ival;
+    if ((int64_t)(off_t)len != len)
+        return os_failed(arena, "truncate", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+    int status;
+    do status = ftruncate(cursor->fd, (off_t)len);
+    while (status < 0 && errno == EINTR && !eval_native_interrupted());
+    if (status < 0) {
+        if (errno == EINTR && eval_native_interrupted()) return NULL;
+        return os_failed(arena, "truncate", cursor->path, errno, cursor->observed, !cursor->fault);
+    }
+    return atom_symbol(arena, "fs:truncated");
+}
+
+static bool fs_id_arg(Atom *atom, uint32_t *id_out, bool *overflow_out) {
+    *overflow_out = false;
+    atom = atom_prime_held_payload(atom);
+    if (!atom || atom->kind != ATOM_GROUNDED) return false;
+    if (atom->ground.gkind == GV_BIGINT) {
+        *overflow_out = true;
+        return false;
+    }
+    if (atom->ground.gkind != GV_INT) return false;
+    int64_t v = atom->ground.ival;
+    if (v == -1) {
+        *id_out = (uint32_t)-1;
+        return true;
+    }
+    if (v < -1 || v > (int64_t)UINT32_MAX) {
+        *overflow_out = true;
+        return false;
+    }
+    *id_out = (uint32_t)v;
+    return true;
+}
+
+static Atom *fs_set_owner_op(CettaLibraryContext *ctx, Arena *arena,
+                             Atom **args, uint32_t nargs) {
+    if (nargs != 3u || !args[0] || !args[1] || !args[2])
+        return failed(arena, "fs:invalid-argument", "set-owner", "", 0, 0u, true,
+                      "expected (fs:set-owner owner uid gid)");
+    FsCursor *cursor = NULL;
+    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+        return failed(arena, "fs:invalid-handle", "set-owner", "", 0, 0u, false,
+                      "expected a live file or directory owner");
+    uint32_t uid = 0u, gid = 0u;
+    bool uid_ov = false, gid_ov = false;
+    bool uid_ok = fs_id_arg(args[1], &uid, &uid_ov);
+    bool gid_ok = fs_id_arg(args[2], &gid, &gid_ov);
+    if (uid_ov || gid_ov)
+        return os_failed(arena, "set-owner", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+    if (!uid_ok || !gid_ok)
+        return failed(arena, "fs:invalid-argument", "set-owner", cursor->path, 0,
+                      cursor->observed, !cursor->fault, "expected integer uid and gid (or -1)");
+    int status;
+    do status = fchown(cursor_fd(cursor), (uid_t)uid, (gid_t)gid);
+    while (status < 0 && errno == EINTR && !eval_native_interrupted());
+    if (status < 0) {
+        if (errno == EINTR && eval_native_interrupted()) return NULL;
+        return os_failed(arena, "set-owner", cursor->path, errno, cursor->observed, !cursor->fault);
+    }
+    return atom_symbol(arena, "fs:owner-set");
+}
+
+static Atom *fs_fd_getxattr_op(CettaLibraryContext *ctx, Arena *arena,
+                               Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "fd-getxattr", "", 0, 0u, true,
+                      "expected (fs:fd-getxattr owner attribute-name)");
+    FsCursor *cursor = NULL;
+    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+        return failed(arena, "fs:invalid-handle", "fd-getxattr", "", 0, 0u, false,
+                      "expected a live file or directory owner");
+    const char *attr = path_arg(atom_prime_held_payload(args[1]));
+    if (!attr)
+        return failed(arena, "fs:invalid-argument", "fd-getxattr", cursor->path, 0,
+                      cursor->observed, !cursor->fault, "expected a NUL-free attribute name");
+#ifdef CETTA_FS_HAS_XATTR
+    int fd = cursor_fd(cursor);
+    for (unsigned attempt = 0u; attempt < 8u; ++attempt) {
+        ssize_t needed = fgetxattr(fd, attr, NULL, 0u);
+        if (needed < 0)
+            return os_failed(arena, "fd-getxattr", cursor->path, errno, cursor->observed, !cursor->fault);
+        if (needed == 0)
+            return atom_expr2(arena, atom_symbol(arena, "fs:xattr-value"), atom_string_n(arena, "", 0u));
+        if ((size_t)needed > (size_t)CETTA_STRING_BYTES_MAX)
+            return os_failed(arena, "fd-getxattr", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+        char *buf = malloc((size_t)needed);
+        if (!buf)
+            return os_failed(arena, "fd-getxattr", cursor->path, ENOMEM, cursor->observed, !cursor->fault);
+        ssize_t got = fgetxattr(fd, attr, buf, (size_t)needed);
+        if (got < 0) {
+            int code = errno;
+            free(buf);
+            if (code == ERANGE) continue;
+            return os_failed(arena, "fd-getxattr", cursor->path, code, cursor->observed, !cursor->fault);
+        }
+        Atom *res = atom_expr2(arena, atom_symbol(arena, "fs:xattr-value"),
+                               atom_string_n(arena, buf, (size_t)got));
+        free(buf);
+        return res;
+    }
+    return os_failed(arena, "fd-getxattr", cursor->path, ERANGE, cursor->observed, !cursor->fault);
+#else
+    (void)attr;
+    return os_failed(arena, "fd-getxattr", cursor->path, ENOTSUP, cursor->observed, !cursor->fault);
+#endif
+}
+
+static Atom *fs_fd_setxattr_op(CettaLibraryContext *ctx, Arena *arena,
+                               Atom **args, uint32_t nargs) {
+    if (nargs != 3u || !args[0] || !args[1] || !args[2])
+        return failed(arena, "fs:invalid-argument", "fd-setxattr", "", 0, 0u, true,
+                      "expected (fs:fd-setxattr owner attribute-name value)");
+    FsCursor *cursor = NULL;
+    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+        return failed(arena, "fs:invalid-handle", "fd-setxattr", "", 0, 0u, false,
+                      "expected a live file or directory owner");
+    const char *attr = path_arg(atom_prime_held_payload(args[1]));
+    if (!attr)
+        return failed(arena, "fs:invalid-argument", "fd-setxattr", cursor->path, 0,
+                      cursor->observed, !cursor->fault, "expected a NUL-free attribute name");
+    const char *val = NULL;
+    size_t val_len = 0u;
+    uint8_t *owned_val = NULL;
+    int berr = 0;
+    if (!fs_glob_bytes_arg(args[2], &val, &val_len, &owned_val, &berr)) {
+        if (berr)
+            return os_failed(arena, "fd-setxattr", cursor->path, berr, cursor->observed, !cursor->fault);
+        return failed(arena, "fs:invalid-argument", "fd-setxattr", cursor->path, 0,
+                      cursor->observed, !cursor->fault,
+                      "expected a raw byte string or dense rank-1 U8 byte tensor value");
+    }
+#ifdef CETTA_FS_HAS_XATTR
+    int status = fsetxattr(cursor_fd(cursor), attr, val ? val : "", val_len, 0);
+    int code = errno;
+    free(owned_val);
+    if (status < 0)
+        return os_failed(arena, "fd-setxattr", cursor->path, code, cursor->observed, !cursor->fault);
+    return atom_symbol(arena, "fs:xattr-set");
+#else
+    free(owned_val);
+    (void)attr;
+    return os_failed(arena, "fd-setxattr", cursor->path, ENOTSUP, cursor->observed, !cursor->fault);
+#endif
+}
+
+static Atom *fs_fd_removexattr_op(CettaLibraryContext *ctx, Arena *arena,
+                                  Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "fd-removexattr", "", 0, 0u, true,
+                      "expected (fs:fd-removexattr owner attribute-name)");
+    FsCursor *cursor = NULL;
+    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+        return failed(arena, "fs:invalid-handle", "fd-removexattr", "", 0, 0u, false,
+                      "expected a live file or directory owner");
+    const char *attr = path_arg(atom_prime_held_payload(args[1]));
+    if (!attr)
+        return failed(arena, "fs:invalid-argument", "fd-removexattr", cursor->path, 0,
+                      cursor->observed, !cursor->fault, "expected a NUL-free attribute name");
+#ifdef CETTA_FS_HAS_XATTR
+    if (fremovexattr(cursor_fd(cursor), attr) < 0)
+        return os_failed(arena, "fd-removexattr", cursor->path, errno, cursor->observed, !cursor->fault);
+    return atom_symbol(arena, "fs:xattr-removed");
+#else
+    (void)attr;
+    return os_failed(arena, "fd-removexattr", cursor->path, ENOTSUP, cursor->observed, !cursor->fault);
+#endif
 }
 
 bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
@@ -2404,8 +2885,23 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         bool os_decode_op = atom_is_symbol(head, "__cetta_lib_fs_os_decode");
         bool make_dir_op = atom_is_symbol(head, "__cetta_lib_fs_make_directory");
         bool stream_info_op = atom_is_symbol(head, "__cetta_lib_fs_stream_info");
+        bool open_dir_at_op = atom_is_symbol(head, "__cetta_lib_fs_open_directory_at");
+        bool make_dir_at_op = atom_is_symbol(head, "__cetta_lib_fs_make_directory_at");
+        bool open_at_op = atom_is_symbol(head, "__cetta_lib_fs_open_at");
+        bool fd_stat_op = atom_is_symbol(head, "__cetta_lib_fs_fd_stat");
+        bool stat_at_op = atom_is_symbol(head, "__cetta_lib_fs_stat_at");
+        bool rename_at_op = atom_is_symbol(head, "__cetta_lib_fs_rename_at");
+        bool remove_at_op = atom_is_symbol(head, "__cetta_lib_fs_remove_at");
+        bool truncate_op = atom_is_symbol(head, "__cetta_lib_fs_truncate");
+        bool set_owner_op = atom_is_symbol(head, "__cetta_lib_fs_set_owner");
+        bool fd_getxattr_op = atom_is_symbol(head, "__cetta_lib_fs_fd_getxattr");
+        bool fd_setxattr_op = atom_is_symbol(head, "__cetta_lib_fs_fd_setxattr");
+        bool fd_removexattr_op = atom_is_symbol(head, "__cetta_lib_fs_fd_removexattr");
         if (!abi && !apply && !glob_op && !os_encode_op && !os_decode_op &&
-            !make_dir_op && !stream_info_op) return false;
+            !make_dir_op && !stream_info_op && !open_dir_at_op && !make_dir_at_op &&
+            !open_at_op && !fd_stat_op && !stat_at_op && !rename_at_op &&
+            !remove_at_op && !truncate_op && !set_owner_op &&
+            !fd_getxattr_op && !fd_setxattr_op && !fd_removexattr_op) return false;
         if (eval_native_interrupted()) {
             *out = cetta_call_interrupted();
             return true;
@@ -2415,6 +2911,18 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
             os_decode_op ? fs_os_decode_op(arena, args, nargs) :
             make_dir_op ? fs_make_directory_op(arena, args, nargs) :
             stream_info_op ? fs_stream_info_op(ctx, arena, args, nargs) :
+            open_dir_at_op ? fs_open_directory_at_op(ctx, arena, args, nargs) :
+            make_dir_at_op ? fs_make_directory_at_op(ctx, arena, args, nargs) :
+            open_at_op ? fs_open_at_op(ctx, arena, args, nargs) :
+            fd_stat_op ? fs_fd_stat_op(ctx, arena, args, nargs) :
+            stat_at_op ? fs_stat_at_op(ctx, arena, args, nargs) :
+            rename_at_op ? fs_rename_at_op(ctx, arena, args, nargs) :
+            remove_at_op ? fs_remove_at_op(ctx, arena, args, nargs) :
+            truncate_op ? fs_truncate_op(ctx, arena, args, nargs) :
+            set_owner_op ? fs_set_owner_op(ctx, arena, args, nargs) :
+            fd_getxattr_op ? fs_fd_getxattr_op(ctx, arena, args, nargs) :
+            fd_setxattr_op ? fs_fd_setxattr_op(ctx, arena, args, nargs) :
+            fd_removexattr_op ? fs_fd_removexattr_op(ctx, arena, args, nargs) :
             abi && nargs == 1u ? landlock_abi(arena) :
             apply && nargs == 2u ? landlock_apply(arena, args[0], args[1]) :
             os_failed(arena, "landlock-arguments", "", EINVAL, 0, true);
@@ -2553,6 +3061,10 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
     }
     const char *kind = op == g_builtin_syms.lib_fs_next_entry ? directory_kind :
         op == g_builtin_syms.lib_fs_write_all ? writer_kind : file_kind;
+    /* Read-write owners support every file reader and writer operation. */
+    if (op != g_builtin_syms.lib_fs_next_entry &&
+        cetta_native_handle_arg(args[0], read_write_kind, &id))
+        kind = read_write_kind;
     /* Closing, seeking, syncing, mode setting and locking take a reader or a writer alike. */
     if ((op == g_builtin_syms.lib_fs_close || op == g_builtin_syms.lib_fs_seek ||
          op == g_builtin_syms.lib_fs_sync || op == g_builtin_syms.lib_fs_set_mode ||

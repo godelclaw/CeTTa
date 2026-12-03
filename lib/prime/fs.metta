@@ -486,3 +486,74 @@
 (: fs:stream-info (-> %Undefined% Atom))
 (= (fs:stream-info $owner)
    (function (chain (eval (__cetta_lib_fs_stream_info $owner)) $result (return $result)){$result}))
+
+; Descriptor-relative (*at) filesystem operations, descriptor fstat/truncate/
+; fchown, and descriptor extended attributes (xattr / POSIX & NFSv4 ACLs).
+; Where OWNER is a directory base, pass either symbol cwd (AT_FDCWD) or a live
+; directory-reader owner. All success constructors are distinct inert symbols.
+;
+; (fs:open-directory-at OWNER NAME FLAGS) opens a directory with O_RDONLY |
+; O_DIRECTORY (FLAGS list may include "no-follow" for O_NOFOLLOW).
+; (fs:make-directory-at OWNER NAME MODE) runs raw mkdirat(2) (MODE 0..07777).
+; (fs:open-at OWNER NAME read|write|read-write FLAGS MODE) opens a file-reader,
+; file-writer, or file-read-write owner (FLAGS from "append", "create",
+; "truncate", "exclusive", "no-follow", "non-block"; MODE 0..07777).
+; (fs:fd-stat OWNER) and (fs:stat-at OWNER NAME follow|no-follow) return
+; (fs:stat-observed KIND MODE SIZE (fs:identity DEV INO) NLINK UID GID).
+; (fs:rename-at SRC-OWNER SRC-NAME DST-OWNER DST-NAME) runs renameat(2).
+; (fs:remove-at OWNER NAME) runs unlinkat(dfd, name, 0).
+; (fs:truncate OWNER LENGTH) runs ftruncate(2), returning fs:truncated.
+; (fs:set-owner OWNER UID GID) runs fchown(2) (-1 unchanged), returning fs:owner-set.
+; (fs:fd-getxattr OWNER NAME) returns (fs:xattr-value RAW-BYTES-STRING) or
+; (fs:failed ...) preserving kernel ENOTSUP/ENODATA.
+; (fs:fd-setxattr OWNER NAME VALUE) accepts raw string or dense rank-1 U8 bytes
+; and returns fs:xattr-set.
+; (fs:fd-removexattr OWNER NAME) runs fremovexattr(2), returning fs:xattr-removed.
+(: __cetta_lib_fs_open_directory_at (-> Atom Atom Atom Atom))
+(: __cetta_lib_fs_make_directory_at (-> Atom Atom Atom Atom))
+(: __cetta_lib_fs_open_at (-> Atom Atom Atom Atom Atom Atom))
+(: __cetta_lib_fs_fd_stat (-> Atom Atom))
+(: __cetta_lib_fs_stat_at (-> Atom Atom Atom Atom))
+(: __cetta_lib_fs_rename_at (-> Atom Atom Atom Atom Atom))
+(: __cetta_lib_fs_remove_at (-> Atom Atom Atom))
+(: __cetta_lib_fs_truncate (-> Atom Atom Atom))
+(: __cetta_lib_fs_set_owner (-> Atom Atom Atom Atom))
+(: __cetta_lib_fs_fd_getxattr (-> Atom Atom Atom))
+(: __cetta_lib_fs_fd_setxattr (-> Atom Atom Atom Atom))
+(: __cetta_lib_fs_fd_removexattr (-> Atom Atom Atom))
+(: fs:open-directory-at (-> %Undefined% %Undefined% %Undefined% Atom))
+(: fs:make-directory-at (-> %Undefined% %Undefined% %Undefined% Atom))
+(: fs:open-at (-> %Undefined% %Undefined% %Undefined% %Undefined% %Undefined% Atom))
+(: fs:fd-stat (-> %Undefined% Atom))
+(: fs:stat-at (-> %Undefined% %Undefined% %Undefined% Atom))
+(: fs:rename-at (-> %Undefined% %Undefined% %Undefined% %Undefined% Atom))
+(: fs:remove-at (-> %Undefined% %Undefined% Atom))
+(: fs:truncate (-> %Undefined% %Undefined% Atom))
+(: fs:set-owner (-> %Undefined% %Undefined% %Undefined% Atom))
+(: fs:fd-getxattr (-> %Undefined% %Undefined% Atom))
+(: fs:fd-setxattr (-> %Undefined% %Undefined% %Undefined% Atom))
+(: fs:fd-removexattr (-> %Undefined% %Undefined% Atom))
+(= (fs:open-directory-at $owner $name $flags)
+   (function (chain (eval (__cetta_lib_fs_open_directory_at $owner $name $flags)) $result (return $result)){$result}))
+(= (fs:make-directory-at $owner $name $mode)
+   (function (chain (eval (__cetta_lib_fs_make_directory_at $owner $name $mode)) $result (return $result)){$result}))
+(= (fs:open-at $owner $name $access $flags $mode)
+   (function (chain (eval (__cetta_lib_fs_open_at $owner $name $access $flags $mode)) $result (return $result)){$result}))
+(= (fs:fd-stat $owner)
+   (function (chain (eval (__cetta_lib_fs_fd_stat $owner)) $result (return $result)){$result}))
+(= (fs:stat-at $owner $name $policy)
+   (function (chain (eval (__cetta_lib_fs_stat_at $owner $name $policy)) $result (return $result)){$result}))
+(= (fs:rename-at $src-owner $src-name $dst-owner $dst-name)
+   (function (chain (eval (__cetta_lib_fs_rename_at $src-owner $src-name $dst-owner $dst-name)) $result (return $result)){$result}))
+(= (fs:remove-at $owner $name)
+   (function (chain (eval (__cetta_lib_fs_remove_at $owner $name)) $result (return $result)){$result}))
+(= (fs:truncate $owner $length)
+   (function (chain (eval (__cetta_lib_fs_truncate $owner $length)) $result (return $result)){$result}))
+(= (fs:set-owner $owner $uid $gid)
+   (function (chain (eval (__cetta_lib_fs_set_owner $owner $uid $gid)) $result (return $result)){$result}))
+(= (fs:fd-getxattr $owner $name)
+   (function (chain (eval (__cetta_lib_fs_fd_getxattr $owner $name)) $result (return $result)){$result}))
+(= (fs:fd-setxattr $owner $name $value)
+   (function (chain (eval (__cetta_lib_fs_fd_setxattr $owner $name $value)) $result (return $result)){$result}))
+(= (fs:fd-removexattr $owner $name)
+   (function (chain (eval (__cetta_lib_fs_fd_removexattr $owner $name)) $result (return $result)){$result}))
