@@ -44,6 +44,10 @@
 !(import! &self str)
 !(import! &self system)
 
+; A fault keeps its error payload as data: in HE an Error argument of an
+; undeclared constructor would replace the whole fault.
+(: TPTP:StageFault (-> Atom Atom Atom))
+
 ; Pinned official SyntaxBNF digest. A mismatch is a named fault, not a parse.
 (= (tptp:official-syntaxbnf-digest)
    "f47940c43c23ed5ed8633a3b74a2847648d5ab794669430c8f0c38f138e61df6")

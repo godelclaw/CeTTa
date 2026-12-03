@@ -36917,6 +36917,15 @@ test-he-type-conversion: $(BIN) tests/he/type_conversion_v1.metta tests/he/type_
 	done; \
 	echo 'PASS: he and extended compare types up to bounded, pure conversion of their closed parts'
 
+.PHONY: test-he-library-faults
+test-he-library-faults: $(BIN) tests/he/library_faults_v1.metta tests/he/library_faults_v1.expected
+	@set -euo pipefail; \
+	for profile in he extended; do \
+		$(CETTA_BIN_INVOKE) --lang he --profile $$profile --fuel 100000000 tests/he/library_faults_v1.metta \
+			| diff -u tests/he/library_faults_v1.expected -; \
+	done; \
+	echo 'PASS: HE library faults keep their error payload'
+
 .PHONY: test-he-function-minimal
 test-he-function-minimal: $(BIN) tests/he/function_minimal_v1.metta tests/he/function_minimal_v1.expected
 	@set -euo pipefail; \
@@ -36929,7 +36938,7 @@ test-he-function-minimal: $(BIN) tests/he/function_minimal_v1.metta tests/he/fun
 	done; \
 	echo 'PASS: HE function runs its body as minimal MeTTa'
 
-test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards test-he-outcome-list-contracts test-he-nik-typed-applicability-pruning test-eval-in-space-profiles test-he-guarded-equation-plan test-he-type-conversion test-he-function-minimal
+test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards test-he-outcome-list-contracts test-he-nik-typed-applicability-pruning test-eval-in-space-profiles test-he-guarded-equation-plan test-he-type-conversion test-he-function-minimal test-he-library-faults
 	@pass=0; fail=0; \
 	files=($(HE_CONTRACT_GENERATED_DIR)/*.metta); \
 	if [ ! -e "$${files[0]}" ]; then \
@@ -48276,7 +48285,7 @@ PETTA_REFERENCE_VOCABULARY_V1 = tests/support/petta_reference_vocabulary_v1.txt
 LIBRARY_PETTA_PORTABLE_SOURCES_V1 = langdef lib_bnf lib_lbnf lib_module lib_tptp json str
 # Generated spellings. A library whose HE text follows HE's function rule
 # keeps its PeTTa and Prime spellings as authored sources instead.
-LIBRARY_PETTA_SPELLING_SOURCES_V1 = lib_lbnf lib_module str lang \
+LIBRARY_PETTA_SPELLING_SOURCES_V1 = lib_lbnf lib_module str \
 	system fs host_io sqlite shell durable \
 	crypto toml postings_descriptors tensor_descriptors embedding holkernel mm0kernel
 LIBRARY_PRIME_SPELLING_SOURCES_V1 = crypto toml holkernel mm0kernel host_io

@@ -8,6 +8,12 @@
 !(import! &self json)
 
 (: LangComponentsV1 (-> Atom Atom Atom Atom Atom Atom))
+; A fault keeps its error payload as data: in HE an Error argument of an
+; undeclared constructor would replace the whole fault.
+(: CompilerLibrary (-> Atom Atom Atom))
+(: LangRuntimeErrorV1 (-> Atom Atom))
+(: LangRuntimeErrorV1 (-> Atom Atom Atom))
+(: LangPublicationErrorV1 (-> Atom Atom Atom Atom Atom Atom))
 (: LangDefinitionV1 (-> Atom Atom))
 (: LangDefinitionUnadmittedV1 (-> Atom Atom Atom))
 (: lang:def (-> %Undefined% %Undefined%))

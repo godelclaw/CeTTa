@@ -201,22 +201,21 @@
     {
       "source": "lang.metta",
       "output": "lang.metta",
-      "source_sha256": "bf1bdee1fbd1cd4d6373fa50179e25d49b0feb2700c89d4e49965638566e492c",
-      "output_sha256": "7b0556db06120a92785be2638fc9d87d1659a59604c73010984989c401a733e3",
-      "edits": 100,
-      "code_diagnostics": 0
+      "source_sha256": "62cfd966be0c4a890e3336cc831bc265501409ad00c4196fcede283b8d2c37cb",
+      "output_sha256": "7bc6a4bbf63b5b2933c4f74673e862909d45cc023b137406b811ccc8168bbb50",
+      "authored": true
     },
     {
       "source": "langdef.metta",
       "output": "langdef.metta",
-      "source_sha256": "59969bcdf43c7a599d3c9705d7721df326f74399cd455117d755b4bcdc1f17eb",
+      "source_sha256": "8debeb8f1436408bc5dc2e651b7c937c8c42f97cad79d62b1cb8b7fee03f97d9",
       "output_sha256": "b7322255bad9480f7c827b4900d585442358937468e08c10cbf4c89843a61a81",
       "authored": true
     },
     {
       "source": "lib_bnf.metta",
       "output": "lib_bnf.metta",
-      "source_sha256": "ca2d662cf38e6d3f6860ad5d5a44ccb6c753d01b5afdfe39ac90cf6dd136db8c",
+      "source_sha256": "763a931b3aba3365a97a47cb1f0d45e707cecf537a7f9914b042f82cb1a92c57",
       "output_sha256": "b50d82c1c91aeb2a395ee4557c24b021074207caf5f7619b0eeb2f93f9f96a99",
       "authored": true
     },
@@ -334,7 +333,7 @@
     {
       "source": "lib_tptp.metta",
       "output": "lib_tptp.metta",
-      "source_sha256": "7acc246cdef0851e20005d0fe4a24f3879c9660ffea981eaa7b640877f500cfc",
+      "source_sha256": "fa7c764a1f8c5f23f0a398fb8f33dbbca83092421fe081f1dc0526cfdfad5763",
       "output_sha256": "ef27c3d371597e09dd52d5d119d332605655a978e3575d704c173b389c0b23e4",
       "authored": true
     },
