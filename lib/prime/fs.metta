@@ -502,7 +502,9 @@
 ; (fs:stat-observed KIND MODE SIZE (fs:identity DEV INO) NLINK UID GID).
 ; (fs:rename-at SRC-OWNER SRC-NAME DST-OWNER DST-NAME) runs renameat(2).
 ; (fs:remove-at OWNER NAME) runs unlinkat(dfd, name, 0).
-; (fs:truncate OWNER LENGTH) runs ftruncate(2), returning fs:truncated.
+; (fs:truncate OWNER LENGTH) runs ftruncate(2) at nonnegative LENGTH or symbol
+; current (flushing writes and rewinding read-ahead on file-stream), returning
+; fs:truncated while leaving stream position unchanged.
 ; (fs:set-owner OWNER UID GID) runs fchown(2) (-1 unchanged), returning fs:owner-set.
 ; (fs:fd-getxattr OWNER NAME) returns (fs:xattr-value RAW-BYTES-STRING) or
 ; (fs:failed ...) preserving kernel ENOTSUP/ENODATA.
@@ -557,3 +559,43 @@
    (function (chain (eval (__cetta_lib_fs_fd_setxattr $owner $name $value)) $result (return $result)){$result}))
 (= (fs:fd-removexattr $owner $name)
    (function (chain (eval (__cetta_lib_fs_fd_removexattr $owner $name)) $result (return $result)){$result}))
+
+; Buffered and unbuffered file streams over owned or borrowed descriptors, plus
+; anonymous unlinked temporary files and read-only descriptor number identity.
+; Existing fs:* operations (fs:read-chunk, fs:write-all, fs:seek, fs:truncate,
+; fs:close, fs:fd-stat, fs:lock, fs:unlock, fs:sync, fs:set-mode, fs:set-owner,
+; fs:fd-getxattr, fs:fd-setxattr, fs:fd-removexattr, fs:stream-info) operate
+; directly on live file-stream owners as well.
+;
+; (fs:open-stream OWNER MODE BUFFERING CLOSE-FD) wraps a live file or stream
+; owner in a file-stream: MODE is read|write|read-write|append|append-read-write,
+; BUFFERING is -1 (default), 0 (unbuffered), or a positive byte size, and
+; CLOSE-FD is True (owned: closing the stream closes the underlying descriptor)
+; or False (borrowed: closing the stream flushes and leaves the descriptor open).
+; (fs:flush OWNER) flushes buffered writes (and rewinds read-ahead on read-write
+; streams), returning fs:flushed.
+; (fs:tell OWNER) returns (fs:offset POS) without flushing buffered writes.
+; (fs:open-temp-file DIR BUFFERING) opens an unlinked anonymous read-write
+; file-stream (DIR is default, a directory path, or a live directory-reader).
+; (fs:fd-number OWNER) returns (fs:fd-observed INT) for a live file, stream, or
+; directory owner.
+(: __cetta_lib_fs_open_stream (-> Atom Atom Atom Atom Atom))
+(: __cetta_lib_fs_flush (-> Atom Atom))
+(: __cetta_lib_fs_tell (-> Atom Atom))
+(: __cetta_lib_fs_open_temp_file (-> Atom Atom Atom))
+(: __cetta_lib_fs_fd_number (-> Atom Atom))
+(: fs:open-stream (-> %Undefined% %Undefined% %Undefined% %Undefined% Atom))
+(: fs:flush (-> %Undefined% Atom))
+(: fs:tell (-> %Undefined% Atom))
+(: fs:open-temp-file (-> %Undefined% %Undefined% Atom))
+(: fs:fd-number (-> %Undefined% Atom))
+(= (fs:open-stream $owner $mode $buffering $close-fd)
+   (function (chain (eval (__cetta_lib_fs_open_stream $owner $mode $buffering $close-fd)) $result (return $result)){$result}))
+(= (fs:flush $owner)
+   (function (chain (eval (__cetta_lib_fs_flush $owner)) $result (return $result)){$result}))
+(= (fs:tell $owner)
+   (function (chain (eval (__cetta_lib_fs_tell $owner)) $result (return $result)){$result}))
+(= (fs:open-temp-file $dir $buffering)
+   (function (chain (eval (__cetta_lib_fs_open_temp_file $dir $buffering)) $result (return $result)){$result}))
+(= (fs:fd-number $owner)
+   (function (chain (eval (__cetta_lib_fs_fd_number $owner)) $result (return $result)){$result}))

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__) && defined(__has_include)
@@ -26,10 +27,54 @@
 #include <sys/xattr.h>
 #define CETTA_FS_HAS_XATTR 1
 #endif
+#if __has_include(<sys/random.h>)
+#include <sys/random.h>
+#define CETTA_FS_HAS_GETRANDOM 1
+#endif
 #endif
 
 typedef struct {
     int fd;
+    uint32_t refs;
+    uint64_t owner_token;
+    char *path;
+} FsFdCell;
+
+static FsFdCell *fs_fd_cell_new(int fd, const char *path) {
+    FsFdCell *cell = calloc(1u, sizeof(*cell));
+    if (!cell) return NULL;
+    cell->fd = fd;
+    cell->refs = 1u;
+    cell->owner_token = 1u;
+    cell->path = strdup(path ? path : "");
+    if (!cell->path) {
+        free(cell);
+        return NULL;
+    }
+    return cell;
+}
+
+static FsFdCell *fs_fd_cell_ref(FsFdCell *cell) {
+    if (cell) cell->refs++;
+    return cell;
+}
+
+static void fs_fd_cell_unref(FsFdCell *cell) {
+    if (!cell) return;
+    if (cell->refs > 1u) {
+        cell->refs--;
+        return;
+    }
+    if (cell->fd >= 0) (void)close(cell->fd);
+    free(cell->path);
+    free(cell);
+}
+
+typedef struct {
+    int fd;
+    FsFdCell *cell;
+    uint64_t owner_token;
+    bool owns_fd;
     DIR *directory;
     char *path;
     int fault;
@@ -37,15 +82,32 @@ typedef struct {
     bool directory_end;
 } FsCursor;
 
+typedef struct {
+    FsFdCell *cell;
+    uint64_t owner_token;
+    bool owns_fd;
+    bool readable;
+    bool writable;
+    size_t buf_cap;
+    uint8_t *buf;
+    size_t read_pos;
+    size_t read_end;
+    size_t write_len;
+    uint64_t observed;
+} FsStream;
+
 static const char *file_kind = "file-reader";
 static const char *writer_kind = "file-writer";
 static const char *read_write_kind = "file-read-write";
+static const char *stream_kind = "file-stream";
 static const char *directory_kind = "directory-reader";
 static const char *walk_kind = "directory-walker";
 
 static inline int cursor_fd(const FsCursor *cursor) {
     if (!cursor) return -1;
-    return cursor->directory ? dirfd(cursor->directory) : cursor->fd;
+    if (cursor->directory) return dirfd(cursor->directory);
+    if (cursor->cell) return cursor->cell->fd;
+    return cursor->fd;
 }
 
 typedef struct FsWalkDirectory {
@@ -104,7 +166,14 @@ static Atom *os_failed(Arena *arena, const char *operation, const char *path,
 static void release_cursor(void *resource) {
     FsCursor *cursor = resource;
     if (cursor->directory) (void)closedir(cursor->directory);
-    else if (cursor->fd >= 0) (void)close(cursor->fd);
+    else if (cursor->cell) {
+        if (cursor->owns_fd && cursor->owner_token == cursor->cell->owner_token &&
+            cursor->cell->fd >= 0) {
+            (void)close(cursor->cell->fd);
+            cursor->cell->fd = -1;
+        }
+        fs_fd_cell_unref(cursor->cell);
+    } else if (cursor->fd >= 0) (void)close(cursor->fd);
     free(cursor->path);
     free(cursor);
 }
@@ -255,6 +324,15 @@ static Atom *open_cursor_at(CettaLibraryContext *ctx, Arena *arena,
     if (directory) {
         cursor->directory = fdopendir(cursor->fd);
         if (!cursor->directory) goto refused;
+    } else {
+        cursor->cell = fs_fd_cell_new(cursor->fd, cursor->path);
+        if (!cursor->cell) {
+            errno = ENOMEM;
+            goto refused;
+        }
+        cursor->owns_fd = true;
+        cursor->owner_token = cursor->cell->owner_token;
+        cursor->fd = -1;
     }
     uint64_t id;
     if (!cetta_native_handle_alloc(ctx, kind, cursor, release_cursor, &id)) {
@@ -635,6 +713,10 @@ static Atom *read_chunk(Arena *arena, FsCursor *cursor, int64_t requested) {
     if (cursor->fault)
         return os_failed(arena, "read-chunk", cursor->path, cursor->fault,
                          cursor->observed, false);
+    int fd = cursor_fd(cursor);
+    if (fd < 0)
+        return os_failed(arena, "read-chunk", cursor->path, EBADF,
+                         cursor->observed, false);
     if (!requested)
         return atom_expr3(arena, atom_symbol(arena, "fs:chunk"),
             atom_string(arena, ""), atom_int(arena, (int64_t)cursor->observed));
@@ -649,7 +731,7 @@ static Atom *read_chunk(Arena *arena, FsCursor *cursor, int64_t requested) {
     char *bytes = malloc(size);
     if (!bytes) return os_failed(arena, "read-chunk", cursor->path, ENOMEM,
                                  cursor->observed, true);
-    ssize_t count = read(cursor->fd, bytes, size);
+    ssize_t count = read(fd, bytes, size);
     if (count < 0) {
         cursor->fault = errno;
         free(bytes);
@@ -670,6 +752,9 @@ static Atom *read_chunk(Arena *arena, FsCursor *cursor, int64_t requested) {
  * descriptor nor advances/poisons the sequential cursor. */
 static Atom *read_chunk_at(Arena *arena, FsCursor *cursor,
                            int64_t requested, int64_t offset) {
+    int fd = cursor_fd(cursor);
+    if (fd < 0)
+        return os_failed(arena, "read-at", cursor->path, EBADF, offset, true);
     if ((int64_t)(off_t)offset != offset)
         return os_failed(arena, "read-at", cursor->path, EOVERFLOW, offset, true);
     if (!requested)
@@ -684,7 +769,7 @@ static Atom *read_chunk_at(Arena *arena, FsCursor *cursor,
     if (!bytes)
         return os_failed(arena, "read-at", cursor->path, ENOMEM, offset, true);
     ssize_t count;
-    do { count = pread(cursor->fd, bytes, size, (off_t)offset); }
+    do { count = pread(fd, bytes, size, (off_t)offset); }
     while (count < 0 && errno == EINTR && !eval_native_interrupted());
     Atom *result;
     if (count < 0)
@@ -714,10 +799,14 @@ static Atom *seek_cursor(Arena *arena, FsCursor *cursor, const char *kind,
     if (cursor->fault)
         return os_failed(arena, "seek", cursor->path, cursor->fault,
                          cursor->observed, false);
+    int fd = cursor_fd(cursor);
+    if (fd < 0)
+        return os_failed(arena, "seek", cursor->path, EBADF,
+                         cursor->observed, false);
     if ((int64_t)(off_t)offset != offset)
         return os_failed(arena, "seek", cursor->path, EOVERFLOW,
                          cursor->observed, true);
-    off_t pos = lseek(cursor->fd, (off_t)offset, whence);
+    off_t pos = lseek(fd, (off_t)offset, whence);
     if (pos < 0)
         return os_failed(arena, "seek", cursor->path, errno,
                          cursor->observed, true);
@@ -734,10 +823,13 @@ static Atom *seek_cursor(Arena *arena, FsCursor *cursor, const char *kind,
  * it: short writes continue and signals resume. A fault keeps the owner open
  * and reports how many bytes the owner has written in all. */
 static Atom *write_all(Arena *arena, FsCursor *cursor, const char *bytes, size_t len) {
+    int fd = cursor_fd(cursor);
+    if (fd < 0)
+        return os_failed(arena, "write-all", cursor->path, EBADF, cursor->observed, false);
     size_t done = 0u;
     while (done < len) {
         size_t size = len - done > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len - done;
-        ssize_t count = write(cursor->fd, bytes + done, size);
+        ssize_t count = write(fd, bytes + done, size);
         if (count < 0 && errno == EINTR && !eval_native_interrupted()) continue;
         if (count <= 0)
             return os_failed(arena, "write-all", cursor->path, count < 0 ? errno : EIO,
@@ -749,8 +841,10 @@ static Atom *write_all(Arena *arena, FsCursor *cursor, const char *bytes, size_t
 }
 
 static Atom *sync_cursor(Arena *arena, FsCursor *cursor) {
+    int fd = cursor_fd(cursor);
+    if (fd < 0) return os_failed(arena, "sync", cursor->path, EBADF, cursor->observed, false);
     int status;
-    do status = fsync(cursor->fd);
+    do status = fsync(fd);
     while (status < 0 && errno == EINTR && !eval_native_interrupted());
     return status < 0 ? os_failed(arena, "sync", cursor->path, errno, cursor->observed, true)
                       : atom_symbol(arena, "fs:synced");
@@ -758,8 +852,10 @@ static Atom *sync_cursor(Arena *arena, FsCursor *cursor) {
 
 /* fchmod, as os.fchmod sets an open file's mode, resuming after a signal. */
 static Atom *set_mode_cursor(Arena *arena, FsCursor *cursor, mode_t mode) {
+    int fd = cursor_fd(cursor);
+    if (fd < 0) return os_failed(arena, "set-mode", cursor->path, EBADF, cursor->observed, false);
     int status;
-    do status = fchmod(cursor->fd, mode);
+    do status = fchmod(fd, mode);
     while (status < 0 && errno == EINTR && !eval_native_interrupted());
     return status < 0 ? os_failed(arena, "set-mode", cursor->path, errno, cursor->observed, true)
                       : atom_symbol(arena, "fs:mode-set");
@@ -771,8 +867,10 @@ static Atom *set_mode_cursor(Arena *arena, FsCursor *cursor, mode_t mode) {
  * once, where Python raises BlockingIOError. */
 static Atom *lock_cursor(Arena *arena, FsCursor *cursor, int operation) {
     const char *name = operation == LOCK_UN ? "unlock" : "lock";
+    int fd = cursor_fd(cursor);
+    if (fd < 0) return os_failed(arena, name, cursor->path, EBADF, cursor->observed, false);
     int status;
-    do status = flock(cursor->fd, operation);
+    do status = flock(fd, operation);
     while (status < 0 && errno == EINTR && !eval_native_interrupted());
     if (status < 0 && (operation & LOCK_NB) && errno == EWOULDBLOCK) return atom_symbol(arena, "fs:held");
     if (status < 0) return os_failed(arena, name, cursor->path, errno, cursor->observed, true);
@@ -2361,40 +2459,890 @@ static Atom *fs_make_directory_op(Arena *arena, Atom **args, uint32_t nargs) {
     return atom_unit(arena);
 }
 
-/* Read-only descriptor observation for live file-writer, file-reader, or
- * file-read-write owners: preferred I/O block size from fstat(2) and terminal
- * status from isatty(3). Never mutates the descriptor offset or progress. */
+/* ── Unified descriptor owner resolution & buffered/unbuffered file streams ── */
+
+typedef enum {
+    FS_FD_REF_NONE = 0,
+    FS_FD_REF_CLOSED_FD,
+    FS_FD_REF_OK
+} FsFdRefStatus;
+
+typedef struct {
+    int fd;
+    const char *path;
+    uint64_t observed;
+    bool position_known;
+    FsCursor *cursor;
+    FsStream *stream;
+    FsFdCell *cell;
+    bool is_directory;
+    bool writable;
+} FsFdRef;
+
+static FsFdRefStatus fs_resolve_fd_ref(CettaLibraryContext *ctx, Atom *arg,
+                                       bool allow_dir, bool allow_stream,
+                                       FsFdRef *out) {
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+    arg = atom_prime_held_payload(arg);
+    if (!arg) return FS_FD_REF_NONE;
+    uint64_t id = 0u;
+    if (allow_stream && cetta_native_handle_arg(arg, stream_kind, &id)) {
+        FsStream *s = cetta_native_handle_get(ctx, stream_kind, id);
+        if (!s || !s->cell) return FS_FD_REF_NONE;
+        out->stream = s;
+        out->cell = s->cell;
+        out->fd = s->cell->fd;
+        out->path = s->cell->path ? s->cell->path : "";
+        out->observed = s->observed;
+        out->position_known = true;
+        out->writable = s->writable;
+        return out->fd >= 0 ? FS_FD_REF_OK : FS_FD_REF_CLOSED_FD;
+    }
+    const char *kind = NULL;
+    bool writable = false;
+    bool is_dir = false;
+    if (cetta_native_handle_arg(arg, read_write_kind, &id)) {
+        kind = read_write_kind;
+        writable = true;
+    } else if (cetta_native_handle_arg(arg, writer_kind, &id)) {
+        kind = writer_kind;
+        writable = true;
+    } else if (cetta_native_handle_arg(arg, file_kind, &id)) {
+        kind = file_kind;
+    } else if (allow_dir && cetta_native_handle_arg(arg, directory_kind, &id)) {
+        kind = directory_kind;
+        is_dir = true;
+    } else {
+        return FS_FD_REF_NONE;
+    }
+    FsCursor *cursor = cetta_native_handle_get(ctx, kind, id);
+    if (!cursor) return FS_FD_REF_NONE;
+    out->cursor = cursor;
+    out->cell = cursor->cell;
+    out->fd = cursor_fd(cursor);
+    out->path = cursor->path ? cursor->path : "";
+    out->observed = cursor->observed;
+    out->position_known = !cursor->fault;
+    out->is_directory = is_dir;
+    out->writable = writable;
+    return out->fd >= 0 ? FS_FD_REF_OK : FS_FD_REF_CLOSED_FD;
+}
+
+/* Read-only descriptor observation for live file-writer, file-reader,
+ * file-read-write, or file-stream owners: preferred I/O block size from
+ * fstat(2) and terminal status from isatty(3). Never mutates offset/progress. */
 static Atom *fs_stream_info_op(CettaLibraryContext *ctx, Arena *arena,
                                Atom **args, uint32_t nargs) {
     if (nargs != 1u || !args[0])
         return failed(arena, "fs:invalid-argument", "stream-info", "", 0, 0u, true,
                       "expected (fs:stream-info owner)");
-    Atom *handle = atom_prime_held_payload(args[0]);
-    uint64_t id = 0u;
-    const char *kind = NULL;
-    if (cetta_native_handle_arg(handle, writer_kind, &id))
-        kind = writer_kind;
-    else if (cetta_native_handle_arg(handle, file_kind, &id))
-        kind = file_kind;
-    else if (cetta_native_handle_arg(handle, read_write_kind, &id))
-        kind = read_write_kind;
-    else
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], false, true, &ref);
+    if (st == FS_FD_REF_NONE)
         return failed(arena, "fs:invalid-handle", "stream-info", "", 0, 0u, false,
-                      "expected a live file reader or writer owner");
-    FsCursor *cursor = cetta_native_handle_get(ctx, kind, id);
-    if (!cursor || cursor->fd < 0)
-        return failed(arena, "fs:invalid-handle", "stream-info", "", 0, 0u, false,
-                      "expected a live file reader or writer owner");
+                      "expected a live file or stream owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "stream-info", ref.path, EBADF, ref.observed, false);
     struct stat info;
-    if (fstat(cursor->fd, &info) < 0)
-        return os_failed(arena, "stream-info", cursor->path, errno, cursor->observed, !cursor->fault);
+    if (fstat(ref.fd, &info) < 0)
+        return os_failed(arena, "stream-info", ref.path, errno, ref.observed, ref.position_known);
     if (info.st_blksize > 0 && (uintmax_t)info.st_blksize > (uint64_t)INT64_MAX)
-        return os_failed(arena, "stream-info", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+        return os_failed(arena, "stream-info", ref.path, EOVERFLOW, ref.observed, ref.position_known);
     errno = 0;
-    bool tty = (isatty(cursor->fd) == 1);
+    bool tty = (isatty(ref.fd) == 1);
     return atom_expr3(arena, atom_symbol(arena, "fs:stream-observed"),
                       atom_int(arena, (int64_t)info.st_blksize),
                       tty ? atom_true(arena) : atom_false(arena));
+}
+
+/* ── Buffered and unbuffered file streams (os.fdopen / tempfile.TemporaryFile) ── */
+
+#define CETTA_FS_STREAM_DEFAULT_BUF 8192u
+#define CETTA_FS_STREAM_MAX_BUF     (64u * 1024u * 1024u)
+
+static bool stream_write_raw_all(int fd, const uint8_t *data, size_t len,
+                                 size_t *written_out, int *err_out, bool *interrupted_out) {
+    size_t done = 0u;
+    if (interrupted_out) *interrupted_out = false;
+    while (done < len) {
+        size_t chunk = len - done > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len - done;
+        ssize_t n = write(fd, data + done, chunk);
+        if (n < 0) {
+            if (errno == EINTR) {
+                if (eval_native_interrupted()) {
+                    if (written_out) *written_out = done;
+                    if (err_out) *err_out = EINTR;
+                    if (interrupted_out) *interrupted_out = true;
+                    return false;
+                }
+                continue;
+            }
+            if (written_out) *written_out = done;
+            if (err_out) *err_out = errno;
+            return false;
+        }
+        if (n == 0) {
+            if (written_out) *written_out = done;
+            if (err_out) *err_out = EIO;
+            return false;
+        }
+        done += (size_t)n;
+    }
+    if (written_out) *written_out = done;
+    return true;
+}
+
+static bool stream_flush_writes(FsStream *s, int *err_out, bool *interrupted_out) {
+    if (interrupted_out) *interrupted_out = false;
+    if (s->write_len == 0u) return true;
+    if (!s->cell || s->cell->fd < 0) {
+        if (err_out) *err_out = EBADF;
+        return false;
+    }
+    size_t written = 0u;
+    int err = 0;
+    bool interrupted = false;
+    bool ok = stream_write_raw_all(s->cell->fd, s->buf, s->write_len, &written, &err, &interrupted);
+    if (written > 0u) {
+        if (written < s->write_len)
+            memmove(s->buf, s->buf + written, s->write_len - written);
+        s->write_len -= written;
+    }
+    if (!ok) {
+        if (err_out) *err_out = err;
+        if (interrupted_out) *interrupted_out = interrupted;
+        return false;
+    }
+    return true;
+}
+
+static bool stream_discard_read_ahead(FsStream *s, int *err_out) {
+    if (s->read_pos >= s->read_end) {
+        s->read_pos = s->read_end = 0u;
+        return true;
+    }
+    size_t unread = s->read_end - s->read_pos;
+    s->read_pos = s->read_end = 0u;
+    if (!s->cell || s->cell->fd < 0) {
+        if (err_out) *err_out = EBADF;
+        return false;
+    }
+    off_t pos = lseek(s->cell->fd, -(off_t)unread, SEEK_CUR);
+    if (pos < 0 && errno != ESPIPE) {
+        if (err_out) *err_out = errno;
+        return false;
+    }
+    return true;
+}
+
+static bool stream_tell_pos(const FsStream *s, int64_t *pos_out, int *err_out) {
+    if (!s->cell || s->cell->fd < 0) {
+        if (err_out) *err_out = EBADF;
+        return false;
+    }
+    off_t raw = lseek(s->cell->fd, 0, SEEK_CUR);
+    if (raw < 0) {
+        if (err_out) *err_out = errno;
+        return false;
+    }
+    uintmax_t u = (uintmax_t)raw;
+    if (s->read_end > s->read_pos) {
+        size_t unread = s->read_end - s->read_pos;
+        if (u < (uintmax_t)unread) {
+            if (err_out) *err_out = EIO;
+            return false;
+        }
+        u -= (uintmax_t)unread;
+    } else if (s->write_len > 0u) {
+        if (u > (uintmax_t)INT64_MAX - (uintmax_t)s->write_len) {
+            if (err_out) *err_out = EOVERFLOW;
+            return false;
+        }
+        u += (uintmax_t)s->write_len;
+    }
+    if (u > (uintmax_t)INT64_MAX) {
+        if (err_out) *err_out = EOVERFLOW;
+        return false;
+    }
+    *pos_out = (int64_t)u;
+    return true;
+}
+
+static void release_stream(void *resource) {
+    FsStream *s = resource;
+    if (s->cell) {
+        if (s->write_len > 0u && s->cell->fd >= 0) {
+            int err = 0;
+            bool intr = false;
+            (void)stream_flush_writes(s, &err, &intr);
+        }
+        if (!s->owns_fd && s->readable && s->writable &&
+            s->read_end > s->read_pos && s->cell->fd >= 0) {
+            int err = 0;
+            (void)stream_discard_read_ahead(s, &err);
+        }
+        if (s->owns_fd && s->owner_token == s->cell->owner_token && s->cell->fd >= 0) {
+            (void)close(s->cell->fd);
+            s->cell->fd = -1;
+        }
+        fs_fd_cell_unref(s->cell);
+    }
+    free(s->buf);
+    free(s);
+}
+
+static Atom *stream_read_op(Arena *arena, FsStream *s, int64_t requested) {
+    const char *path = s->cell->path ? s->cell->path : "";
+    if (!s->readable)
+        return failed(arena, "fs:invalid-argument", "read-chunk", path, 0,
+                      s->observed, true, "stream is not readable");
+    if (s->cell->fd < 0)
+        return os_failed(arena, "read-chunk", path, EBADF, s->observed, false);
+    int64_t start_pos = 0;
+    int terr = 0;
+    if (!stream_tell_pos(s, &start_pos, &terr)) {
+        if (terr == ESPIPE) start_pos = (int64_t)s->observed;
+        else return os_failed(arena, "read-chunk", path, terr, s->observed, false);
+    }
+    if (requested == 0)
+        return atom_expr3(arena, atom_symbol(arena, "fs:chunk"),
+                          atom_string(arena, ""), atom_int(arena, start_pos));
+    if (s->write_len > 0u) {
+        int ferr = 0;
+        bool intr = false;
+        if (!stream_flush_writes(s, &ferr, &intr)) {
+            if (intr) return NULL;
+            return os_failed(arena, "read-chunk", path, ferr, s->observed, false);
+        }
+    }
+    size_t size = (uint64_t)requested > UINT32_MAX ? UINT32_MAX : (size_t)requested;
+    if (size > (uint64_t)SSIZE_MAX) size = (size_t)SSIZE_MAX;
+    uint8_t *out = malloc(size);
+    if (!out)
+        return os_failed(arena, "read-chunk", path, ENOMEM, s->observed, true);
+    if (s->buf_cap == 0u) {
+        ssize_t count;
+        do count = read(s->cell->fd, out, size);
+        while (count < 0 && errno == EINTR && !eval_native_interrupted());
+        if (count < 0) {
+            int code = errno;
+            free(out);
+            if (code == EINTR && eval_native_interrupted()) return NULL;
+            return os_failed(arena, "read-chunk", path, code, s->observed, false);
+        }
+        Atom *res = count ? atom_expr3(arena, atom_symbol(arena, "fs:chunk"),
+                                       atom_string_n(arena, (const char *)out, (size_t)count),
+                                       atom_int(arena, start_pos))
+                          : atom_expr2(arena, atom_symbol(arena, "fs:end"),
+                                       atom_int(arena, start_pos));
+        s->observed += (uint64_t)count;
+        free(out);
+        return res;
+    }
+    size_t done = 0u;
+    if (s->read_end > s->read_pos) {
+        size_t avail = s->read_end - s->read_pos;
+        size_t take = avail < size ? avail : size;
+        memcpy(out, s->buf + s->read_pos, take);
+        s->read_pos += take;
+        if (s->read_pos == s->read_end) s->read_pos = s->read_end = 0u;
+        done += take;
+    }
+    while (done < size) {
+        size_t rem = size - done;
+        if (rem >= s->buf_cap) {
+            ssize_t got;
+            do got = read(s->cell->fd, out + done, rem);
+            while (got < 0 && errno == EINTR && !eval_native_interrupted());
+            if (got < 0) {
+                int code = errno;
+                if (code == EINTR && eval_native_interrupted()) { free(out); return NULL; }
+                if ((code == EAGAIN || code == EWOULDBLOCK) && done > 0u) break;
+                free(out);
+                return os_failed(arena, "read-chunk", path, code, s->observed, false);
+            }
+            if (got == 0) break;
+            done += (size_t)got;
+        } else {
+            ssize_t got;
+            do got = read(s->cell->fd, s->buf, s->buf_cap);
+            while (got < 0 && errno == EINTR && !eval_native_interrupted());
+            if (got < 0) {
+                int code = errno;
+                if (code == EINTR && eval_native_interrupted()) { free(out); return NULL; }
+                if ((code == EAGAIN || code == EWOULDBLOCK) && done > 0u) break;
+                free(out);
+                return os_failed(arena, "read-chunk", path, code, s->observed, false);
+            }
+            if (got == 0) break;
+            s->read_pos = 0u;
+            s->read_end = (size_t)got;
+            size_t take = rem < s->read_end ? rem : s->read_end;
+            memcpy(out + done, s->buf, take);
+            s->read_pos = take;
+            if (s->read_pos == s->read_end) s->read_pos = s->read_end = 0u;
+            done += take;
+        }
+    }
+    s->observed += (uint64_t)done;
+    Atom *res = done ? atom_expr3(arena, atom_symbol(arena, "fs:chunk"),
+                                  atom_string_n(arena, (const char *)out, done),
+                                  atom_int(arena, start_pos))
+                     : atom_expr2(arena, atom_symbol(arena, "fs:end"),
+                                  atom_int(arena, start_pos));
+    free(out);
+    return res;
+}
+
+static Atom *stream_read_at_op(Arena *arena, FsStream *s, int64_t requested, int64_t offset) {
+    const char *path = s->cell->path ? s->cell->path : "";
+    if (!s->readable)
+        return failed(arena, "fs:invalid-argument", "read-at", path, 0,
+                      s->observed, true, "stream is not readable");
+    if (s->cell->fd < 0)
+        return os_failed(arena, "read-at", path, EBADF, offset, true);
+    if ((int64_t)(off_t)offset != offset)
+        return os_failed(arena, "read-at", path, EOVERFLOW, offset, true);
+    if (s->write_len > 0u) {
+        int ferr = 0;
+        bool intr = false;
+        if (!stream_flush_writes(s, &ferr, &intr)) {
+            if (intr) return NULL;
+            return os_failed(arena, "read-at", path, ferr, offset, false);
+        }
+    }
+    if (requested == 0)
+        return atom_expr3(arena, atom_symbol(arena, "fs:chunk"),
+                          atom_string(arena, ""), atom_int(arena, offset));
+    size_t size = (uint64_t)requested > UINT32_MAX ? UINT32_MAX : (size_t)requested;
+    if (size > (uint64_t)SSIZE_MAX) size = (size_t)SSIZE_MAX;
+    if (size > (uint64_t)(INT64_MAX - offset)) size = (size_t)(INT64_MAX - offset);
+    if (!size)
+        return os_failed(arena, "read-at", path, EOVERFLOW, offset, true);
+    char *bytes = malloc(size);
+    if (!bytes)
+        return os_failed(arena, "read-at", path, ENOMEM, offset, true);
+    ssize_t count;
+    do count = pread(s->cell->fd, bytes, size, (off_t)offset);
+    while (count < 0 && errno == EINTR && !eval_native_interrupted());
+    Atom *res;
+    if (count < 0) {
+        int code = errno;
+        free(bytes);
+        if (code == EINTR && eval_native_interrupted()) return NULL;
+        return os_failed(arena, "read-at", path, code, offset, true);
+    }
+    res = count ? atom_expr3(arena, atom_symbol(arena, "fs:chunk"),
+                             atom_string_n(arena, bytes, (size_t)count), atom_int(arena, offset))
+                : atom_expr2(arena, atom_symbol(arena, "fs:end"), atom_int(arena, offset));
+    free(bytes);
+    return res;
+}
+
+static Atom *stream_write_op(Arena *arena, FsStream *s, const uint8_t *bytes, size_t len) {
+    const char *path = s->cell->path ? s->cell->path : "";
+    if (!s->writable)
+        return failed(arena, "fs:invalid-argument", "write-all", path, 0,
+                      s->observed, true, "stream is not writable");
+    if (s->cell->fd < 0)
+        return os_failed(arena, "write-all", path, EBADF, s->observed, false);
+    if (s->read_end > s->read_pos) {
+        int rerr = 0;
+        if (!stream_discard_read_ahead(s, &rerr))
+            return os_failed(arena, "write-all", path, rerr, s->observed, false);
+    }
+    if (len == 0u)
+        return atom_expr2(arena, atom_symbol(arena, "fs:written"), atom_int(arena, 0));
+    if (s->buf_cap == 0u) {
+        size_t written = 0u;
+        int werr = 0;
+        bool intr = false;
+        if (!stream_write_raw_all(s->cell->fd, bytes, len, &written, &werr, &intr)) {
+            s->observed += (uint64_t)written;
+            if (intr) return NULL;
+            return os_failed(arena, "write-all", path, werr, s->observed, true);
+        }
+        s->observed += (uint64_t)written;
+        return atom_expr2(arena, atom_symbol(arena, "fs:written"), atom_int(arena, (int64_t)len));
+    }
+    if (s->write_len <= s->buf_cap && len <= s->buf_cap - s->write_len) {
+        memcpy(s->buf + s->write_len, bytes, len);
+        s->write_len += len;
+        s->observed += (uint64_t)len;
+        return atom_expr2(arena, atom_symbol(arena, "fs:written"), atom_int(arena, (int64_t)len));
+    }
+    int ferr = 0;
+    bool intr = false;
+    if (!stream_flush_writes(s, &ferr, &intr)) {
+        if (intr) return NULL;
+        return os_failed(arena, "write-all", path, ferr, s->observed, false);
+    }
+    if (len > s->buf_cap) {
+        size_t written = 0u;
+        int werr = 0;
+        if (!stream_write_raw_all(s->cell->fd, bytes, len, &written, &werr, &intr)) {
+            s->observed += (uint64_t)written;
+            if (intr) return NULL;
+            return os_failed(arena, "write-all", path, werr, s->observed, true);
+        }
+        s->observed += (uint64_t)written;
+        return atom_expr2(arena, atom_symbol(arena, "fs:written"), atom_int(arena, (int64_t)len));
+    }
+    memcpy(s->buf, bytes, len);
+    s->write_len = len;
+    s->observed += (uint64_t)len;
+    return atom_expr2(arena, atom_symbol(arena, "fs:written"), atom_int(arena, (int64_t)len));
+}
+
+static Atom *stream_seek_op(Arena *arena, FsStream *s, int64_t offset, int whence) {
+    const char *path = s->cell->path ? s->cell->path : "";
+    if (s->cell->fd < 0)
+        return os_failed(arena, "seek", path, EBADF, s->observed, false);
+    if ((int64_t)(off_t)offset != offset)
+        return os_failed(arena, "seek", path, EOVERFLOW, s->observed, true);
+    if (s->write_len > 0u) {
+        int ferr = 0;
+        bool intr = false;
+        if (!stream_flush_writes(s, &ferr, &intr)) {
+            if (intr) return NULL;
+            return os_failed(arena, "seek", path, ferr, s->observed, false);
+        }
+    }
+    if (s->read_end > s->read_pos) {
+        int rerr = 0;
+        if (!stream_discard_read_ahead(s, &rerr))
+            return os_failed(arena, "seek", path, rerr, s->observed, false);
+    }
+    off_t pos = lseek(s->cell->fd, (off_t)offset, whence);
+    if (pos < 0)
+        return os_failed(arena, "seek", path, errno, s->observed, true);
+    if ((uintmax_t)pos > (uint64_t)INT64_MAX)
+        return os_failed(arena, "seek", path, EOVERFLOW, s->observed, false);
+    s->observed = (uint64_t)pos;
+    return atom_expr2(arena, atom_symbol(arena, "fs:offset"), atom_int(arena, (int64_t)pos));
+}
+
+static Atom *stream_close_op(CettaLibraryContext *ctx, Arena *arena, FsStream *s, uint64_t id) {
+    const char *path = s->cell->path ? s->cell->path : "";
+    uint64_t obs = s->observed;
+    int err = 0;
+    bool intr = false;
+    if (s->write_len > 0u) {
+        (void)stream_flush_writes(s, &err, &intr);
+    }
+    if (!s->owns_fd && s->readable && s->writable &&
+        s->read_end > s->read_pos && s->cell->fd >= 0) {
+        int rerr = 0;
+        if (!stream_discard_read_ahead(s, &rerr) && !err) err = rerr;
+    }
+    if (s->owns_fd && s->cell->fd >= 0) {
+        int status = close(s->cell->fd);
+        int cerr = errno;
+        s->cell->fd = -1;
+        if (status < 0 && !err) err = cerr;
+    }
+    s->owns_fd = false;
+    s->write_len = 0u;
+    s->read_pos = s->read_end = 0u;
+    Atom *result = intr ? NULL
+        : (err ? os_failed(arena, "close", path, err, obs, true)
+               : atom_symbol(arena, "fs:closed"));
+    (void)cetta_native_handle_close(ctx, stream_kind, id);
+    return result;
+}
+
+static bool fs_bool_arg(Atom *atom, bool *out) {
+    atom = atom_prime_held_payload(atom);
+    if (!atom) return false;
+    if (atom->kind == ATOM_GROUNDED && atom->ground.gkind == GV_BOOL) {
+        *out = atom->ground.bval;
+        return true;
+    }
+    if (atom_is_symbol(atom, "True") || atom_is_symbol(atom, "true")) {
+        *out = true;
+        return true;
+    }
+    if (atom_is_symbol(atom, "False") || atom_is_symbol(atom, "false")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool fs_buffering_arg(Atom *atom, int64_t *out, bool *overflow_out) {
+    *overflow_out = false;
+    atom = atom_prime_held_payload(atom);
+    if (!atom || atom->kind != ATOM_GROUNDED) return false;
+    if (atom->ground.gkind == GV_BIGINT) {
+        *overflow_out = true;
+        return false;
+    }
+    if (atom->ground.gkind != GV_INT) return false;
+    int64_t v = atom->ground.ival;
+    if (v < -1) return false;
+    if (v > (int64_t)CETTA_FS_STREAM_MAX_BUF) {
+        *overflow_out = true;
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static size_t fs_stream_buf_cap(int64_t buffering, const struct stat *info) {
+    if (buffering == 0) return 0u;
+    if (buffering > 0) return (size_t)buffering;
+    if (info && info->st_blksize > 1 && (size_t)info->st_blksize <= 1048576u)
+        return (size_t)info->st_blksize;
+    return CETTA_FS_STREAM_DEFAULT_BUF;
+}
+
+static void fs_fill_random_bytes(uint8_t *dst, size_t n) {
+    size_t got = 0u;
+#ifdef CETTA_FS_HAS_GETRANDOM
+    while (got < n) {
+        ssize_t r = getrandom(dst + got, n - got, 0u);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        got += (size_t)r;
+    }
+#endif
+    if (got < n) {
+        int ufd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (ufd >= 0) {
+            while (got < n) {
+                ssize_t r = read(ufd, dst + got, n - got);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (r == 0) break;
+                got += (size_t)r;
+            }
+            (void)close(ufd);
+        }
+    }
+    if (got < n) {
+        static uint64_t fallback_seq = 0u;
+        struct timespec ts = {0, 0};
+        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t state = ((uint64_t)ts.tv_sec << 32) ^ (uint64_t)ts.tv_nsec ^
+                         ((uint64_t)(uintptr_t)dst) ^ ((uint64_t)getpid() << 16) ^
+                         (++fallback_seq * 0x9e3779b97f4a7c15ULL);
+        while (got < n) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            uint64_t v = state * 0x2545f4914f6cdd1dULL;
+            for (unsigned b = 0u; b < 8u && got < n; ++b)
+                dst[got++] = (uint8_t)((v >> (b * 8u)) & 0xffu);
+        }
+    }
+}
+
+static Atom *fs_open_stream_op(CettaLibraryContext *ctx, Arena *arena,
+                               Atom **args, uint32_t nargs) {
+    if (nargs != 4u || !args[0] || !args[1] || !args[2] || !args[3])
+        return failed(arena, "fs:invalid-argument", "open-stream", "", 0, 0u, true,
+                      "expected (fs:open-stream owner mode buffering close-fd)");
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], true, true, &ref);
+    if (st == FS_FD_REF_NONE)
+        return failed(arena, "fs:invalid-handle", "open-stream", "", 0, 0u, false,
+                      "expected a live file or stream owner");
+    if (ref.is_directory)
+        return os_failed(arena, "open-stream", ref.path, EISDIR, 0u, true);
+    if (st == FS_FD_REF_CLOSED_FD || !ref.cell)
+        return os_failed(arena, "open-stream", ref.path, EBADF, 0u, true);
+
+    Atom *mode_atom = atom_prime_held_payload(args[1]);
+    bool readable = false, writable = false, seek_end = false;
+    if (atom_is_symbol(mode_atom, "read")) {
+        readable = true;
+    } else if (atom_is_symbol(mode_atom, "write")) {
+        writable = true;
+    } else if (atom_is_symbol(mode_atom, "read-write")) {
+        readable = true;
+        writable = true;
+    } else if (atom_is_symbol(mode_atom, "append")) {
+        writable = true;
+        seek_end = true;
+    } else if (atom_is_symbol(mode_atom, "append-read-write")) {
+        readable = true;
+        writable = true;
+        seek_end = true;
+    } else {
+        return failed(arena, "fs:invalid-argument", "open-stream", ref.path, 0, 0u, true,
+                      "expected mode read, write, read-write, append, or append-read-write");
+    }
+
+    int64_t buffering = 0;
+    bool buf_ov = false;
+    if (!fs_buffering_arg(args[2], &buffering, &buf_ov)) {
+        if (buf_ov)
+            return os_failed(arena, "open-stream", ref.path, EOVERFLOW, 0u, true);
+        return failed(arena, "fs:invalid-argument", "open-stream", ref.path, 0, 0u, true,
+                      "expected buffering -1 (default), 0 (unbuffered), or positive byte count");
+    }
+
+    bool close_fd = false;
+    if (!fs_bool_arg(args[3], &close_fd))
+        return failed(arena, "fs:invalid-argument", "open-stream", ref.path, 0, 0u, true,
+                      "expected boolean close-fd (True or False)");
+
+    struct stat info;
+    if (fstat(ref.fd, &info) < 0)
+        return os_failed(arena, "open-stream", ref.path, errno, 0u, true);
+    if (S_ISDIR(info.st_mode))
+        return os_failed(arena, "open-stream", ref.path, EISDIR, 0u, true);
+
+    size_t buf_cap = fs_stream_buf_cap(buffering, &info);
+    FsStream *s = calloc(1u, sizeof(*s));
+    if (!s)
+        return os_failed(arena, "open-stream", ref.path, ENOMEM, 0u, true);
+    if (buf_cap > 0u) {
+        s->buf = malloc(buf_cap);
+        if (!s->buf) {
+            free(s);
+            return os_failed(arena, "open-stream", ref.path, ENOMEM, 0u, true);
+        }
+    }
+    s->readable = readable;
+    s->writable = writable;
+    s->buf_cap = buf_cap;
+
+    uint64_t id = 0u;
+    if (!cetta_native_handle_alloc(ctx, stream_kind, s, release_stream, &id)) {
+        free(s->buf);
+        free(s);
+        return os_failed(arena, "open-stream", ref.path, ENOMEM, 0u, true);
+    }
+    s->cell = fs_fd_cell_ref(ref.cell);
+    if (close_fd) {
+        s->owns_fd = true;
+        s->cell->owner_token++;
+        s->owner_token = s->cell->owner_token;
+    }
+    if (seek_end) {
+        off_t end_pos = lseek(ref.fd, 0, SEEK_END);
+        if (end_pos >= 0) s->observed = (uint64_t)end_pos;
+    }
+    return cetta_native_handle_owned_atom(ctx, arena, stream_kind, id);
+}
+
+static Atom *fs_flush_op(CettaLibraryContext *ctx, Arena *arena,
+                         Atom **args, uint32_t nargs) {
+    if (nargs != 1u || !args[0])
+        return failed(arena, "fs:invalid-argument", "flush", "", 0, 0u, true,
+                      "expected (fs:flush owner)");
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], false, true, &ref);
+    if (st == FS_FD_REF_NONE)
+        return failed(arena, "fs:invalid-handle", "flush", "", 0, 0u, false,
+                      "expected a live file or stream owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "flush", ref.path, EBADF, ref.observed, false);
+    if (ref.stream) {
+        if (ref.stream->write_len > 0u) {
+            int ferr = 0;
+            bool intr = false;
+            if (!stream_flush_writes(ref.stream, &ferr, &intr)) {
+                if (intr) return NULL;
+                return os_failed(arena, "flush", ref.path, ferr, ref.stream->observed, false);
+            }
+        }
+        if (ref.stream->readable && ref.stream->writable &&
+            ref.stream->read_end > ref.stream->read_pos) {
+            int rerr = 0;
+            if (!stream_discard_read_ahead(ref.stream, &rerr))
+                return os_failed(arena, "flush", ref.path, rerr, ref.stream->observed, false);
+        }
+    }
+    return atom_symbol(arena, "fs:flushed");
+}
+
+static Atom *fs_tell_op(CettaLibraryContext *ctx, Arena *arena,
+                        Atom **args, uint32_t nargs) {
+    if (nargs != 1u || !args[0])
+        return failed(arena, "fs:invalid-argument", "tell", "", 0, 0u, true,
+                      "expected (fs:tell owner)");
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], false, true, &ref);
+    if (st == FS_FD_REF_NONE)
+        return failed(arena, "fs:invalid-handle", "tell", "", 0, 0u, false,
+                      "expected a live file or stream owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "tell", ref.path, EBADF, ref.observed, false);
+    if (ref.stream) {
+        int64_t pos = 0;
+        int err = 0;
+        if (!stream_tell_pos(ref.stream, &pos, &err))
+            return os_failed(arena, "tell", ref.path, err, ref.observed, false);
+        return atom_expr2(arena, atom_symbol(arena, "fs:offset"), atom_int(arena, pos));
+    }
+    off_t pos = lseek(ref.fd, 0, SEEK_CUR);
+    if (pos < 0)
+        return os_failed(arena, "tell", ref.path, errno, ref.observed, ref.position_known);
+    if ((uintmax_t)pos > (uint64_t)INT64_MAX)
+        return os_failed(arena, "tell", ref.path, EOVERFLOW, ref.observed, false);
+    return atom_expr2(arena, atom_symbol(arena, "fs:offset"), atom_int(arena, (int64_t)pos));
+}
+
+static Atom *fs_fd_number_op(CettaLibraryContext *ctx, Arena *arena,
+                             Atom **args, uint32_t nargs) {
+    if (nargs != 1u || !args[0])
+        return failed(arena, "fs:invalid-argument", "fd-number", "", 0, 0u, true,
+                      "expected (fs:fd-number owner)");
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], true, true, &ref);
+    if (st == FS_FD_REF_NONE)
+        return failed(arena, "fs:invalid-handle", "fd-number", "", 0, 0u, false,
+                      "expected a live file, stream, or directory owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "fd-number", ref.path, EBADF, ref.observed, false);
+    return atom_expr2(arena, atom_symbol(arena, "fs:fd-observed"), atom_int(arena, (int64_t)ref.fd));
+}
+
+static Atom *fs_open_temp_file_op(CettaLibraryContext *ctx, Arena *arena,
+                                  Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "open-temp-file", "", 0, 0u, true,
+                      "expected (fs:open-temp-file dir-or-default buffering)");
+    int64_t buffering = 0;
+    bool buf_ov = false;
+    if (!fs_buffering_arg(args[1], &buffering, &buf_ov)) {
+        if (buf_ov)
+            return os_failed(arena, "open-temp-file", "", EOVERFLOW, 0u, true);
+        return failed(arena, "fs:invalid-argument", "open-temp-file", "", 0, 0u, true,
+                      "expected buffering -1 (default), 0 (unbuffered), or positive byte count");
+    }
+
+    Atom *dir_atom = atom_prime_held_payload(args[0]);
+    int dfd = -1;
+    bool close_dirfd = false;
+    const char *dir_label = "";
+    uint64_t dir_id = 0u;
+    if (atom_is_symbol(dir_atom, "default")) {
+        const char *env_tmp = getenv("TMPDIR");
+        dir_label = (env_tmp && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+        dfd = open_owned(dir_label, O_RDONLY | O_DIRECTORY, 0);
+        if (dfd < 0) {
+            if (errno == EINTR && eval_native_interrupted()) return NULL;
+            return os_failed(arena, "open-temp-file", dir_label, errno, 0u, true);
+        }
+        close_dirfd = true;
+    } else if (cetta_native_handle_arg(dir_atom, directory_kind, &dir_id)) {
+        FsCursor *dcur = cetta_native_handle_get(ctx, directory_kind, dir_id);
+        if (!dcur || !dcur->directory)
+            return failed(arena, "fs:invalid-handle", "open-temp-file", "", 0, 0u, false,
+                          "expected default, a directory path, or a live directory-reader owner");
+        dfd = dirfd(dcur->directory);
+        dir_label = dcur->path ? dcur->path : "";
+        if (dfd < 0)
+            return os_failed(arena, "open-temp-file", dir_label, EBADF, 0u, true);
+    } else {
+        const char *dir_path = path_arg(dir_atom);
+        if (!dir_path)
+            return failed(arena, "fs:invalid-argument", "open-temp-file", "", 0, 0u, true,
+                          "expected default, a NUL-free directory path, or a live directory-reader owner");
+        dir_label = dir_path;
+        dfd = open_owned(dir_path, O_RDONLY | O_DIRECTORY, 0);
+        if (dfd < 0) {
+            if (errno == EINTR && eval_native_interrupted()) return NULL;
+            return os_failed(arena, "open-temp-file", dir_label, errno, 0u, true);
+        }
+        close_dirfd = true;
+    }
+
+    int fd = -1;
+    int saved_err = 0;
+#ifdef O_TMPFILE
+    fd = open_owned_at(dfd, ".", O_TMPFILE | O_RDWR | O_EXCL, 0600);
+    saved_err = errno;
+    if (fd < 0 && saved_err == EINTR && eval_native_interrupted()) {
+        if (close_dirfd) (void)close(dfd);
+        return NULL;
+    }
+    bool need_fallback = (fd < 0 && (saved_err == EOPNOTSUPP || saved_err == EISDIR ||
+                                     saved_err == ENOENT || saved_err == EACCES ||
+                                     saved_err == EINVAL));
+#else
+    bool need_fallback = true;
+#endif
+    if (need_fallback) {
+        static const char hex[] = "0123456789abcdef";
+        for (unsigned attempt = 0u; attempt < 64u; ++attempt) {
+            uint8_t rnd[16];
+            fs_fill_random_bytes(rnd, sizeof(rnd));
+            char name[48];
+            memcpy(name, ".tmp-", 5u);
+            for (size_t i = 0u; i < sizeof(rnd); ++i) {
+                name[5u + i * 2u] = hex[(rnd[i] >> 4) & 0xfu];
+                name[5u + i * 2u + 1u] = hex[rnd[i] & 0xfu];
+            }
+            name[5u + 32u] = '\0';
+            fd = open_owned_at(dfd, name, O_RDWR | O_CREAT | O_EXCL, 0600);
+            if (fd < 0) {
+                saved_err = errno;
+                if (saved_err == EINTR && eval_native_interrupted()) {
+                    if (close_dirfd) (void)close(dfd);
+                    return NULL;
+                }
+                if (saved_err == EEXIST) continue;
+                break;
+            }
+            if (unlinkat(dfd, name, 0) < 0) {
+                saved_err = errno;
+                (void)close(fd);
+                fd = -1;
+            }
+            break;
+        }
+    }
+    if (close_dirfd) (void)close(dfd);
+    if (fd < 0)
+        return os_failed(arena, "open-temp-file", dir_label, saved_err ? saved_err : EIO, 0u, true);
+
+    struct stat info;
+    if (fstat(fd, &info) < 0) {
+        int code = errno;
+        (void)close(fd);
+        return os_failed(arena, "open-temp-file", dir_label, code, 0u, true);
+    }
+    size_t buf_cap = fs_stream_buf_cap(buffering, &info);
+    FsFdCell *cell = fs_fd_cell_new(fd, "<temporary>");
+    if (!cell) {
+        (void)close(fd);
+        return os_failed(arena, "open-temp-file", dir_label, ENOMEM, 0u, true);
+    }
+    FsStream *s = calloc(1u, sizeof(*s));
+    if (!s) {
+        fs_fd_cell_unref(cell);
+        return os_failed(arena, "open-temp-file", dir_label, ENOMEM, 0u, true);
+    }
+    if (buf_cap > 0u) {
+        s->buf = malloc(buf_cap);
+        if (!s->buf) {
+            free(s);
+            fs_fd_cell_unref(cell);
+            return os_failed(arena, "open-temp-file", dir_label, ENOMEM, 0u, true);
+        }
+    }
+    s->cell = cell;
+    s->owns_fd = true;
+    s->owner_token = cell->owner_token;
+    s->readable = true;
+    s->writable = true;
+    s->buf_cap = buf_cap;
+
+    uint64_t id = 0u;
+    if (!cetta_native_handle_alloc(ctx, stream_kind, s, release_stream, &id)) {
+        release_stream(s);
+        return os_failed(arena, "open-temp-file", dir_label, ENOMEM, 0u, true);
+    }
+    return cetta_native_handle_owned_atom(ctx, arena, stream_kind, id);
 }
 
 /* ── Descriptor-relative (*at), descriptor stat/truncate/fchown, and xattr ── */
@@ -2418,30 +3366,6 @@ static bool fs_resolve_dir_owner(CettaLibraryContext *ctx, Atom *arg,
     if (dfd < 0) return false;
     *dfd_out = dfd;
     *base_path_out = cursor->path;
-    return true;
-}
-
-static bool fs_resolve_fd_cursor(CettaLibraryContext *ctx, Atom *arg,
-                                 bool allow_dir, bool require_writable,
-                                 FsCursor **cursor_out) {
-    arg = atom_prime_held_payload(arg);
-    if (!arg) return false;
-    uint64_t id = 0u;
-    const char *kind = NULL;
-    if (cetta_native_handle_arg(arg, read_write_kind, &id))
-        kind = read_write_kind;
-    else if (cetta_native_handle_arg(arg, writer_kind, &id))
-        kind = writer_kind;
-    else if (!require_writable && cetta_native_handle_arg(arg, file_kind, &id))
-        kind = file_kind;
-    else if (!require_writable && allow_dir && cetta_native_handle_arg(arg, directory_kind, &id))
-        kind = directory_kind;
-    else
-        return false;
-    FsCursor *cursor = cetta_native_handle_get(ctx, kind, id);
-    if (!cursor || cursor_fd(cursor) < 0)
-        return false;
-    *cursor_out = cursor;
     return true;
 }
 
@@ -2590,15 +3514,18 @@ static Atom *fs_fd_stat_op(CettaLibraryContext *ctx, Arena *arena,
     if (nargs != 1u || !args[0])
         return failed(arena, "fs:invalid-argument", "fd-stat", "", 0, 0u, true,
                       "expected (fs:fd-stat owner)");
-    FsCursor *cursor = NULL;
-    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], true, true, &ref);
+    if (st == FS_FD_REF_NONE)
         return failed(arena, "fs:invalid-handle", "fd-stat", "", 0, 0u, false,
-                      "expected a live file or directory owner");
+                      "expected a live file, stream, or directory owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "fd-stat", ref.path, EBADF, ref.observed, false);
     struct stat info;
-    if (fstat(cursor_fd(cursor), &info) < 0)
-        return os_failed(arena, "fd-stat", cursor->path, errno, cursor->observed, !cursor->fault);
-    return fs_stat_observed_value(arena, &info, "fd-stat", cursor->path,
-                                  cursor->observed, !cursor->fault);
+    if (fstat(ref.fd, &info) < 0)
+        return os_failed(arena, "fd-stat", ref.path, errno, ref.observed, ref.position_known);
+    return fs_stat_observed_value(arena, &info, "fd-stat", ref.path,
+                                  ref.observed, ref.position_known);
 }
 
 static Atom *fs_stat_at_op(CettaLibraryContext *ctx, Arena *arena,
@@ -2668,29 +3595,67 @@ static Atom *fs_truncate_op(CettaLibraryContext *ctx, Arena *arena,
                             Atom **args, uint32_t nargs) {
     if (nargs != 2u || !args[0] || !args[1])
         return failed(arena, "fs:invalid-argument", "truncate", "", 0, 0u, true,
-                      "expected (fs:truncate owner length)");
-    FsCursor *cursor = NULL;
-    if (!fs_resolve_fd_cursor(ctx, args[0], false, true, &cursor))
+                      "expected (fs:truncate owner length-or-current)");
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], false, true, &ref);
+    if (st == FS_FD_REF_NONE)
         return failed(arena, "fs:invalid-handle", "truncate", "", 0, 0u, false,
-                      "expected a live writable file owner");
+                      "expected a live writable file or stream owner");
+    if (ref.stream) {
+        if (!ref.stream->writable)
+            return failed(arena, "fs:invalid-argument", "truncate", ref.path, 0,
+                          ref.observed, true, "stream is not writable");
+    } else if (!ref.writable) {
+        return failed(arena, "fs:invalid-handle", "truncate", "", 0, 0u, false,
+                      "expected a live writable file or stream owner");
+    }
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "truncate", ref.path, EBADF, ref.observed, false);
     Atom *len_atom = atom_prime_held_payload(args[1]);
-    if (!len_atom || len_atom->kind != ATOM_GROUNDED)
-        return failed(arena, "fs:invalid-argument", "truncate", cursor->path, 0,
-                      cursor->observed, !cursor->fault, "expected a nonnegative integer length");
-    if (len_atom->ground.gkind == GV_BIGINT)
-        return os_failed(arena, "truncate", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
-    if (len_atom->ground.gkind != GV_INT || len_atom->ground.ival < 0)
-        return failed(arena, "fs:invalid-argument", "truncate", cursor->path, 0,
-                      cursor->observed, !cursor->fault, "expected a nonnegative integer length");
-    int64_t len = len_atom->ground.ival;
-    if ((int64_t)(off_t)len != len)
-        return os_failed(arena, "truncate", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+    bool use_current = atom_is_symbol(len_atom, "current");
+    int64_t explicit_len = 0;
+    if (!use_current) {
+        if (!len_atom || len_atom->kind != ATOM_GROUNDED)
+            return failed(arena, "fs:invalid-argument", "truncate", ref.path, 0,
+                          ref.observed, ref.position_known,
+                          "expected a nonnegative integer length or current");
+        if (len_atom->ground.gkind == GV_BIGINT)
+            return os_failed(arena, "truncate", ref.path, EOVERFLOW, ref.observed, ref.position_known);
+        if (len_atom->ground.gkind != GV_INT || len_atom->ground.ival < 0)
+            return failed(arena, "fs:invalid-argument", "truncate", ref.path, 0,
+                          ref.observed, ref.position_known,
+                          "expected a nonnegative integer length or current");
+        explicit_len = len_atom->ground.ival;
+        if ((int64_t)(off_t)explicit_len != explicit_len)
+            return os_failed(arena, "truncate", ref.path, EOVERFLOW, ref.observed, ref.position_known);
+    }
+    if (ref.stream) {
+        if (ref.stream->write_len > 0u) {
+            int ferr = 0;
+            bool intr = false;
+            if (!stream_flush_writes(ref.stream, &ferr, &intr)) {
+                if (intr) return NULL;
+                return os_failed(arena, "truncate", ref.path, ferr, ref.stream->observed, false);
+            }
+        }
+        if (ref.stream->read_end > ref.stream->read_pos) {
+            int rerr = 0;
+            if (!stream_discard_read_ahead(ref.stream, &rerr))
+                return os_failed(arena, "truncate", ref.path, rerr, ref.stream->observed, false);
+        }
+    }
+    off_t target = (off_t)explicit_len;
+    if (use_current) {
+        target = lseek(ref.fd, 0, SEEK_CUR);
+        if (target < 0)
+            return os_failed(arena, "truncate", ref.path, errno, ref.observed, ref.position_known);
+    }
     int status;
-    do status = ftruncate(cursor->fd, (off_t)len);
+    do status = ftruncate(ref.fd, target);
     while (status < 0 && errno == EINTR && !eval_native_interrupted());
     if (status < 0) {
         if (errno == EINTR && eval_native_interrupted()) return NULL;
-        return os_failed(arena, "truncate", cursor->path, errno, cursor->observed, !cursor->fault);
+        return os_failed(arena, "truncate", ref.path, errno, ref.observed, ref.position_known);
     }
     return atom_symbol(arena, "fs:truncated");
 }
@@ -2722,25 +3687,28 @@ static Atom *fs_set_owner_op(CettaLibraryContext *ctx, Arena *arena,
     if (nargs != 3u || !args[0] || !args[1] || !args[2])
         return failed(arena, "fs:invalid-argument", "set-owner", "", 0, 0u, true,
                       "expected (fs:set-owner owner uid gid)");
-    FsCursor *cursor = NULL;
-    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], true, true, &ref);
+    if (st == FS_FD_REF_NONE)
         return failed(arena, "fs:invalid-handle", "set-owner", "", 0, 0u, false,
-                      "expected a live file or directory owner");
+                      "expected a live file, stream, or directory owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "set-owner", ref.path, EBADF, ref.observed, false);
     uint32_t uid = 0u, gid = 0u;
     bool uid_ov = false, gid_ov = false;
     bool uid_ok = fs_id_arg(args[1], &uid, &uid_ov);
     bool gid_ok = fs_id_arg(args[2], &gid, &gid_ov);
     if (uid_ov || gid_ov)
-        return os_failed(arena, "set-owner", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+        return os_failed(arena, "set-owner", ref.path, EOVERFLOW, ref.observed, ref.position_known);
     if (!uid_ok || !gid_ok)
-        return failed(arena, "fs:invalid-argument", "set-owner", cursor->path, 0,
-                      cursor->observed, !cursor->fault, "expected integer uid and gid (or -1)");
+        return failed(arena, "fs:invalid-argument", "set-owner", ref.path, 0,
+                      ref.observed, ref.position_known, "expected integer uid and gid (or -1)");
     int status;
-    do status = fchown(cursor_fd(cursor), (uid_t)uid, (gid_t)gid);
+    do status = fchown(ref.fd, (uid_t)uid, (gid_t)gid);
     while (status < 0 && errno == EINTR && !eval_native_interrupted());
     if (status < 0) {
         if (errno == EINTR && eval_native_interrupted()) return NULL;
-        return os_failed(arena, "set-owner", cursor->path, errno, cursor->observed, !cursor->fault);
+        return os_failed(arena, "set-owner", ref.path, errno, ref.observed, ref.position_known);
     }
     return atom_symbol(arena, "fs:owner-set");
 }
@@ -2750,43 +3718,46 @@ static Atom *fs_fd_getxattr_op(CettaLibraryContext *ctx, Arena *arena,
     if (nargs != 2u || !args[0] || !args[1])
         return failed(arena, "fs:invalid-argument", "fd-getxattr", "", 0, 0u, true,
                       "expected (fs:fd-getxattr owner attribute-name)");
-    FsCursor *cursor = NULL;
-    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], true, true, &ref);
+    if (st == FS_FD_REF_NONE)
         return failed(arena, "fs:invalid-handle", "fd-getxattr", "", 0, 0u, false,
-                      "expected a live file or directory owner");
+                      "expected a live file, stream, or directory owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "fd-getxattr", ref.path, EBADF, ref.observed, false);
     const char *attr = path_arg(atom_prime_held_payload(args[1]));
     if (!attr)
-        return failed(arena, "fs:invalid-argument", "fd-getxattr", cursor->path, 0,
-                      cursor->observed, !cursor->fault, "expected a NUL-free attribute name");
+        return failed(arena, "fs:invalid-argument", "fd-getxattr", ref.path, 0,
+                      ref.observed, ref.position_known, "expected a NUL-free attribute name");
 #ifdef CETTA_FS_HAS_XATTR
-    int fd = cursor_fd(cursor);
+    int fd = ref.fd;
     for (unsigned attempt = 0u; attempt < 8u; ++attempt) {
         ssize_t needed = fgetxattr(fd, attr, NULL, 0u);
         if (needed < 0)
-            return os_failed(arena, "fd-getxattr", cursor->path, errno, cursor->observed, !cursor->fault);
+            return os_failed(arena, "fd-getxattr", ref.path, errno, ref.observed, ref.position_known);
         if (needed == 0)
             return atom_expr2(arena, atom_symbol(arena, "fs:xattr-value"), atom_string_n(arena, "", 0u));
         if ((size_t)needed > (size_t)CETTA_STRING_BYTES_MAX)
-            return os_failed(arena, "fd-getxattr", cursor->path, EOVERFLOW, cursor->observed, !cursor->fault);
+            return os_failed(arena, "fd-getxattr", ref.path, EOVERFLOW, ref.observed, ref.position_known);
         char *buf = malloc((size_t)needed);
         if (!buf)
-            return os_failed(arena, "fd-getxattr", cursor->path, ENOMEM, cursor->observed, !cursor->fault);
+            return os_failed(arena, "fd-getxattr", ref.path, ENOMEM, ref.observed, ref.position_known);
         ssize_t got = fgetxattr(fd, attr, buf, (size_t)needed);
         if (got < 0) {
             int code = errno;
             free(buf);
             if (code == ERANGE) continue;
-            return os_failed(arena, "fd-getxattr", cursor->path, code, cursor->observed, !cursor->fault);
+            return os_failed(arena, "fd-getxattr", ref.path, code, ref.observed, ref.position_known);
         }
         Atom *res = atom_expr2(arena, atom_symbol(arena, "fs:xattr-value"),
                                atom_string_n(arena, buf, (size_t)got));
         free(buf);
         return res;
     }
-    return os_failed(arena, "fd-getxattr", cursor->path, ERANGE, cursor->observed, !cursor->fault);
+    return os_failed(arena, "fd-getxattr", ref.path, ERANGE, ref.observed, ref.position_known);
 #else
     (void)attr;
-    return os_failed(arena, "fd-getxattr", cursor->path, ENOTSUP, cursor->observed, !cursor->fault);
+    return os_failed(arena, "fd-getxattr", ref.path, ENOTSUP, ref.observed, ref.position_known);
 #endif
 }
 
@@ -2795,36 +3766,39 @@ static Atom *fs_fd_setxattr_op(CettaLibraryContext *ctx, Arena *arena,
     if (nargs != 3u || !args[0] || !args[1] || !args[2])
         return failed(arena, "fs:invalid-argument", "fd-setxattr", "", 0, 0u, true,
                       "expected (fs:fd-setxattr owner attribute-name value)");
-    FsCursor *cursor = NULL;
-    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], true, true, &ref);
+    if (st == FS_FD_REF_NONE)
         return failed(arena, "fs:invalid-handle", "fd-setxattr", "", 0, 0u, false,
-                      "expected a live file or directory owner");
+                      "expected a live file, stream, or directory owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "fd-setxattr", ref.path, EBADF, ref.observed, false);
     const char *attr = path_arg(atom_prime_held_payload(args[1]));
     if (!attr)
-        return failed(arena, "fs:invalid-argument", "fd-setxattr", cursor->path, 0,
-                      cursor->observed, !cursor->fault, "expected a NUL-free attribute name");
+        return failed(arena, "fs:invalid-argument", "fd-setxattr", ref.path, 0,
+                      ref.observed, ref.position_known, "expected a NUL-free attribute name");
     const char *val = NULL;
     size_t val_len = 0u;
     uint8_t *owned_val = NULL;
     int berr = 0;
     if (!fs_glob_bytes_arg(args[2], &val, &val_len, &owned_val, &berr)) {
         if (berr)
-            return os_failed(arena, "fd-setxattr", cursor->path, berr, cursor->observed, !cursor->fault);
-        return failed(arena, "fs:invalid-argument", "fd-setxattr", cursor->path, 0,
-                      cursor->observed, !cursor->fault,
+            return os_failed(arena, "fd-setxattr", ref.path, berr, ref.observed, ref.position_known);
+        return failed(arena, "fs:invalid-argument", "fd-setxattr", ref.path, 0,
+                      ref.observed, ref.position_known,
                       "expected a raw byte string or dense rank-1 U8 byte tensor value");
     }
 #ifdef CETTA_FS_HAS_XATTR
-    int status = fsetxattr(cursor_fd(cursor), attr, val ? val : "", val_len, 0);
+    int status = fsetxattr(ref.fd, attr, val ? val : "", val_len, 0);
     int code = errno;
     free(owned_val);
     if (status < 0)
-        return os_failed(arena, "fd-setxattr", cursor->path, code, cursor->observed, !cursor->fault);
+        return os_failed(arena, "fd-setxattr", ref.path, code, ref.observed, ref.position_known);
     return atom_symbol(arena, "fs:xattr-set");
 #else
     free(owned_val);
     (void)attr;
-    return os_failed(arena, "fd-setxattr", cursor->path, ENOTSUP, cursor->observed, !cursor->fault);
+    return os_failed(arena, "fd-setxattr", ref.path, ENOTSUP, ref.observed, ref.position_known);
 #endif
 }
 
@@ -2833,21 +3807,24 @@ static Atom *fs_fd_removexattr_op(CettaLibraryContext *ctx, Arena *arena,
     if (nargs != 2u || !args[0] || !args[1])
         return failed(arena, "fs:invalid-argument", "fd-removexattr", "", 0, 0u, true,
                       "expected (fs:fd-removexattr owner attribute-name)");
-    FsCursor *cursor = NULL;
-    if (!fs_resolve_fd_cursor(ctx, args[0], true, false, &cursor))
+    FsFdRef ref;
+    FsFdRefStatus st = fs_resolve_fd_ref(ctx, args[0], true, true, &ref);
+    if (st == FS_FD_REF_NONE)
         return failed(arena, "fs:invalid-handle", "fd-removexattr", "", 0, 0u, false,
-                      "expected a live file or directory owner");
+                      "expected a live file, stream, or directory owner");
+    if (st == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "fd-removexattr", ref.path, EBADF, ref.observed, false);
     const char *attr = path_arg(atom_prime_held_payload(args[1]));
     if (!attr)
-        return failed(arena, "fs:invalid-argument", "fd-removexattr", cursor->path, 0,
-                      cursor->observed, !cursor->fault, "expected a NUL-free attribute name");
+        return failed(arena, "fs:invalid-argument", "fd-removexattr", ref.path, 0,
+                      ref.observed, ref.position_known, "expected a NUL-free attribute name");
 #ifdef CETTA_FS_HAS_XATTR
-    if (fremovexattr(cursor_fd(cursor), attr) < 0)
-        return os_failed(arena, "fd-removexattr", cursor->path, errno, cursor->observed, !cursor->fault);
+    if (fremovexattr(ref.fd, attr) < 0)
+        return os_failed(arena, "fd-removexattr", ref.path, errno, ref.observed, ref.position_known);
     return atom_symbol(arena, "fs:xattr-removed");
 #else
     (void)attr;
-    return os_failed(arena, "fd-removexattr", cursor->path, ENOTSUP, cursor->observed, !cursor->fault);
+    return os_failed(arena, "fd-removexattr", ref.path, ENOTSUP, ref.observed, ref.position_known);
 #endif
 }
 
@@ -2897,11 +3874,18 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         bool fd_getxattr_op = atom_is_symbol(head, "__cetta_lib_fs_fd_getxattr");
         bool fd_setxattr_op = atom_is_symbol(head, "__cetta_lib_fs_fd_setxattr");
         bool fd_removexattr_op = atom_is_symbol(head, "__cetta_lib_fs_fd_removexattr");
+        bool open_stream_op = atom_is_symbol(head, "__cetta_lib_fs_open_stream");
+        bool flush_op = atom_is_symbol(head, "__cetta_lib_fs_flush");
+        bool tell_op = atom_is_symbol(head, "__cetta_lib_fs_tell");
+        bool open_temp_file_op = atom_is_symbol(head, "__cetta_lib_fs_open_temp_file");
+        bool fd_number_op = atom_is_symbol(head, "__cetta_lib_fs_fd_number");
         if (!abi && !apply && !glob_op && !os_encode_op && !os_decode_op &&
             !make_dir_op && !stream_info_op && !open_dir_at_op && !make_dir_at_op &&
             !open_at_op && !fd_stat_op && !stat_at_op && !rename_at_op &&
             !remove_at_op && !truncate_op && !set_owner_op &&
-            !fd_getxattr_op && !fd_setxattr_op && !fd_removexattr_op) return false;
+            !fd_getxattr_op && !fd_setxattr_op && !fd_removexattr_op &&
+            !open_stream_op && !flush_op && !tell_op &&
+            !open_temp_file_op && !fd_number_op) return false;
         if (eval_native_interrupted()) {
             *out = cetta_call_interrupted();
             return true;
@@ -2923,6 +3907,11 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
             fd_getxattr_op ? fs_fd_getxattr_op(ctx, arena, args, nargs) :
             fd_setxattr_op ? fs_fd_setxattr_op(ctx, arena, args, nargs) :
             fd_removexattr_op ? fs_fd_removexattr_op(ctx, arena, args, nargs) :
+            open_stream_op ? fs_open_stream_op(ctx, arena, args, nargs) :
+            flush_op ? fs_flush_op(ctx, arena, args, nargs) :
+            tell_op ? fs_tell_op(ctx, arena, args, nargs) :
+            open_temp_file_op ? fs_open_temp_file_op(ctx, arena, args, nargs) :
+            fd_number_op ? fs_fd_number_op(ctx, arena, args, nargs) :
             abi && nargs == 1u ? landlock_abi(arena) :
             apply && nargs == 2u ? landlock_apply(arena, args[0], args[1]) :
             os_failed(arena, "landlock-arguments", "", EINVAL, 0, true);
@@ -3059,6 +4048,105 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         } else value = walk_current(arena, walk);
         goto completed;
     }
+    if (op != g_builtin_syms.lib_fs_next_entry &&
+        cetta_native_handle_arg(atom_prime_held_payload(args[0]), stream_kind, &id)) {
+        FsStream *stream = cetta_native_handle_get(ctx, stream_kind, id);
+        if (!stream || !stream->cell) goto handle;
+        path = stream->cell->path ? stream->cell->path : "";
+        observed = stream->observed;
+        position_known = true;
+        if (op == g_builtin_syms.lib_fs_close) {
+            value = stream_close_op(ctx, arena, stream, id);
+        } else if (op == g_builtin_syms.lib_fs_write_all) {
+            const char *raw = NULL;
+            size_t len = 0u;
+            uint8_t *owned_buf = NULL;
+            int berr = 0;
+            Atom *payload = atom_prime_held_payload(args[1]);
+            if (payload && payload->kind == ATOM_SYMBOL && (raw = atom_name_cstr(payload))) {
+                len = strlen(raw);
+            } else if (!fs_glob_bytes_arg(args[1], &raw, &len, &owned_buf, &berr)) {
+                if (berr) {
+                    value = os_failed(arena, name, path, berr, observed, true);
+                    goto completed;
+                }
+                goto argument;
+            }
+            value = stream_write_op(arena, stream, (const uint8_t *)(raw ? raw : ""), len);
+            free(owned_buf);
+        } else if (op == g_builtin_syms.lib_fs_sync) {
+            int fd = stream->cell->fd;
+            if (fd < 0) value = os_failed(arena, name, path, EBADF, observed, false);
+            else {
+                int status;
+                do status = fsync(fd);
+                while (status < 0 && errno == EINTR && !eval_native_interrupted());
+                value = status < 0
+                    ? (errno == EINTR && eval_native_interrupted() ? NULL
+                       : os_failed(arena, name, path, errno, observed, true))
+                    : atom_symbol(arena, "fs:synced");
+            }
+        } else if (op == g_builtin_syms.lib_fs_set_mode) {
+            mode_t mode;
+            if (!mode_arg(atom_prime_held_payload(args[1]), &mode)) goto argument;
+            int fd = stream->cell->fd;
+            if (fd < 0) value = os_failed(arena, name, path, EBADF, observed, false);
+            else {
+                int status;
+                do status = fchmod(fd, mode);
+                while (status < 0 && errno == EINTR && !eval_native_interrupted());
+                value = status < 0
+                    ? (errno == EINTR && eval_native_interrupted() ? NULL
+                       : os_failed(arena, name, path, errno, observed, true))
+                    : atom_symbol(arena, "fs:mode-set");
+            }
+        } else if (op == g_builtin_syms.lib_fs_lock || op == g_builtin_syms.lib_fs_unlock) {
+            int operation = LOCK_UN;
+            if (op == g_builtin_syms.lib_fs_lock) {
+                Atom *lm = atom_prime_held_payload(args[1]);
+                bool exclusive = atom_is_symbol(lm, "exclusive") || atom_is_symbol(lm, "exclusive-nowait");
+                bool nowait = atom_is_symbol(lm, "exclusive-nowait") || atom_is_symbol(lm, "shared-nowait");
+                if (!exclusive && !nowait && !atom_is_symbol(lm, "shared")) goto argument;
+                operation = (exclusive ? LOCK_EX : LOCK_SH) | (nowait ? LOCK_NB : 0);
+            }
+            int fd = stream->cell->fd;
+            if (fd < 0) value = os_failed(arena, name, path, EBADF, observed, false);
+            else {
+                int status;
+                do status = flock(fd, operation);
+                while (status < 0 && errno == EINTR && !eval_native_interrupted());
+                if (status < 0 && (operation & LOCK_NB) && errno == EWOULDBLOCK)
+                    value = atom_symbol(arena, "fs:held");
+                else if (status < 0)
+                    value = (errno == EINTR && eval_native_interrupted()) ? NULL
+                        : os_failed(arena, name, path, errno, observed, true);
+                else
+                    value = atom_symbol(arena, operation == LOCK_UN ? "fs:unlocked" : "fs:locked");
+            }
+        } else if (op == g_builtin_syms.lib_fs_seek) {
+            int whence;
+            if (!seek_whence(atom_prime_held_payload(args[2]), &whence)) goto argument;
+            Atom *off_atom = atom_prime_held_payload(args[1]);
+            if (off_atom && off_atom->kind == ATOM_GROUNDED && off_atom->ground.gkind == GV_BIGINT) {
+                value = os_failed(arena, "seek", path, EOVERFLOW, observed, true);
+            } else if (off_atom && off_atom->kind == ATOM_GROUNDED && off_atom->ground.gkind == GV_INT) {
+                value = stream_seek_op(arena, stream, off_atom->ground.ival, whence);
+            } else goto argument;
+        } else {
+            Atom *req_atom = atom_prime_held_payload(args[1]);
+            if (!req_atom || req_atom->kind != ATOM_GROUNDED ||
+                req_atom->ground.gkind != GV_INT || req_atom->ground.ival < 0) goto argument;
+            if (nargs == 3u) {
+                Atom *off_atom = atom_prime_held_payload(args[2]);
+                if (!off_atom || off_atom->kind != ATOM_GROUNDED ||
+                    off_atom->ground.gkind != GV_INT || off_atom->ground.ival < 0) goto argument;
+                value = stream_read_at_op(arena, stream, req_atom->ground.ival, off_atom->ground.ival);
+            } else {
+                value = stream_read_op(arena, stream, req_atom->ground.ival);
+            }
+        }
+        goto completed;
+    }
     const char *kind = op == g_builtin_syms.lib_fs_next_entry ? directory_kind :
         op == g_builtin_syms.lib_fs_write_all ? writer_kind : file_kind;
     /* Read-write owners support every file reader and writer operation. */
@@ -3081,12 +4169,33 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
     observed = cursor->observed;
     position_known = !cursor->fault;
     if (op == g_builtin_syms.lib_fs_close) {
-        int status = cursor->directory ? closedir(cursor->directory) : close(cursor->fd);
-        int code = errno;
-        cursor->directory = NULL;
-        cursor->fd = -1;
-        value = status < 0 ? os_failed(arena, name, cursor->path, code, cursor->observed, true)
-                          : atom_symbol(arena, "fs:closed");
+        if (cursor->directory) {
+            int status = closedir(cursor->directory);
+            int code = errno;
+            cursor->directory = NULL;
+            cursor->fd = -1;
+            value = status < 0 ? os_failed(arena, name, cursor->path, code, cursor->observed, true)
+                              : atom_symbol(arena, "fs:closed");
+        } else if (cursor->cell) {
+            int fd = cursor->cell->fd;
+            cursor->owns_fd = false;
+            cursor->fd = -1;
+            if (fd < 0) {
+                value = os_failed(arena, name, cursor->path, EBADF, cursor->observed, true);
+            } else {
+                int status = close(fd);
+                int code = errno;
+                cursor->cell->fd = -1;
+                value = status < 0 ? os_failed(arena, name, cursor->path, code, cursor->observed, true)
+                                  : atom_symbol(arena, "fs:closed");
+            }
+        } else {
+            int status = close(cursor->fd);
+            int code = errno;
+            cursor->fd = -1;
+            value = status < 0 ? os_failed(arena, name, cursor->path, code, cursor->observed, true)
+                              : atom_symbol(arena, "fs:closed");
+        }
         (void)cetta_native_handle_close(ctx, kind, id);
     } else if (op == g_builtin_syms.lib_fs_next_entry) value = next_entry(arena, cursor);
     else if (op == g_builtin_syms.lib_fs_write_all) {
@@ -3142,6 +4251,6 @@ argument:
                    "seek whence (set/current/end), text, write flags, access permissions, mode, "
                    "lock mode or follow/no-follow (or -modified, -permissions) policy");
 completed:
-    *out = cetta_call_completed_value(value);
+    *out = value ? cetta_call_completed_value(value) : cetta_call_interrupted();
     return true;
 }
