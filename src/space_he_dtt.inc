@@ -1328,6 +1328,92 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
     bindings_free(&bound);
 }
 
+/* The typings of `from`, appended to `to`. */
+static void dtt_typings_move(DttTypings *to, const DttTypings *from) {
+    for (uint32_t i = 0u; i < from->len; i++) {
+        const DttTyping *t = &from->items[i];
+        dtt_typings_push_context(to, t->type, t->kind, t->error, &t->vars,
+                                 t->tuple_heads);
+    }
+}
+
+/* The argument positions whose rejection names a parameter type that still
+ * has variables, as a mask: such a parameter may be met once later
+ * arguments bind them. */
+static uint64_t dtt_open_rejections(const DttTypings *typings) {
+    uint64_t open = 0u;
+    for (uint32_t i = 0u; i < typings->len; i++) {
+        Atom *error = typings->items[i].error;
+        if (typings->items[i].kind != DTT_ERROR || !error ||
+            error->kind != ATOM_EXPR || error->expr.len != 3u)
+            continue;
+        Atom *reason = error->expr.elems[2];
+        if (reason->kind != ATOM_EXPR || reason->expr.len != 4u ||
+            !atom_is_symbol_named(reason->expr.elems[0], "BadArgType"))
+            continue;
+        Atom *index = reason->expr.elems[1];
+        if (index->kind != ATOM_GROUNDED || index->ground.gkind != GV_INT ||
+            index->ground.ival < 1 || index->ground.ival > 64)
+            continue;
+        if (atom_has_vars(reason->expr.elems[2]))
+            open |= (uint64_t)1u << (index->ground.ival - 1);
+    }
+    return open;
+}
+
+/* Whether a call is well typed does not depend on where each argument
+ * stands: a call rejected because some parameter types were still open is
+ * checked again with those arguments after the others, until it applies or
+ * no argument moves. A moved argument stays after the binders its type
+ * names, which scope to the right. The valid typings of the attempt that
+ * applies go to the check's output. */
+static bool dtt_check_reordered(DttCheck *c, const Bindings *b, Atom *heads,
+                                uint64_t open) {
+    uint32_t n = c->count;
+    if (n < 2u || n > 64u) return false;
+    uint32_t order[64], next[64];
+    for (uint32_t k = 0u; k < n; k++) order[k] = k;
+    Atom **args = arena_alloc(c->d->arena, sizeof(Atom *) * n);
+    Atom **expected = arena_alloc(c->d->arena, sizeof(Atom *) * n);
+    DttTypings *actual = cetta_malloc(sizeof(DttTypings) * n);
+    if (!args || !expected || !actual) { free(actual); return false; }
+    bool applied = false;
+    for (uint32_t round = 0u; round < n && open && !applied; round++) {
+        uint32_t m = 0u;
+        for (uint32_t k = 0u; k < n; k++)
+            if (!(open & ((uint64_t)1u << k))) next[m++] = order[k];
+        for (uint32_t k = 0u; k < n; k++)
+            if (open & ((uint64_t)1u << k)) next[m++] = order[k];
+        bool moved = false;
+        for (uint32_t k = 0u; k < n; k++) moved |= next[k] != order[k];
+        if (!moved) break;
+        for (uint32_t k = 0u; k < n; k++) {
+            args[k] = c->args[next[k]];
+            expected[k] = c->expected[next[k]];
+            actual[k] = c->actual[next[k]];
+        }
+        DttTypings found = {0};
+        DttCheck p = *c;
+        p.args = args;
+        p.expected = expected;
+        p.actual = actual;
+        p.out = &found;
+        dtt_check_args(&p, 0u, b, heads);
+        for (uint32_t i = 0u; i < found.len; i++) {
+            const DttTyping *t = &found.items[i];
+            if (!dtt_valid(t)) continue;
+            applied = true;
+            dtt_typings_push_context(c->out, t->type, t->kind, t->error,
+                                     &t->vars, t->tuple_heads);
+        }
+        open = dtt_open_rejections(&found);
+        dtt_typings_free(&found);
+        memcpy(order, next, sizeof(uint32_t) * n);
+    }
+    free(actual);
+    return applied;
+}
+
 static void dtt_check_arg_types(Dtt *d, Atom *atom, Atom *fn_type,
                                 Atom **expected, uint32_t nexpected, Atom *ret,
                                 DttTypings *actual, const DttAtoms *typed,
@@ -1340,11 +1426,20 @@ static void dtt_check_arg_types(Dtt *d, Atom *atom, Atom *fn_type,
                          NULL);
         return;
     }
+    DttTypings found = {0};
     DttCheck c = {.d = d, .atom = atom, .fn_type = fn_type, .ret = ret,
                   .args = atom->expr.elems + 1u, .actual = actual,
                   .expected = expected, .count = nargs, .typed = typed,
-                  .out = out};
+                  .out = &found};
     dtt_check_args(&c, 0u, b, heads);
+    bool decided = false;
+    for (uint32_t i = 0u; i < found.len && !decided; i++)
+        decided = dtt_valid(&found.items[i]) || dtt_is_search_limit(&found.items[i]);
+    c.out = out;
+    uint64_t open = decided ? 0u : dtt_open_rejections(&found);
+    if (!(open && dtt_check_reordered(&c, b, heads, open)))
+        dtt_typings_move(out, &found);
+    dtt_typings_free(&found);
 }
 
 static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,

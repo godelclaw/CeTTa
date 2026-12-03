@@ -32769,6 +32769,7 @@ static bool check_function_applicable(
                : space_session_he_dtt() ? he_dtt_refine : NULL)
             : match_types_builder,
         .convert = space_session_he_type_conversion() ? he_type_eval_convert : NULL,
+        .reorder_open_arguments = space_session_he_type_conversion() || dtt,
         .domain = dependent ? dependent_type_eval_domain : NULL,
         .instantiate = dependent ? dependent_type_eval_instantiate : NULL,
         .takes_source = language == CETTA_LANGUAGE_PRIME

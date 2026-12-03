@@ -46,4 +46,11 @@
 !(collapse (get-type (f-last tagT False)))
 !(collapse (get-type (f-last tagT zero)))
 !(collapse (get-type (g-first False tagT)))
+; Whether a call is well typed does not depend on where each argument stands:
+; (F $b) is met once the later argument has bound $b.
+(= (f-first $v $t) first)
+(= (f-last $t $v) last)
+!(collapse (get-type (f-first zero tagT)))
+!(f-first zero tagT)
+!(f-last tagT zero)
 !(+ 1 2)

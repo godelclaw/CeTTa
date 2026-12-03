@@ -16,7 +16,10 @@ Unversioned language names retain their existing defaults.
                  In he and extended, a failed type match retries after
                  bounded, pure evaluation of the parts of both types that
                  have no variables. A part reduces only when evaluation has
-                 one valid result.
+                 one valid result. Whether a call is well typed does not
+                 depend on where each argument stands: an argument whose
+                 parameter type is still open when it fails is checked
+                 again once the other arguments have bound it.
                  In every profile, function runs its body as minimal MeTTa,
                  as Rust HE does: a non-instruction body is data, and only a
                  body that becomes (return X) returns.

@@ -1181,7 +1181,8 @@ static bool apply_order_publish(const ApplyOrder *order, Arena *arena, Atom *exp
 static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fold(
     Arena *arena, Atom *expression, Atom *signature, Atom *expected_result,
     bool dependent, const HeTypeApplicationServices *services,
-    HeTypeErrors *errors, HeTypeContracts *contracts, bool quiet) {
+    HeTypeErrors *errors, HeTypeContracts *contracts, bool quiet,
+    uint64_t *open_failures) {
     HeTypeCall call;
     if (services && services->unfinished_first)
         *services->unfinished_first = false;
@@ -1348,6 +1349,9 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                         APPLY_PENDING_ARGUMENT, false, expected, actual[t]});
             }
             search_context_free(&trial);
+            /* A parameter whose type is still open may be met later. */
+            if (!found && open_failures && i < 64u && atom_has_vars(expected))
+                *open_failures |= (uint64_t)1u << i;
             /* Outside HE's search, the types fail together. */
             bool saved = kept;
             for (uint32_t t = 0u; saved && !quiet && !depth_first && !found && t < count; t++)
@@ -1459,6 +1463,49 @@ incomplete:
 /* Set while a call that did not apply is folded again for its errors. */
 static _Thread_local bool g_he_type_fold_for_errors;
 
+/* A call that does not apply because some parameter types were still open
+ * is folded again, quietly, with those arguments after the others, until it
+ * applies or no argument moves. The call's errors keep the written order. */
+static HeTypeApplicability he_type_call_reordered(
+    Arena *arena, Atom *expression, Atom *signature, Atom *expected_result,
+    bool dependent, const HeTypeApplicationServices *services,
+    HeTypeErrors *errors, HeTypeContracts *contracts, uint64_t open) {
+    CettaExprLen arity = signature->expr.len - 2u;
+    if (arity < 2u || arity > 64u || expression->kind != ATOM_EXPR ||
+        expression->expr.len != arity + 1u)
+        return HE_TYPE_INAPPLICABLE;
+    CettaExprLen order[64], next[64];
+    for (CettaExprLen k = 0u; k < arity; k++) order[k] = k;
+    for (CettaExprLen round = 0u; round < arity && open; round++) {
+        CettaExprLen n = 0u;
+        for (CettaExprLen k = 0u; k < arity; k++)
+            if (!(open & ((uint64_t)1u << k))) next[n++] = order[k];
+        for (CettaExprLen k = 0u; k < arity; k++)
+            if (open & ((uint64_t)1u << k)) next[n++] = order[k];
+        bool moved = false;
+        for (CettaExprLen k = 0u; k < arity; k++) moved |= next[k] != order[k];
+        if (!moved) break;
+        Atom **call = arena_alloc(arena, sizeof(Atom *) * (arity + 1u));
+        Atom **arrow = arena_alloc(arena, sizeof(Atom *) * (arity + 2u));
+        if (!call || !arrow) return HE_TYPE_APPLICATION_INCOMPLETE;
+        call[0] = expression->expr.elems[0];
+        arrow[0] = signature->expr.elems[0];
+        for (CettaExprLen k = 0u; k < arity; k++) {
+            call[k + 1u] = expression->expr.elems[next[k] + 1u];
+            arrow[k + 1u] = signature->expr.elems[next[k] + 1u];
+        }
+        arrow[arity + 1u] = signature->expr.elems[arity + 1u];
+        uint64_t still_open = 0u;
+        HeTypeApplicability result = he_type_call_fold(arena,
+            atom_expr(arena, call, arity + 1u), atom_expr(arena, arrow, arity + 2u),
+            expected_result, dependent, services, errors, contracts, true, &still_open);
+        if (result != HE_TYPE_INAPPLICABLE) return result;
+        for (CettaExprLen k = 0u; k < arity; k++) order[k] = next[k];
+        open = still_open;
+    }
+    return HE_TYPE_INAPPLICABLE;
+}
+
 /* A call whose errors HE orders by its search is first folded quietly; one
  * that does not apply, having accepted nothing, is folded again for its
  * errors. A check that waits on unfinished enumerations (he-dtt's bound)
@@ -1468,12 +1515,34 @@ HeTypeApplicability he_type_call_applicable(
     bool dependent, const HeTypeApplicationServices *services,
     HeTypeErrors *errors, HeTypeContracts *contracts) {
     if (!services || !services->depth_first_errors || services->unfinished_first ||
-        g_he_type_fold_for_errors)
-        return he_type_call_fold(arena, expression, signature, expected_result,
-                                 dependent, services, errors, contracts, false);
+        g_he_type_fold_for_errors) {
+        bool reorder = services && services->reorder_open_arguments &&
+            !g_he_type_fold_for_errors && errors;
+        uint32_t errors_before = errors ? errors->len : 0u;
+        uint64_t open = 0u;
+        HeTypeApplicability result = he_type_call_fold(arena, expression, signature,
+            expected_result, dependent, services, errors, contracts, false,
+            reorder ? &open : NULL);
+        if (result == HE_TYPE_INAPPLICABLE && reorder && open) {
+            /* A moved argument stays after the binders its type names,
+             * which scope to the right. */
+            HeTypeApplicability retry = he_type_call_reordered(arena, expression,
+                signature, expected_result, dependent, services, errors,
+                contracts, open);
+            if (retry == HE_TYPE_APPLICABLE)
+                errors->len = errors_before;
+            if (retry != HE_TYPE_INAPPLICABLE)
+                return retry;
+        }
+        return result;
+    }
+    uint64_t open = 0u;
     HeTypeApplicability result = he_type_call_fold(
         arena, expression, signature, expected_result, dependent, services,
-        errors, contracts, true);
+        errors, contracts, true, &open);
+    if (result == HE_TYPE_INAPPLICABLE && services->reorder_open_arguments && open)
+        result = he_type_call_reordered(arena, expression, signature,
+            expected_result, dependent, services, errors, contracts, open);
     if (result != HE_TYPE_INAPPLICABLE)
         return result;
     g_he_type_fold_for_errors = true;

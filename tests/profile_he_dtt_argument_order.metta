@@ -1,0 +1,16 @@
+; Whether a call is well typed does not depend on where each argument stands:
+; (F $b) is met once the later argument has bound $b.
+(: Nat Type)
+(: Tag (-> Bool Type))
+(: zero Nat)
+(: tagT (Tag True))
+(= (F $x) (if (== $x True) Nat Bool))
+(: f-first (-> (F $b) (Tag $b) Symbol))
+(: f-last (-> (Tag $b) (F $b) Symbol))
+(= (f-first $v $t) first)
+(= (f-last $t $v) last)
+!(collapse (get-type (f-first zero tagT)))
+!(collapse (get-type (f-last tagT zero)))
+!(collapse (get-type (f-first False tagT)))
+!(f-first zero tagT)
+!(f-last tagT zero)

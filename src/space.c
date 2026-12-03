@@ -20858,39 +20858,17 @@ typedef struct {
     CettaTypeInferenceBudget *budget;
 } HeApplication;
 
-/* One application typing per combination of argument typings that meets
- * the parameters; errors where an argument meets none. */
 static void he_check_arguments(HeApplication *app, CettaExprLen index,
-                               const Bindings *bindings) {
-    if (!type_inference_step(app->budget, 1))
-        return;
-    if (index == app->count) {
-        Atom *result = normalize_type_expr(app->arena,
-            bindings_apply_if_vars(bindings, app->arena, app->result));
-        he_typings_push(app->out, result, false, HE_TYPING_NO_PARENT, app->budget);
-        return;
-    }
+                               const Bindings *bindings, uint64_t deferred);
+
+/* Each typing of argument `index` that meets its parameter under `bindings`,
+ * up to conversion, continues the check from `next_index`; true when one
+ * does. */
+static bool he_argument_branches(HeApplication *app, CettaExprLen index,
+                                 const Bindings *bindings,
+                                 CettaExprLen next_index, uint64_t deferred) {
     HeTypings *actual = &app->arguments[index];
-    Atom *expected = app->expected[index];
-    Atom *argument = app->call->expr.elems[index + 1u];
-    bool unchecked = actual->len == 0u ||
-        atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
-        atom_meta_type_accepts(app->arena, expected, argument);
-    if (unchecked) {
-        he_check_arguments(app, index + 1u, bindings);
-        return;
-    }
-    bool valid = false;
-    for (uint32_t i = 0u; i < actual->len && !valid; i++)
-        valid = !actual->items[i].error;
-    if (!valid) {
-        /* Every typing of the argument is an error: those errors. */
-        for (uint32_t i = 0u; i < actual->len; i++)
-            he_typings_push(app->out, actual->items[i].type, true,
-                            HE_TYPING_NO_PARENT, app->budget);
-        return;
-    }
-    Atom *wanted = bindings_apply_if_vars(bindings, app->arena, expected);
+    Atom *wanted = bindings_apply_if_vars(bindings, app->arena, app->expected[index]);
     bool matched = false;
     for (uint32_t i = 0u; i < actual->len; i++) {
         if (actual->items[i].error)
@@ -20910,16 +20888,91 @@ static void he_check_arguments(HeApplication *app, CettaExprLen index,
             }
             if (fits) {
                 matched = true;
-                he_check_arguments(app, index + 1u, &next);
+                he_check_arguments(app, next_index, &next, deferred);
             }
         }
         bindings_free(&next);
     }
-    if (!matched)
+    return matched;
+}
+
+/* The error typings of an argument that meets its parameter nowhere. */
+static void he_argument_rejected(HeApplication *app, CettaExprLen index) {
+    HeTypings *actual = &app->arguments[index];
+    for (uint32_t i = 0u; i < actual->len; i++)
+        if (!actual->items[i].error)
+            he_typings_push(app->out, app->function, true,
+                            HE_TYPING_NO_PARENT, app->budget);
+}
+
+/* The arguments set aside, checked again with the bindings the others
+ * gave: the first that now meets its parameter continues, and the call is
+ * rejected when none does. */
+static void he_check_deferred(HeApplication *app, const Bindings *bindings,
+                              uint64_t deferred) {
+    CettaExprLen first = app->count;
+    for (CettaExprLen index = 0u; index < app->count && index < 64u; index++) {
+        uint64_t bit = (uint64_t)1u << index;
+        if (!(deferred & bit))
+            continue;
+        if (first == app->count)
+            first = index;
+        if (he_argument_branches(app, index, bindings, app->count, deferred & ~bit))
+            return;
+    }
+    if (first < app->count)
+        he_argument_rejected(app, first);
+}
+
+/* One application typing per combination of argument typings that meets
+ * the parameters; errors where an argument meets none. With conversion, an
+ * argument whose parameter type is still open when it fails is set aside
+ * until the later arguments have bound its variables: whether a call is well
+ * typed does not depend on where each argument stands. */
+static void he_check_arguments(HeApplication *app, CettaExprLen index,
+                               const Bindings *bindings, uint64_t deferred) {
+    if (!type_inference_step(app->budget, 1))
+        return;
+    if (index == app->count) {
+        if (deferred) {
+            he_check_deferred(app, bindings, deferred);
+            return;
+        }
+        Atom *result = normalize_type_expr(app->arena,
+            bindings_apply_if_vars(bindings, app->arena, app->result));
+        he_typings_push(app->out, result, false, HE_TYPING_NO_PARENT, app->budget);
+        return;
+    }
+    HeTypings *actual = &app->arguments[index];
+    Atom *expected = app->expected[index];
+    Atom *argument = app->call->expr.elems[index + 1u];
+    bool unchecked = actual->len == 0u ||
+        atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
+        atom_meta_type_accepts(app->arena, expected, argument);
+    if (unchecked) {
+        he_check_arguments(app, index + 1u, bindings, deferred);
+        return;
+    }
+    bool valid = false;
+    for (uint32_t i = 0u; i < actual->len && !valid; i++)
+        valid = !actual->items[i].error;
+    if (!valid) {
+        /* Every typing of the argument is an error: those errors. */
         for (uint32_t i = 0u; i < actual->len; i++)
-            if (!actual->items[i].error)
-                he_typings_push(app->out, app->function, true,
-                                HE_TYPING_NO_PARENT, app->budget);
+            he_typings_push(app->out, actual->items[i].type, true,
+                            HE_TYPING_NO_PARENT, app->budget);
+        return;
+    }
+    if (he_argument_branches(app, index, bindings, index + 1u, deferred))
+        return;
+    Atom *wanted = bindings_apply_if_vars(bindings, app->arena, expected);
+    if (index < 64u && atom_has_vars(wanted) && space_session_he_type_conversion &&
+        space_session_he_type_conversion()) {
+        he_check_arguments(app, index + 1u, bindings,
+                           deferred | ((uint64_t)1u << index));
+        return;
+    }
+    he_argument_rejected(app, index);
 }
 
 static void he_application_typings(Space *s, Arena *a, Atom *call,
@@ -20941,7 +20994,7 @@ static void he_application_typings(Space *s, Arena *a, Atom *call,
     };
     Bindings empty;
     bindings_init(&empty);
-    he_check_arguments(&app, 0u, &empty);
+    he_check_arguments(&app, 0u, &empty, 0u);
     bindings_free(&empty);
 }
 
