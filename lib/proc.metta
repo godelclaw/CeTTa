@@ -34,14 +34,10 @@
 ; operation is refused.
 
 (= (proc:run $argv $cwd $env $timeout $max)
-   (function
-     (case (__cetta_lib_proc_run $argv $cwd $env $timeout $max)
-       (($result (return $result))))))
+   (__cetta_lib_proc_run $argv $cwd $env $timeout $max))
 
 (= (proc:run $argv $cwd $env $timeout $max $options)
-   (function
-     (case (__cetta_lib_proc_run $argv $cwd $env $timeout $max $options)
-       (($result (return $result))))))
+   (__cetta_lib_proc_run $argv $cwd $env $timeout $max $options))
 
 ; Owned process jobs: (proc:run argv options) and its parts, each job a
 ; native handle its caller owns.

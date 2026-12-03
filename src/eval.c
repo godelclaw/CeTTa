@@ -105940,7 +105940,12 @@ static __attribute__((noinline)) MettaDispatchResult metta_function_dispatch(
             outcome_set_free(&inner);
             return METTA_DISPATCH_HANDLED;
         }
-        if (active_profile_uses_rust_he_compat_semantics()) {
+        /* HE's function runs its body as minimal MeTTa: a non-instruction
+         * is data, and only a body that becomes (return X) returns. Every
+         * HE profile follows it, so a return inside let*, a fold or before
+         * an effect is a NoReturn error rather than a value passed on. */
+        if (language_id == CETTA_LANGUAGE_HE ||
+            active_profile_uses_rust_he_compat_semantics()) {
             he_minimal_run(s, a, (*call), fuel, environment, os);
             return METTA_DISPATCH_HANDLED;
         }
@@ -109716,6 +109721,11 @@ petta_lowered_to_shared_form:
                     &_empty);
             }
             outcome_set_free(&inner);
+            return;
+        }
+        if (language_id == CETTA_LANGUAGE_HE) {
+            /* HE's function runs its body as minimal MeTTa. */
+            he_minimal_run(s, a, atom, fuel, CURRENT_ENV, os);
             return;
         }
         OutcomeSet inner;

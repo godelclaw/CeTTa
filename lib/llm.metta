@@ -35,12 +35,11 @@
      ($other (llm:v1:render-json $value)))))
 (: llm:v1:render-outcome (-> Atom %Undefined%))
 (= (llm:v1:render-outcome $value)
-   (function
-     (case (llm:v1:render $value)
-       (((llm:v1:failure $code) (return (llm:v1:error $code)))
-        ((Error $source $reason) (return (llm:v1:error result-render-error)))
-        ((JsonFailureV1 $phase $status $source $reason) (return (llm:v1:error result-render-error)))
-        ($text (return (llm:v1:ok $text)))))))
+   (case (llm:v1:render $value)
+     (((llm:v1:failure $code) (llm:v1:error $code))
+      ((Error $source $reason) (llm:v1:error result-render-error))
+      ((JsonFailureV1 $phase $status $source $reason) (llm:v1:error result-render-error))
+      ($text (llm:v1:ok $text)))))
 
 (= (llm:v1:member? $value $items)
    (if (== $items ()) False
@@ -458,15 +457,13 @@
        ((Error $source $reason) (llm:v1:error invalid-protocol-data))
        ($value (llm:v1:ok $value)))))
 (= (llm:v1:decode $protocol $text)
-   (function
-     (case
-       (let* (($name (llm:v1:protocol $protocol))
+   (case (let* (($name (llm:v1:protocol $protocol))
                ($wire (llm:v1:parse $text))
                ($result-15 (llm:v1:decode-parsed $name $wire)))
          (llm:v1:checked $result-15))
-       (((llm:v1:failure $code) (return (llm:v1:error $code)))
-         ((Error $source $reason) (return (llm:v1:error invalid-protocol-data)))
-         ($result (return (llm:v1:ok $result)))))))
+     (((llm:v1:failure $code) (llm:v1:error $code))
+      ((Error $source $reason) (llm:v1:error invalid-protocol-data))
+      ($result (llm:v1:ok $result)))))
 
 ; Request codecs consume a JSON conversation envelope. The default preserves
 ; system/developer roles. Anthropic's developer mapping and legacy forced-tool
@@ -1076,15 +1073,13 @@
             ($rest (llm:v1:texts $tail)))
        (llm:v1:cons $text $rest))))
 (= (llm:v1:encode $protocol $text)
-   (function
-     (case
-       (let* (($name (llm:v1:protocol $protocol))
+   (case (let* (($name (llm:v1:protocol $protocol))
                ($request (llm:v1:parse $text))
                ($result (llm:v1:encode-parsed $name $request)))
          (llm:v1:checked $result))
-       (((llm:v1:failure $code) (return (llm:v1:error $code)))
-         ((Error $source $reason) (return (llm:v1:error invalid-protocol-data)))
-         ($encoded (return (llm:v1:ok $encoded)))))))
+     (((llm:v1:failure $code) (llm:v1:error $code))
+      ((Error $source $reason) (llm:v1:error invalid-protocol-data))
+      ($encoded (llm:v1:ok $encoded)))))
 
 (= (llm:v1:decode-parsed $protocol $value)
    (case $value (((llm:v1:failure $code) (llm:v1:failure $code))
@@ -1139,15 +1134,13 @@
 ; it: the body is checked and left unrendered, so a caller that adjusts it
 ; renders once.
 (= (llm:v1:encode-wire $protocol $value)
-   (function
-     (case
-       (let* (($name (llm:v1:protocol $protocol))
+   (case (let* (($name (llm:v1:protocol $protocol))
                ($request (llm:v1:held $value))
                ($result (llm:v1:wire-parsed $name $request)))
          (llm:v1:wire-checked $result))
-       (((llm:v1:failure $code) (return (llm:v1:error $code)))
-         ((Error $source $reason) (return (llm:v1:error invalid-protocol-data)))
-         ($wire (return (llm:v1:ok $wire)))))))
+     (((llm:v1:failure $code) (llm:v1:error $code))
+      ((Error $source $reason) (llm:v1:error invalid-protocol-data))
+      ($wire (llm:v1:ok $wire)))))
 (= (llm:v1:replay-parsed $value $choice)
    (case $value (((llm:v1:failure $code) (llm:v1:failure $code))
      ($result (llm:v1:replay-value $result $choice)))))
@@ -1353,14 +1346,12 @@
      (let* (($head (car-atom $items)) ($tail (cdr-atom $items)) ($failure (llm:v1:failure-in $head)))
        (if (== $failure ()) (llm:v1:failure-list $tail) $failure))))
 (= (llm:v1:replay $text $choice)
-   (function
-     (case
-       (let* (($result (llm:v1:parse $text))
+   (case (let* (($result (llm:v1:parse $text))
                ($message-38 (llm:v1:replay-parsed $result $choice)))
          (llm:v1:checked $message-38))
-       (((llm:v1:failure $code) (return (llm:v1:error $code)))
-         ((Error $source $reason) (return (llm:v1:error invalid-replay)))
-         ($message (return (llm:v1:ok $message)))))))
+     (((llm:v1:failure $code) (llm:v1:error $code))
+      ((Error $source $reason) (llm:v1:error invalid-replay))
+      ($message (llm:v1:ok $message)))))
 
 ; Value parameters are held; compute calls with let before passing them.
 (: llm:v1:decode-parsed (-> Atom Atom %Undefined%))

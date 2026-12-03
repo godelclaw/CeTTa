@@ -15,6 +15,13 @@ static bool he_minimal_instruction(Atom *atom) {
     return he_minimal_instruction_head(atom_head_symbol_id(atom));
 }
 
+/* HE's function runs its body as minimal MeTTa in every HE profile, as Rust
+ * HE does: a non-instruction body is data, and only (return X) returns. */
+static bool he_function_is_minimal(void) {
+    return eval_current_language_id() == CETTA_LANGUAGE_HE ||
+        active_profile_uses_rust_he_compat_semantics();
+}
+
 static bool he_not_reducible(Atom *atom) {
     return atom_is_symbol_id(atom, g_builtin_syms.not_reducible);
 }
@@ -1281,10 +1288,15 @@ static bool he_instruction_complete_function_return(HeInstructionFrame *frame,
     }
     else if (he_minimal_instruction(result))
         return false;
-    else if (active_profile_uses_rust_he_compat_semantics()) {
+    else if (he_function_is_minimal() && !eval_failure_values()) {
         Atom *caller = he_function_noreturn_caller(frame);
         if (caller)
             value = atom_error(frame->arena, caller,
+                               atom_symbol(frame->arena, "NoReturn"));
+        else if (!active_profile_uses_rust_he_compat_semantics())
+            /* Without a caller, Rust answers an unbound result variable;
+             * he names the function that did not return. */
+            value = atom_error(frame->arena, frame->syntax,
                                atom_symbol(frame->arena, "NoReturn"));
         else {
             if (!frame->function_result_ready) {
@@ -1382,7 +1394,7 @@ static void he_instruction_resume(CettaOwnedFrameStack *stack) {
                     body, child_fuel, &item->env, os, NULL, NULL);
                 return;
             } else if (!he_instruction_complete_function_return(frame, item, result)) {
-                if (active_profile_uses_rust_he_compat_semantics()) {
+                if (he_function_is_minimal()) {
                     he_instruction_push(stack, HE_INSTRUCTION_RUN, s, a,
                         result, child_fuel, &item->env, &frame->inner, NULL, NULL);
                     return;
@@ -1506,13 +1518,13 @@ static void he_instruction_resume(CettaOwnedFrameStack *stack) {
     } else if (control.operation == CETTA_CONTROL_RETURN_SCOPE) {
         Atom *body = expr_arg(atom, control.source);
         if (body->kind != ATOM_EXPR) {
-            Atom *error = active_profile_uses_rust_he_compat_semantics()
+            Atom *error = he_function_is_minimal()
                 ? call_signature_error(a,frame->syntax,"(function (: <body> Expression))")
                 : atom_error(a,frame->syntax,atom_symbol(a,"IncorrectNumberOfArguments"));
             ai_publish_error(a, os, error, &frame->env);
         } else {
             frame->phase = HE_INSTRUCTION_FUNCTION;
-            bool step = active_profile_uses_rust_he_compat_semantics() ||
+            bool step = he_function_is_minimal() ||
                 he_minimal_instruction(body) || atom_head_symbol_id(body)==g_builtin_syms.return_text;
             if (step)
                 he_instruction_push(stack,HE_INSTRUCTION_RUN,s,a,body,child_fuel,
@@ -1813,7 +1825,7 @@ static void he_eval_invocation_delimiter(Space *s, Arena *a, Atom *atom,
     Atom *live[] = {atom, type, invocation};
     eval_gc_outcome_suspension_begin_with_atoms(
         &suspension, &lexical, os, &returned, live, 3u);
-    bool raw_function = active_profile_uses_rust_he_compat_semantics() &&
+    bool raw_function = he_function_is_minimal() &&
         atom_head_symbol_id(atom) == g_builtin_syms.function;
     if (raw_function)
         he_instruction_run_with_caller(HE_INSTRUCTION_RUN, s, a, atom, fuel,

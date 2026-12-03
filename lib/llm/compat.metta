@@ -158,14 +158,12 @@
 ; Retain the validated decoder's value between pure stages; avoid a wire trip.
 (: llm:v1:project-chat-value (-> Atom Number %Undefined%))
 (= (llm:v1:project-chat-value $parsed $choice)
-   (function
-     (case
-       (let $value
+   (case (let $value
                  (case
                    $parsed
                    (((llm:v1:failure $code-7) (llm:v1:failure $code-7))
                      ($result-8 (llm:v1:compat-value $result-8 $choice))))
          (llm:v1:checked $value))
-       (((llm:v1:failure $code) (return (llm:v1:error $code)))
-         ((Error $source $reason) (return (llm:v1:error invalid-protocol-data)))
-         ($result (return (llm:v1:ok $result)))))))
+     (((llm:v1:failure $code) (llm:v1:error $code))
+      ((Error $source $reason) (llm:v1:error invalid-protocol-data))
+      ($result (llm:v1:ok $result)))))

@@ -682,15 +682,14 @@
   $space)
 
 (= (get-doc $atom)
-  (function
-    (case (__cetta_builtin-available $atom)
-      ((False (return Empty))
+  (case (__cetta_builtin-available $atom)
+      ((False Empty)
        (True
          (case (context-space)
            (($space
               (case (eval (get-doc $space $atom))
-                ((Empty (return Empty))
-                 ($doc (return $doc))))))))))))
+                ((Empty Empty)
+                 ($doc $doc))))))))))
 
 (= (get-doc $space $atom)
   (if (__cetta_builtin-available $atom)

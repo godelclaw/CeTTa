@@ -17,6 +17,9 @@ Unversioned language names retain their existing defaults.
                  bounded, pure evaluation of the parts of both types that
                  have no variables. A part reduces only when evaluation has
                  one valid result.
+                 In every profile, function runs its body as minimal MeTTa,
+                 as Rust HE does: a non-instruction body is data, and only a
+                 body that becomes (return X) returns.
   petta          Corrected stable PeTTa; extended remains an explicit profile.
                  petta@stable-fixed names this same current contract. The
                  historical 1.0.6 endpoint is no longer registered. Imports

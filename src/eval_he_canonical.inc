@@ -3455,7 +3455,7 @@ static void he_canonical_resume_instruction(HeCanonicalFrame *frame) {
                     ? HE_INSTRUCTION_RAW : HE_INSTRUCTION_RUN,
                 frame->space, a, frame->atom, frame->fuel,
                 &frame->env, &frame->work, &control, frame->live[0]);
-            if (active_profile_uses_rust_he_compat_semantics() &&
+            if (he_function_is_minimal() &&
                 frame->instructions.top &&
                 control.operation == CETTA_CONTROL_RETURN_SCOPE) {
                 HeCanonicalFrame *parent = (HeCanonicalFrame *)frame->link.next;
@@ -3516,7 +3516,7 @@ static void he_canonical_resume_instruction(HeCanonicalFrame *frame) {
         frame->phase = source_chain ? 1u : 3u;
         return;
     }
-    bool raw_function_result = active_profile_uses_rust_he_compat_semantics() &&
+    bool raw_function_result = he_function_is_minimal() &&
         control.operation == CETTA_CONTROL_RETURN_SCOPE;
     if (frame->phase == 3u) {
         if (!raw_function_result && frame->typed && frame->selected &&

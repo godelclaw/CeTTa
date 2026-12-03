@@ -2,12 +2,18 @@
   "schema": "prime-scope-library-spellings-v1",
   "libraries": [
     {
+      "source": "act.metta",
+      "output": "act.metta",
+      "source_sha256": "0ce3703f217a68cc534d97166b99c56a77fe34ebac8bc417d1e804bc12e1ed68",
+      "output_sha256": "19c58ffc2415259603f4b5b5287f3efcce4d6de9be504be18b4bbecae35dc810",
+      "authored": true
+    },
+    {
       "source": "cwp.metta",
       "output": "cwp.metta",
-      "source_sha256": "f1a67d4c3665105f0703f373261546ec36f60df60bebc52ebe1fc0440054375b",
-      "output_sha256": "588faa578534da5736d38a0acc0aabd674fddba87359d1ef7474e245d4f4f41d",
-      "edits": 1,
-      "code_diagnostics": 0
+      "source_sha256": "379e056f3fff33b63b9c51c8cfe147e85106d2e509a0492bc90fef04c2eb4176",
+      "output_sha256": "23d5af26288d8e1feca9910059a81d0fd64e1752fe24b3d6fbfdc3e8a42bf041",
+      "authored": true
     },
     {
       "source": "dict.metta",
@@ -78,10 +84,9 @@
     {
       "source": "gparse.metta",
       "output": "gparse.metta",
-      "source_sha256": "54454b041863091cff29173d4418c1d6efb5220c031227429444b1fbff0a9e6e",
-      "output_sha256": "688e7a42d5d4e0e6ee535660602433e89c94f29713db7cccdbca7ecf969a37ac",
-      "edits": 29,
-      "code_diagnostics": 0
+      "source_sha256": "f4037059d364fea44fe1c313ba30fcd235ef794636e8f505603e330e2ec25877",
+      "output_sha256": "0afba5f6b53c1b8c1f260c3694378991b97a2fe8e1365b8f2f1b263ee6abc7a7",
+      "authored": true
     },
     {
       "source": "gslt_execution_contracts.metta",
@@ -182,10 +187,16 @@
     {
       "source": "io.metta",
       "output": "io.metta",
-      "source_sha256": "7b487bd4d34f329338f7d0b60fa7eb1c44e837ff8a5b58d46b62fd4421fa8f85",
-      "output_sha256": "3d054cf777ad1ae4551059eb08d877582ab27950222988b936a1400476317e2a",
-      "edits": 17,
-      "code_diagnostics": 0
+      "source_sha256": "ee816c9dae1efc60a0a2ac5086c2c02eb19b34cc1c191fe1c1e3c96d044fcda6",
+      "output_sha256": "e10a0d4939c736b0180d29385c30fcf617aeca0f092deaa132e267c69192fc6a",
+      "authored": true
+    },
+    {
+      "source": "json.metta",
+      "output": "json.metta",
+      "source_sha256": "f2dc9250de4b7cf90cbe1415b2266b5c195e015d3938e8d6ed27035a93db58f2",
+      "output_sha256": "e50ded9825a980e124d8fe87bb19ca7c1806f045b2e6b3c5d1c11025cd65a1d9",
+      "authored": true
     },
     {
       "source": "lang.metta",
@@ -198,18 +209,16 @@
     {
       "source": "langdef.metta",
       "output": "langdef.metta",
-      "source_sha256": "44855f19f2dab4f94fdf52f3ee312a082b0d18558f69337eed068b6c1cbe997d",
-      "output_sha256": "d182325b7bb547476cd14d427bb79610fb6e948623ae2991ac752beee0de4289",
-      "edits": 100,
-      "code_diagnostics": 0
+      "source_sha256": "59969bcdf43c7a599d3c9705d7721df326f74399cd455117d755b4bcdc1f17eb",
+      "output_sha256": "b7322255bad9480f7c827b4900d585442358937468e08c10cbf4c89843a61a81",
+      "authored": true
     },
     {
       "source": "lib_bnf.metta",
       "output": "lib_bnf.metta",
-      "source_sha256": "075b83c78d9548b11b40317cbb03c3dac3a168c7479e62ce76462aa278536c33",
-      "output_sha256": "7f01983e779dc109d0ab35f2239ce2961e25e1a18338b9d9f400c94cf2e0c0ca",
-      "edits": 64,
-      "code_diagnostics": 0
+      "source_sha256": "ca2d662cf38e6d3f6860ad5d5a44ccb6c753d01b5afdfe39ac90cf6dd136db8c",
+      "output_sha256": "b50d82c1c91aeb2a395ee4557c24b021074207caf5f7619b0eeb2f93f9f96a99",
+      "authored": true
     },
     {
       "source": "lib_evidence_ledger.metta",
@@ -310,10 +319,9 @@
     {
       "source": "lib_prolog.metta",
       "output": "lib_prolog.metta",
-      "source_sha256": "ec9d06faafdc3d530fad4167ffd62060ee46fb8e7956f9a7b1d0e9e65ec2247e",
-      "output_sha256": "220086f44963af762d56ffb0b50a3e18dfe54c05ecc9785f368c96d6ce12c613",
-      "edits": 2,
-      "code_diagnostics": 0
+      "source_sha256": "b53a489845b2830caf3febc40eb0d7c176dbeddb09225ea13a04dd775207f72c",
+      "output_sha256": "061a92827fac81bfc0a4e1785cb655d1e246225aa1b41323ee950b19298b50c9",
+      "authored": true
     },
     {
       "source": "lib_random_closure.metta",
@@ -326,10 +334,9 @@
     {
       "source": "lib_tptp.metta",
       "output": "lib_tptp.metta",
-      "source_sha256": "964783a73d59f0283f129eb113effa6135deca8b1eb60622cb116abcc645ad68",
-      "output_sha256": "f6aa6177c2368764d59b71325994850e5a572ef67d6046e445b98c5a6f7df0f3",
-      "edits": 150,
-      "code_diagnostics": 1
+      "source_sha256": "7acc246cdef0851e20005d0fe4a24f3879c9660ffea981eaa7b640877f500cfc",
+      "output_sha256": "ef27c3d371597e09dd52d5d119d332605655a978e3575d704c173b389c0b23e4",
+      "authored": true
     },
     {
       "source": "lib_wmpln.metta",
@@ -350,42 +357,37 @@
     {
       "source": "list.metta",
       "output": "list.metta",
-      "source_sha256": "8850bac551a7b734601e58dda1a6e1fe4b64f8395cf3163d5f6b8d7ff6cac32d",
-      "output_sha256": "34138fcbe587d6f6e21dcac7a7d46f7171a66d2988957d0941cb08cb4b622f9f",
-      "edits": 60,
-      "code_diagnostics": 0
+      "source_sha256": "c7b5b8b85dd1d6359bca194ce8ebb18730df692a6d2e1cff7ec890bf68d3a7d8",
+      "output_sha256": "8cbfb71d44871def9d1af8b406d0fc45666b4b64f8fc285c5cde2183921814af",
+      "authored": true
     },
     {
       "source": "llm/command.metta",
       "output": "llm/command.metta",
-      "source_sha256": "5250e3b5d95e2caadd8c9df9526d80c32aded10651ccd4b5a05cc7d52e987b32",
-      "output_sha256": "771e2f271e49569f854055b83799ad693cffc099ba5dba7d56fc602c3a465fa2",
-      "edits": 12,
-      "code_diagnostics": 0
+      "source_sha256": "f56ff8fd3758b44e9ae15e13c670492114ccdc7168579edac3f0ecff48e431a6",
+      "output_sha256": "c74f280e8ef418c995b83d6088258cc61e4aaf72754a2451b9837666ee13bbb6",
+      "authored": true
     },
     {
       "source": "llm/compat.metta",
       "output": "llm/compat.metta",
-      "source_sha256": "c19a5231434d026dd19d3a68935a2a172a56b7fa9be3afc3279532a4d3918302",
-      "output_sha256": "4dfcfa5f28f278fa5f5d607300b8e0eb172c5a347edc9f83e1573667b5b9be06",
-      "edits": 18,
-      "code_diagnostics": 0
+      "source_sha256": "625c62eec728754a15be2410bccb8d190482a371c79101d5b1f074650fa17a12",
+      "output_sha256": "8c9784b67bd421c914fc535366e92af24bb37fe77f9aa7d53f884f690762b8b9",
+      "authored": true
     },
     {
       "source": "llm/io.metta",
       "output": "llm/io.metta",
-      "source_sha256": "589798dc7939dd58a5e46db8022eeec9d21c56cb7fc5f80e6c837536406234e3",
-      "output_sha256": "143da8346344b72a843a0a09161000ce3d0421b4bc612cd86b5267d0843bb4ba",
-      "edits": 14,
-      "code_diagnostics": 0
+      "source_sha256": "28eb71f9c341148959582f93292b06eb8a66676c4703abf0b53b30533ff711b1",
+      "output_sha256": "774bad4e5e46e28b58d68f673a6f94b58da3206a98dfacd4a750e7e3305019cd",
+      "authored": true
     },
     {
       "source": "llm.metta",
       "output": "llm.metta",
-      "source_sha256": "3e535f17f3b9719d03df82ca8e83b71f7d5bac5b8af923b7aaf6ed1f27917117",
-      "output_sha256": "d4180351adbf6e7250b6d0a553aae7a3a3af13eb1b950b18ef273cb0265e56c8",
-      "edits": 149,
-      "code_diagnostics": 0
+      "source_sha256": "a4d42544c5aeec583d83a4cf4d5f70f541cea882e9304d832ccda0d95b13c17a",
+      "output_sha256": "cc454dabf9c34f49f77d473a9fe510067140e71106edec631ad0d535d1dcfa30",
+      "authored": true
     },
     {
       "source": "lts/weighted.metta",
@@ -407,18 +409,16 @@
     {
       "source": "mailbox.metta",
       "output": "mailbox.metta",
-      "source_sha256": "324cad8c453c1ae23f9eb567a7d71d61d5e0d23a40fe418623fd5da048a4a73e",
-      "output_sha256": "6b5ed7204e5814bb1c89088e819f118e407d8b2c5cd9c2faeff6499d2b29cef7",
-      "edits": 68,
-      "code_diagnostics": 0
+      "source_sha256": "fd7185f303916dc10d5bfe5eb59ce3d5965562cdda1a969e74e8c6684f2bc0fd",
+      "output_sha256": "11c3aebd1bdc4400b796f1ce38a5b4cb0bab6445c98569a22b63a08c998a8254",
+      "authored": true
     },
     {
       "source": "math_space_client.metta",
       "output": "math_space_client.metta",
-      "source_sha256": "dd04bbfd9cd6103292cfcc881972dd64d6bdd427dca729c328a2d38653b85fa6",
-      "output_sha256": "dccfdcd58ecf81a69780c2677377d21f5dcee12c5bc75b4c914154a7381a85a6",
-      "edits": 8,
-      "code_diagnostics": 0
+      "source_sha256": "4de0a6be5507a6189f9bf0ff9c2a1457c9b36d461a7ed23221d8b75242858447",
+      "output_sha256": "f5b09592d55a752c4b57ea055be2d90ac74c98831f16aaac5db42f0f2e77f1f7",
+      "authored": true
     },
     {
       "source": "megalodon.metta",
@@ -431,10 +431,9 @@
     {
       "source": "mork.metta",
       "output": "mork.metta",
-      "source_sha256": "535d4932b0d9acc2e2500670c037ba627cd12e2022b86a8c55ad2d62a9dd4072",
-      "output_sha256": "5a318193480ada7f8a86d6b7f074e0182d59e9f9f78b23f6f7af08d4a09c2c34",
-      "edits": 93,
-      "code_diagnostics": 2
+      "source_sha256": "3e0d3b8863e05fb4c86049299c705012875073fb07158ad6d7f6c86b5c026953",
+      "output_sha256": "80ca3a610d86fce52bb05df4dec4bdbdbdf8c728b3a35d399d7bea0247c6b91b",
+      "authored": true
     },
     {
       "source": "native_history.metta",
@@ -510,10 +509,9 @@
     {
       "source": "postings.metta",
       "output": "postings.metta",
-      "source_sha256": "061bc68d4b7424460f44bf6c4a5c4a75c9098b918e7287814c18d8f6ed1582e5",
-      "output_sha256": "d422c8b23e5b54c27bcfc9a1c8dea51d049890cbb2c37751d3bd984553acad7c",
-      "edits": 57,
-      "code_diagnostics": 0
+      "source_sha256": "d60b2f438267a416680527167f892ad10177b0c663069015395f3c328445c306",
+      "output_sha256": "c0b418643a7e171f2d6d25529abba00ce865726d43af12426b888e550635b216",
+      "authored": true
     },
     {
       "source": "prime_metadata.metta",
@@ -542,10 +540,16 @@
     {
       "source": "proc.metta",
       "output": "proc.metta",
-      "source_sha256": "23157cefac8ff80d34ea7717222f3ccc2717f727052c3534dd582423d05e1b7b",
-      "output_sha256": "acfaec0dbb7c99d8ef3e3c269c15cfe76246cf70b3361f6957e0adcbaed8a1ca",
-      "edits": 2,
-      "code_diagnostics": 0
+      "source_sha256": "4a02647a769363635d15c0bc4df173a91f3ac9188b42767247a3793b8c71703d",
+      "output_sha256": "c91389fd21dbccad4851b56cef100c2ac9519245edd0c1e20da8efe4921ddad5",
+      "authored": true
+    },
+    {
+      "source": "re.metta",
+      "output": "re.metta",
+      "source_sha256": "dd255a10127155e2839f47fdcd38fdf3e1241647e595104c83a6df3210b31e3b",
+      "output_sha256": "43cf3228e40296596c898e40cafd14d3b870b90e9007a68b25b005871ac6f45a",
+      "authored": true
     },
     {
       "source": "rhometta.metta",
@@ -573,10 +577,9 @@
     {
       "source": "space_service.metta",
       "output": "space_service.metta",
-      "source_sha256": "6f129a3794d5453f1a19d5748c0bc30ca81343c10f7c5a2358bd99a1942af48b",
-      "output_sha256": "ba10b2df1469707b6b54a9db9b8e21250e58262af9d2491b3d1b0103f11d01a4",
-      "edits": 21,
-      "code_diagnostics": 0
+      "source_sha256": "ad575d0f3902c6b1a5f911e4275bc2a251f43e78d75e32834010e6bdcc1efa13",
+      "output_sha256": "978919b22bbe629b160921562803ec1c06f452d7f1a9ba9d435307c2201cbac1",
+      "authored": true
     },
     {
       "source": "sqlite.metta",
@@ -589,10 +592,16 @@
     {
       "source": "stdlib.metta",
       "output": "stdlib.metta",
-      "source_sha256": "7a8e17f4f7f8d5b7fd832849e4d150490af5847c8c371089157e7c4684c46eb6",
-      "output_sha256": "305c5da01c0725b3c7650540b1ab016a0f6dcf2a74384bbfe36b83599dce71d2",
-      "edits": 63,
-      "code_diagnostics": 2
+      "source_sha256": "7fc7ce7a16d10f3d319034edd44513895bf9a4e87dce954833acebb51167dd5e",
+      "output_sha256": "6f0fab4be9ac3a84874e1f66083b8315224545c1fbaab73b52e7655f8516be51",
+      "authored": true
+    },
+    {
+      "source": "store.metta",
+      "output": "store.metta",
+      "source_sha256": "c6266edb095abc3142427d2567384462d339c37f5bf412518d9e8b83d48d58d5",
+      "output_sha256": "cdef2719b54b44b679b8ad1089dfec4a5f05dd93914824f1b4b7cd9fad3fd103",
+      "authored": true
     },
     {
       "source": "str.metta",
@@ -614,10 +623,9 @@
     {
       "source": "tensor.metta",
       "output": "tensor.metta",
-      "source_sha256": "372a94cc44a82328da462bb622b5f1f0b5995f7048764f615f12c2eb92c6280b",
-      "output_sha256": "767b44beb8e385185454aba499f296674e220715d20583309b11a6251f1dd86c",
-      "edits": 16,
-      "code_diagnostics": 0
+      "source_sha256": "bc451612463333e41793c5a3daf68caa332d607d9d1efda3847af334bab25b46",
+      "output_sha256": "6e25c805edab6f034c914c05c64e76540cbb10326d3b69f5de2c0fda5e3a2c37",
+      "authored": true
     },
     {
       "source": "text_cursor.metta",
@@ -645,11 +653,6 @@
     }
   ],
   "delegated": [
-    {
-      "source": "act.metta",
-      "generator": "library_spelling.py",
-      "output_sha256": "cd3d74246f0f0ee2c9927e261e9e05222c99a1181e78944c7c3aec12ce90e2df"
-    },
     {
       "source": "binary.metta",
       "generator": "library_spelling.py",
@@ -761,11 +764,6 @@
       "output_sha256": "d7a33b69bbe8416717a0ad4282d1f758a64f2bb33b377ac2c17d56ed303c4481"
     },
     {
-      "source": "json.metta",
-      "generator": "library_spelling.py",
-      "output_sha256": "769db2060ee2eb8bb343c36a5e8bc30023f43071e234d402b160dccb478dc011"
-    },
-    {
       "source": "lib_tensor.metta",
       "generator": "library_spelling.py",
       "output_sha256": "c30080cc809fa41befc63d4c9fe8105d41b2d6b7f1e686323546b60ac14d82a4"
@@ -794,16 +792,6 @@
       "source": "outcome_kernel_expansion.metta",
       "generator": "library_spelling.py",
       "output_sha256": "e83487bef7dfc543f9b1311e1658e8e96283c57119fa5953f05f4bd840d47154"
-    },
-    {
-      "source": "re.metta",
-      "generator": "library_spelling.py",
-      "output_sha256": "b6b96aa2fbc3a7fc1a2ec3010eae7d1b6406a8d0f41e07e1653b5d5536390034"
-    },
-    {
-      "source": "store.metta",
-      "generator": "library_spelling.py",
-      "output_sha256": "9c7a13fc0175e443ee571374adf9ccd0e0dec11cf5d45d419338ff39aa6e6096"
     },
     {
       "source": "syntax.metta",

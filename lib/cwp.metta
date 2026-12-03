@@ -10,9 +10,7 @@
 ; 69 conflict, 70 invalid, 71 unavailable, 72 limit.
 
 (= (cwp:call $path $code $name $body $timeout)
-   (function
-     (case (__cetta_lib_cwp_call $path $code $name $body $timeout)
-       (($result (return $result))))))
+   (__cetta_lib_cwp_call $path $code $name $body $timeout))
 
 (= (cwp:next $path $after) (cwp:call $path 1 $after "" 5000))
 (= (cwp:result $path $task $body) (cwp:call $path 2 $task $body 5000))
