@@ -1254,6 +1254,130 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(first, second)
 
     @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_native_update_growth(self):
+        for size in (128, 2048):
+            with self.subTest(rows=size):
+                space = self.client.open("growth-" + str(size))
+                sock, handle, q = self.fixture.socket, space.describe(), csp.Tensor.vector([1., 0.])
+                doc = lambda i, v: E("Memory", str(i), 1, "p", csp.Tensor.vector(v), str(i), ())
+                space.add(E("MemoryProfile", "p", '{"embedding_output_dim":2}'))
+                rows = [doc(i, [-1., i/size]) for i in range(size)]
+                for start in range(0, size, 256):
+                    space.batch(*(E("add", r) for r in rows[start:start+256]))
+                reader = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+                self.addCleanup(reader.close)
+                def check(total, added, removed, expected):
+                    for metric in ("l2", "cosine"):
+                        method = E("Measured", E("Maintenance", S("memory:nearest-"+metric)))
+                        result = reader.call(E("recall", sock, handle, q, 1, S("All"), method))
+                        self.assertEqual(result[:4], (S("RecallMaintenance"), total, added, removed))
+                        self.assertEqual(result[4][1][0][1][1], expected[metric])
+                nearest = {"l2": "0", "cosine": str(size-1)}
+                check(size, size, 0, nearest)
+                winner = doc("winner", [1., 0.])
+                space.add(winner)
+                check(size+1, 1, 0, dict.fromkeys(nearest, "winner"))
+                changed = doc("winner", [1., .01])
+                space.batch(E("remove", winner), E("add", changed), E("add", E("Other", 1)))
+                check(size+2, 1, 1, dict.fromkeys(nearest, "winner"))
+                space.remove(changed)
+                check(size+2, 0, 1, nearest)
+                space.remove(changed)  # Absent removal still advances the durable revision.
+                check(size+2, 0, 0, nearest)
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_native_incremental_source_order(self):
+        q = csp.Tensor.vector([1.,0.])
+        for backend in ("native", "native-ordered"):
+            space = self.client.open("occurrences-"+backend, backend)
+            handle, sock = space.describe(), self.fixture.socket
+            space.add(E("MemoryProfile", "p", '{"embedding_output_dim":2}'))
+            reader = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+            self.addCleanup(reader.close)
+            def row(i):
+                return E("Memory", str(i), 1, "p", q, str(i), ())
+            pattern = E("Memory", *(Var(j) for j in range(6)))
+            def check():
+                expected = space.match(pattern, Var(0))
+                found = reader.call(E("recall",sock,handle,"ignored",10,S("All"),S("group-test:ids")))
+                self.assertEqual(list(found), expected)
+            other = E("Other", 12)
+            for x in [row(0), other, row(1), row(2), row(1), row(3)]:
+                space.add(x)
+            check()
+            for writes in [(E("remove",other),), (E("remove",row(1)), E("add",row(4))),
+                           (E("remove",row(0)), E("remove",row(3))), (E("add",other),),
+                           (E("remove",row(1)),), (E("remove", row(4)),)]:
+                space.batch(*writes)
+                check()
+            reader.close()
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_native_resident_incremental_updates(self):
+        reader = Worker(WORKER, ROOT / "lib/petta/lib_memory_collection.metta","memory:dispatch",language="petta")
+        self.addCleanup(reader.close)
+        q = csp.Tensor.vector([1.,0.])
+        row = lambda ident: E("Memory", ident, 1, "p", q, ident, ())
+        reader.call(E("load", "p", 2, S("finite"), (row("a"),)))
+        def check(total, added, removed, expected):
+            result = reader.call(E("MemoryRecall", "p", q, 5, S("All"), E("Measured", E("Maintenance", S("memory:nearest-l2")))))
+            self.assertEqual(result[:4], (S("RecallMaintenance"), total, added, removed))
+            self.assertEqual([x[1][1] for x in result[4][1]], expected)
+        check(1,1,0,["a"])
+        reader.call(E("apply", (E("add",row("b")),)))
+        check(2,1,0,["a","b"])
+        reader.call(E("apply", (E("remove",row("a")),)))
+        check(2,0,1,["b"])
+        reader.call(E("load","p",2,S("finite"),(row("c"),)))
+        check(3,1,0,["b","c"])
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_native_projection_gap_and_profile_revalidation(self):
+        space = self.space()
+        profile = E("MemoryProfile", "p", '{"embedding_output_dim":2}')
+        space.add(profile)
+        q = csp.Tensor.vector([1.,0.])
+        row = lambda ident: E("Memory", ident, 1, "p", q, ident, ())
+        for name in ("a","b","c"):
+            space.add(row(name))
+        reader = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+        self.addCleanup(reader.close)
+        handle = space.describe()
+        def measurement():
+            return reader.call(E("recall",self.fixture.socket,handle,q,1,S("All"),
+                                 E("Measured",E("Maintenance",S("memory:nearest-l2")))))
+        self.assertEqual(measurement()[:4],(S("RecallMaintenance"),3,3,0))
+        space.add(row("d"))
+        self.assertEqual(measurement()[:4],(S("RecallMaintenance"),4,1,0))
+        for i in range(260):
+            space.add(E("elsewhere",i))
+        self.assertEqual(measurement()[:4],(S("RecallMaintenance"),4,4,0))
+        space.batch(E("remove",profile),E("add",E("MemoryProfile","p","{}")))
+        self.assertEqual(measurement(),E("SpaceRefused",S("invalid-profile-dimensions")))
+        space.batch(E("remove",E("MemoryProfile","p","{}")),E("add",profile))
+        self.assertEqual(measurement()[:4],(S("RecallMaintenance"),4,4,0))
+        self.client.call("compact",space.uuid)
+        space.remove(row("a"))
+        self.assertEqual(measurement()[:4],(S("RecallMaintenance"),4,0,1))
+
+    def test_projection_cursor_bounds_history_and_selection(self):
+        space = self.space()
+        def cursor(previous, tag="Memory"):
+            return self.client.call("project-since",space.uuid,space.id,100,30000,previous,S(tag),S("MemoryProfile"))
+        first = cursor(S("none"))
+        self.assertEqual(first[4], S("rebuild"))
+        token = E("since",first[1],first[2],space.revision)
+        self.assertEqual(cursor(token)[4],S("current"))
+        space.add(E("Memory","new"))
+        changes = cursor(token)
+        self.assertEqual(changes[4],E("edits",(E("put",E("Memory","new")),)))
+        self.assertEqual(cursor(token,"Other")[4],S("rebuild"))
+        fresh = cursor(S("none"))
+        self.assertEqual(cursor(E("since",fresh[1],fresh[2],0))[4],S("rebuild"))
+        space.remove(E("Memory","new"))
+        self.assertEqual(cursor(token)[4], E("edits",(E("put",E("Memory","new")),),(E("erase",0),)))
+
+    @unittest.skipUnless(WORKER, "provide native worker")
     def test_collection_selectors_and_metadata_projection(self):
         from memory_collection import plain
         worker = Worker(WORKER, ROOT / "lib/petta/lib_memory_collection.metta", "memory:dispatch", language="petta")
@@ -1953,7 +2077,9 @@ class PrincipalTests(unittest.TestCase):
         mail = member.open("mail")
         self.assertEqual(mail.revision, 0)
         for operation, args in (("describe", ()), ("verify", ()), ("count", (Var(0),)),
-                                ("query", (Var(0), Var(0), 10, 1000)), ("read-version", (10, 1000)), ("watch", (0, 10)),
+                                ("query", (Var(0), Var(0), 10, 1000)), ("read-version", (10, 1000)),
+                                ("project-since", (10, 1000, S("none"), S("Memory"), S("MemoryProfile"))),
+                                ("query-positions",(Var(0),Var(0),10,1000)), ("watch", (0, 10)),
                                 ("batch", (0, E("ops"))), ("drop", (0, 0)),
                                 ("grant", (E("account", MEMBER), E("rights"), S("none"), S("none"))),
                                 ("append", (E("bundle", S("loose")),))):
@@ -2535,7 +2661,9 @@ class QuotaTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
+    suite = (unittest.defaultTestLoader.loadTestsFromNames(sys.argv[4:], sys.modules[__name__])
+             if len(sys.argv)>4 else unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
     if os.environ.get("CETTA_SPACE_TRACE"):
         Path(os.environ["CETTA_SPACE_TRACE"]).write_text(json.dumps(TRACE,indent=2)+"\n")
     sys.exit(not result.wasSuccessful())

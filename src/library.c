@@ -14471,6 +14471,8 @@ static Atom *cetta_library_dispatch_native_value(
         if (result) { *result_form = CETTA_CALL_RESULT_COMPLETED_VALUE; return result; }
     }
     if (ctx->active_mask & CETTA_LIBRARY_STORE) {
+        if (atom_is_symbol(head,"__cetta_lib_store_recall") && nargs && atom_is_symbol(args[0],"live") &&
+            !(ctx->active_mask & CETTA_LIBRARY_SPACE_SERVICE)) return NULL;
         Atom *result=atom_is_symbol(head,"__cetta_lib_store_recall")
             ? cetta_recall_dispatch(ctx,space,a,args,nargs) : cetta_store_dispatch(ctx,a,head,args,nargs);
         if (result) {

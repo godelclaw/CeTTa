@@ -85,6 +85,21 @@ typedef struct {
     TicketStatus status;
     char spent_id[129];
 } Ticket;
+/* A derived stream records effective occurrence edits at publication. Losing
+ * this bounded history invalidates a projection, never a durable write. */
+typedef struct {
+    Arena *arena;
+    Atom **items;
+    size_t used, capacity;
+    bool valid;
+} ProjectionBuild;
+typedef struct { uint64_t store, revision; Bytes edits; } ProjectionChange;
+typedef struct {
+    char token[33];
+    uint8_t selection[32];
+    Principal holder;
+    uint64_t store, grant, generation, floor;
+} ProjectionReader;
 typedef struct {
     uint64_t id, revision, grant_generation, ticket_generation;
     char name[129];
@@ -95,6 +110,8 @@ typedef struct {
     Space *space;
     CettaMorkSpaceHandle *backend;
     uint64_t live_bytes, churn;
+    bool projection_tracked;
+    ProjectionBuild *projecting;
     Grant *grants;
     size_t grant_count, grant_capacity;
     size_t *grant_slots;
@@ -153,6 +170,9 @@ typedef struct {
     size_t decision_count, decision_capacity;
     size_t *decision_slots;
     size_t decision_slot_capacity;
+    ProjectionChange changes[RECEIPTS];
+    size_t change_start, change_count, change_bytes, reader_next;
+    ProjectionReader readers[CLIENTS];
     size_t receipt_count, receipt_bytes, snapshot_bytes, observation_bytes;
     PrincipalBinding *principals;
     size_t principal_count, principal_capacity;
@@ -982,7 +1002,7 @@ static bool has_nan(Atom *atom) {
  * IEEE numeric equality cannot establish membership of a NaN's storage key.
  * Failed lookup is distinct from absence: it must never acknowledge a removal
  * as a successful no-op or admit a second occurrence to a set backend. */
-static bool find_equal(Store *st, Atom *atom, Atom **found) {
+static bool find_equal_at(Store *st, Atom *atom, Atom **found, CettaIndex *position) {
     *found=NULL;
     if (!atom_has_vars(atom) && !has_nan(atom)) {
         /* Exact-index absence is authoritative only for indexable atoms.
@@ -1006,7 +1026,7 @@ static bool find_equal(Store *st, Atom *atom, Atom **found) {
                 Atom *candidate=space_get_at64(st->space,rows[i]);
                 bool equal=false;
                 ok=candidate && atom_same(candidate,atom,&equal);
-                if (ok && equal) *found=candidate;
+                if (ok && equal) { *found=candidate; if (position) *position=rows[i]; }
             }
             free(rows);
             if (!ok) return false;
@@ -1019,7 +1039,7 @@ static bool find_equal(Store *st, Atom *atom, Atom **found) {
             Atom *candidate = space_match_candidate_at64(st->space, indices[i]);
             bool equal=false;
             ok=candidate && atom_same(candidate,atom,&equal);
-            if (ok && equal) *found=candidate;
+            if (ok && equal) { *found=candidate; if (position) *position=indices[i]; }
         }
         free(indices); return ok;
     }
@@ -1028,9 +1048,18 @@ static bool find_equal(Store *st, Atom *atom, Atom **found) {
         Atom *candidate = space_get_at64(st->space, i);
         bool equal=false;
         if (!candidate || !atom_same(candidate,atom,&equal)) return false;
-        if (equal) { *found=candidate; return true; }
+        if (equal) { *found=candidate; if (position) *position=i; return true; }
     }
     return true;
+}
+static bool find_equal(Store *st, Atom *value, Atom **found) {
+    return find_equal_at(st,value,found,NULL);
+}
+static void projection_edit(ProjectionBuild *b, Atom *edit) {
+    if (b && b->valid) {
+        if (!edit || b->used>=b->capacity) b->valid=false;
+        else b->items[b->used++]=edit;
+    }
 }
 static bool store_add(Store *st, Atom *atom) {
     Atom *present=NULL;
@@ -1043,12 +1072,17 @@ static bool store_add(Store *st, Atom *atom) {
     bytes_free(&b); if (!ok) return false;
     if (present) return true;
     if (!space_admit_atom(st->space, &st->arena, atom)) return false;
+    if (st->projecting && st->projecting->valid) {
+        if (atom_has_vars(atom)) st->projecting->valid=false;
+        else projection_edit(st->projecting,form(st->projecting->arena,"put",&atom,1));
+    }
     st->live_bytes += size; st->churn += size;
     return true;
 }
 static bool store_remove(Store *st, Atom *atom) {
     Atom *found=NULL;
-    if (!find_equal(st,atom,&found)) return false;
+    CettaIndex position=0;
+    if (!find_equal_at(st,atom,&found,st->projecting ? &position : NULL)) return false;
     if (!found) return true;
     Bytes b = {0};
     if (!wire(found, &b)) return false;
@@ -1056,7 +1090,22 @@ static bool store_remove(Store *st, Atom *atom) {
     bool ok=backend_change(st,b,false,1);
     bytes_free(&b); if (!ok) return false;
     AtomId identity=term_universe_lookup_atom_id(&st->universe,found);
+    ProjectionBuild *bld=st->projecting;
+    CettaCount old_count=bld && bld->valid ? space_length64(st->space) : 0;
+    AtomId successor=CETTA_ATOM_ID_NONE;
+    if (bld && bld->valid) {
+        if (position+1<old_count)
+            successor=space_get_atom_id_at64(st->space,st->ordered ? position+1 : old_count-1);
+        if (atom_has_vars(atom) || space_get_atom_id_at64(st->space,position)!=identity) bld->valid=false;
+        else {
+            Atom *head=part(atom,0);
+            Atom *args[]={atom_int(bld->arena,position),head && head->kind==ATOM_SYMBOL ? head : atom_unit(bld->arena)};
+            projection_edit(bld,form(bld->arena,"erase",args,2));
+        }
+    }
     if (!space_remove_atom_id(st->space,identity)) return false;
+    if (bld && bld->valid && (space_length64(st->space)+1!=old_count ||
+        (position+1<old_count && space_get_atom_id_at64(st->space,position)!=successor))) bld->valid=false;
     if (st->live_bytes < size) return false;
     st->live_bytes -= size; st->churn += size;
     return true;
@@ -1311,6 +1360,8 @@ static bool is_ticketed_request(Atom *request) {
 static size_t observation_request_base_length(Atom *request) {
     Atom *operation=part(request,2);
     if (atom_is_symbol(operation,"describe") || atom_is_symbol(operation,"verify")) return 5;
+    if (atom_is_symbol(operation,"project-since")) return 10;
+    if (atom_is_symbol(operation,"query-positions")) return 9;
     if (atom_is_symbol(operation,"count")) return 6;
     if (atom_is_symbol(operation,"watch") || atom_is_symbol(operation,"read-version")) return 7;
     if (atom_is_symbol(operation,"query") || atom_is_symbol(operation,"query-first") ||
@@ -1640,6 +1691,20 @@ static Atom *committed(Service *s, Arena *a, Atom *request, uint64_t id, uint64_
 }
 static void affected_scope_watches(Service *s, Atom *application, Atom *bundle,
                                    bool affected[CLIENTS]);
+static void projection_remember(Service *s,Store *st,ProjectionBuild *build) {
+    if (!build->valid) return;
+    Bytes bytes={0};
+    if (!wire(atom_expr(build->arena,build->items,build->used),&bytes)) return;
+    size_t budget=s->max_query_bytes<frame_bytes ? s->max_query_bytes : frame_bytes;
+    if (bytes.size>budget) { bytes_free(&bytes); return; }
+    while (s->change_count && (s->change_count==RECEIPTS || s->change_bytes>budget-bytes.size)) {
+        ProjectionChange *old=&s->changes[s->change_start];
+        s->change_bytes-=old->edits.size; bytes_free(&old->edits);
+        s->change_start=(s->change_start+1)%RECEIPTS; s->change_count--;
+    }
+    size_t slot=(s->change_start+s->change_count++)%RECEIPTS;
+    s->changes[slot]=(ProjectionChange){st->id,st->revision,bytes}; s->change_bytes+=bytes.size;
+}
 static Atom *commit_resolved(Service *s, Arena *a, Client *client, Atom *request,
                              Atom *application, Bytes raw, Atom *answer,
                              PreparedCommit *prepared) {
@@ -1690,11 +1755,30 @@ static Atom *commit_resolved(Service *s, Arena *a, Client *client, Atom *request
      * notifying a watcher never adds an allocation after the durable write. */
     bool affected[CLIENTS]={0};
     affected_scope_watches(s,application,prepared ? prepared->bundle : NULL,affected);
+    ProjectionBuild build={.arena=a};
+    uint64_t id_for_projection=0;
+    Store *tracked=NULL;
+    if ((is_batch_request(application) || is_append_request(application)) &&
+        integer(part(application,4),&id_for_projection)) {
+        tracked=find_store(s,id_for_projection);
+        if (tracked && tracked->projection_tracked && raw.size<=s->max_query_bytes && raw.size<=frame_bytes) {
+            Atom *ops=is_batch_request(application) ? request_ops(application) :
+                prepared && prepared->bundle ? prepared->bundle : request_bundle(application);
+            build.capacity=ops->expr.len-1;
+            build.items=build.capacity ? malloc(build.capacity*sizeof(*build.items)) : NULL;
+            build.valid=!build.capacity || build.items;
+            tracked->projecting=&build;
+        } else tracked=NULL;
+    }
     bool recorded=journal_bytes(s->journal,record_bytes,true,&s->journal_bytes);
     bytes_free(&record_bytes);
-    if (!recorded || !apply(s,client,application,prepared) ||
-        (prepared && prepared->has_principal) ||
-        !decision_spend_ticket(s,&decision)) {
+    bool applied=recorded && apply(s,client,application,prepared);
+    if (tracked) {
+        tracked->projecting=NULL;
+        if (applied) projection_remember(s,tracked,&build);
+    }
+    free(build.items);
+    if (!applied || (prepared && prepared->has_principal) || !decision_spend_ticket(s,&decision)) {
         s->poisoned=true;
         prepared_commit_free(prepared); receipt_free(&receipt);
         return NULL;
@@ -1724,6 +1808,7 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
                    bool original_records, uint64_t deadline) {
     bool profile=!counting && (atom_is_symbol(part(request,2),"query-profile") ||
                               atom_is_symbol(part(request,2),"query-first-profile"));
+    bool positioned=!counting && atom_is_symbol(part(request,2),"query-positions");
     bool first=!counting && (atom_is_symbol(part(request,2),"query-first") ||
                             atom_is_symbol(part(request,2),"query-first-profile"));
     uint64_t limit = 0, lease = 0;
@@ -1739,7 +1824,8 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
     Atom *pattern = part(request,5), *projection = counting ? pattern : part(request,6);
     SpaceOccurrenceCursor cursor;
     space_occurrence_cursor_init_empty(&cursor);
-    if (!store_consistent(st) || !space_occurrence_cursor_init(st->space,pattern,&cursor))
+    if (!store_consistent(st) || !(positioned ? space_occurrence_cursor_init_scan(st->space,&cursor) :
+                                   space_occurrence_cursor_init(st->space,pattern,&cursor)))
         return error(a,request,"backend");
     Snapshot q = {.id=s->next_cursor,.source=st->id,.revision=st->revision,.holder=holder,
                   .authority_grant=authority_grant,
@@ -1777,6 +1863,10 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
                 if (q.count == limit) failure="query-row-limit";
                 else {
                     Atom *value = original_records ? source : bindings_apply(&bindings,&scratch,projection);
+                    if (value && positioned) {
+                        Atom *pair[]={atom_int(&scratch,index),value};
+                        value=form(&scratch,"at",pair,2);
+                    }
                     Bytes b = {0};
                     if (!value || !wire(value,&b)) failure="query-value-limit";
                     else if (b.size>s->max_query_bytes-payload_bytes || b.size>total_room-q.size) {
@@ -2136,6 +2226,81 @@ static Atom *append_admit(Service *s,Arena *a,Client *client,Store *st,Atom *req
     }
     bindings_free(&bindings); return outcome;
 }
+/* A read cursor starts at the caller's first observed revision. Binding it to
+ * the live principal and grant prevents a new reader from requesting earlier
+ * payloads. Missing history returns a fresh snapshot instruction. */
+static Atom *projection_read(Service *s, Client *c, Arena *a, Atom *request, Store *st, AuthorityView auth) {
+    uint64_t limit,lease,base=0;
+    Atom *previous=part(request,7), *head=part(request,8), *guard=part(request,9);
+    if (!integer(part(request,5),&limit) || !limit || limit>query_row_limit(s) ||
+        !integer(part(request,6),&lease) || !lease || lease>300000) return error(a,request,"limit");
+    if (head->kind!=ATOM_SYMBOL || guard->kind!=ATOM_SYMBOL) return error(a,request,"invalid-projection");
+    CettaNativeSha256 digest; uint8_t selection[32];
+    cetta_native_sha256_init(&digest);
+    Atom *tags[]={head,guard};
+    for (size_t j=0;j<2;j++) {
+        uint32_t length=atom_symbol_length(tags[j]);
+        cetta_native_sha256_update(&digest,(const uint8_t *)&length,sizeof(length));
+        cetta_native_sha256_update(&digest,(const uint8_t *)atom_symbol_bytes(tags[j]),length);
+    }
+    cetta_native_sha256_finish(&digest,selection);
+    ProjectionReader *reader=NULL;
+    const char *ticket=NULL;
+    if (shape(previous,"since",4) && boot_matches(s,part(previous,1)) &&
+        token(part(previous,2),&ticket) && integer(part(previous,3),&base)) {
+        for (size_t i=0;i<CLIENTS;i++) {
+            ProjectionReader *r=&s->readers[i];
+            if (r->store==st->id && principal_same(r->holder,c->principal) &&
+                r->grant==auth.grant && r->generation==auth.generation && !strcmp(r->token,ticket) &&
+                !memcmp(r->selection,selection,sizeof(selection)) &&
+                base>=r->floor && base<=st->revision) { reader=r; break; }
+        }
+    }
+    Atom *status=atom_symbol(a,"rebuild");
+    if (!reader) {
+        reader=&s->readers[s->reader_next++%CLIENTS];
+        *reader=(ProjectionReader){.store=st->id,.holder=c->principal,.grant=auth.grant,
+                                   .generation=auth.generation,.floor=st->revision};
+        memcpy(reader->selection,selection,sizeof(selection));
+        if (!random_id(reader->token)) return error(a,request,"projection-unavailable");
+        st->projection_tracked=true;
+    } else if (base==st->revision) status=atom_symbol(a,"current");
+    else if (st->revision-base<=s->change_count) {
+        /* Walk backwards to the requested revision. No scan of the space or
+         * durable journal is needed, even for an unrelated store's writes. */
+        const ProjectionChange *chain[RECEIPTS];
+        size_t used=0,bytes=0;uint64_t needed=st->revision;
+        for (size_t i=s->change_count;i && needed>base;i--) {
+            const ProjectionChange *ch=&s->changes[(s->change_start+i-1)%RECEIPTS];
+            if (ch->store!=st->id) continue;
+            if (ch->revision!=needed || ch->edits.size>s->max_query_bytes-bytes) break;
+            bytes+=ch->edits.size;
+            if (bytes>page_byte_budget(1)/2 || (s->max_account_view_bytes && bytes>s->max_account_view_bytes)) break;
+            chain[used++]=ch;needed--;
+        }
+        if (needed==base) {
+            Atom *batches[RECEIPTS];size_t n=0;bool valid=true;
+            while (valid && used) {
+                Atom *ops=NULL;
+                if (!decode(a,chain[--used]->edits,&ops) || ops->kind!=ATOM_EXPR) break;
+                for (CettaExprIndex j=0;j<ops->expr.len;j++) {
+                    Atom *op=part(ops,j);
+                    bool put=shape(op,"put",2);
+                    if (!put && !shape(op,"erase",3)) { valid=false; break; }
+                    Atom *value=part(op,put ? 1 : 2);
+                    Atom *tag=put ? part(value,0) : value;
+                    if (tag && atom_eq(tag,guard)) { valid=false; break; }
+                    if (!put) ops->expr.elems[j]=form(a,"erase",&op->expr.elems[1],1);
+                    else if (!tag || !atom_eq(tag,head)) ops->expr.elems[j]=atom_symbol(a,"skip");
+                }
+                batches[n++]=ops;
+            }
+            if (valid && n==st->revision-base) status=form(a,"edits",batches,n);
+        }
+    }
+    Atom *parts[]={atom_string(a,s->boot),atom_string(a,reader->token),describe(s,a,st),status};
+    return reply(a,request,true,form(a,"projection",parts,4));
+}
 static bool compact(Service *s);
 static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes raw) {
     const char *id = NULL;
@@ -2147,7 +2312,7 @@ static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes
             atom_symbol(a,"bounded-receipts"),atom_symbol(a,"journal-checkpoint"),atom_symbol(a,"no-eval"),
             atom_symbol(a,"portable-value-keys"),atom_symbol(a,"native-match-index"),
             atom_symbol(a,"tensor-ctn1-native"),atom_symbol(a,"tensor-f32-native"),
-            atom_symbol(a,"revision-waits"),atom_symbol(a,"read-version"),atom_symbol(a,"first-occurrence"),
+            atom_symbol(a,"revision-waits"),atom_symbol(a,"read-version"),atom_symbol(a,"project-since"),atom_symbol(a,"query-positions"),atom_symbol(a,"first-occurrence"),
             atom_symbol(a,"peer-principals"),atom_symbol(a,"one-shot-tickets"),
             atom_symbol(a,"attenuating-grants"),atom_symbol(a,"account-origins"),
             atom_symbol(a,"explicit-read-grants"),atom_symbol(a,"stable-principals"),
@@ -2503,6 +2668,10 @@ static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes
         if (!(rights & RIGHT_OBSERVE)) return error(a,request,"forbidden");
         return reply(a,request,true,describe(s,a,st));
     }
+    if (atom_is_symbol(part(request,2),"project-since") && observation_request_shape(request)) {
+        if (!(rights & RIGHT_READ)) return error(a,request,"forbidden");
+        return projection_read(s,client,a,request,st,authority);
+    }
     /* A cached read view must establish read authority again after each
      * request. Its boot identity also separates two restored histories at
      * the same store revision. The allowances are those of a query. */
@@ -2524,7 +2693,7 @@ static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes
                       atom_int(a,st->revision),atom_int(a,space_length64(st->space))};
         return reply(a,request,true,form(a,"verified",args,4));
     }
-    if ((atom_is_symbol(part(request,2),"query") || atom_is_symbol(part(request,2),"query-first") ||
+    if ((atom_is_symbol(part(request,2),"query") || atom_is_symbol(part(request,2),"query-positions") || atom_is_symbol(part(request,2),"query-first") ||
          atom_is_symbol(part(request,2),"query-profile") || atom_is_symbol(part(request,2),"query-first-profile")) &&
         observation_request_shape(request)) {
         if (!(rights & RIGHT_READ)) return error(a,request,"forbidden");
@@ -3661,7 +3830,7 @@ static bool compact(Service *s) {
         old->grants=NULL; old->grant_count=old->grant_capacity=0;
         old->grant_slots=NULL; old->grant_slot_capacity=0;
         old->tickets=NULL; old->ticket_count=old->ticket_capacity=0;
-        fresh->churn=0; s->stores[i]=fresh; store_free(old);
+        fresh->churn=0; fresh->projection_tracked=old->projection_tracked; s->stores[i]=fresh; store_free(old);
     }
     uint64_t size=0;
     bool ok=cetta_journal_checkpoint(s->directory,"journal.csl","checkpoint.new",
@@ -3972,6 +4141,7 @@ done:
     for (size_t i=0;i<STORES;++i) store_free(s->stores[i]);
     for (size_t i=0;i<SNAPSHOTS;++i) snapshot_free(s,&s->snapshots[i]);
     for (size_t i=0;i<SNAPSHOTS;++i) observation_free(s,&s->observations[i]);
+    for (size_t i=0;i<s->change_count;i++) bytes_free(&s->changes[(s->change_start+i)%RECEIPTS].edits);
     for (size_t i=0;i<s->receipt_count;++i) receipt_free(&s->receipts[i]);
     free(s->decisions); free(s->decision_slots);
     free(s->principals); free(s->principal_slots);

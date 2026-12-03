@@ -17,6 +17,11 @@ typedef struct {
 CettaRecallIndex *cetta_recall_create(size_t rows, size_t width);
 void cetta_recall_free(CettaRecallIndex *index);
 bool cetta_recall_append(CettaRecallIndex *index, const double *vector);
+/* Swap the last prepared slot into a deleted slot. No scoring or quantization. */
+void cetta_recall_remove(CettaRecallIndex *index, size_t slot);
+/* Borrowed row attachment follows its prepared slot through swap removal. */
+void cetta_recall_attach(CettaRecallIndex *index,size_t slot,void *payload);
+void *cetta_recall_payload(const CettaRecallIndex *index,size_t slot);
 size_t cetta_recall_retained(const CettaRecallIndex *index);
 typedef bool (*CettaRecallEligible)(void *ctx, size_t row);
 typedef int (*CettaRecallTie)(void *ctx, size_t left, size_t right);

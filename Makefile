@@ -50955,6 +50955,10 @@ test-space-service-scopes: $(SPACE_SERVICE_SCOPES_TEST_BIN)
 # The native backends always; PathMap and MORK where this build has the bridge.
 SPACE_SERVICE_TEST_BRIDGE := $(and $(filter 0,$(MORK_BUILD_HAS_BRIDGE)),$(filter 1,$(MORK_BRIDGE_DEPS_READY)),$(wildcard $(MORK_BRIDGE_MANIFEST)))
 SPACE_SERVICE_TEST_BACKENDS ?= native native-ordered $(if $(SPACE_SERVICE_TEST_BRIDGE),pathmap mork)
+.PHONY: test-recall-update-growth
+test-recall-update-growth: $(SPACE_SERVICE_BIN) $(VALUE_WORKER_BIN)
+	python3 tests/test_space_service.py $(SPACE_SERVICE_BIN) $(BIN) $(VALUE_WORKER_BIN) ServiceTests.test_recall_native_update_growth ServiceTests.test_recall_native_resident_incremental_updates
+SUITE_ASYMPTOTIC_GATES += test-recall-update-growth
 test-space-service: test-space-service-commit test-space-service-scopes $(SPACE_SERVICE_BIN) $(BIN) $(VALUE_WORKER_BIN) $(if $(SPACE_SERVICE_TEST_BRIDGE),$(MORK_BRIDGE_LOADABLE_LIB))
 	CETTA_SPACE_TEST_BACKENDS="$(subst $(space),$(comma),$(strip $(SPACE_SERVICE_TEST_BACKENDS)))" \
 		python3 tests/test_space_service.py $(SPACE_SERVICE_BIN) $(BIN) $(VALUE_WORKER_BIN)

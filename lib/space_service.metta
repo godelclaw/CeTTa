@@ -61,6 +61,13 @@
    (let $rid (space:request-id)
      (space:call $socket (request $rid read-version $uuid $id $limit $lease) 5000)))
 
+(= (space:project-since $socket (space $uuid $id $name $backend $kind $rev $n) $limit $lease $since $head $guard)
+   (let $rid (space:request-id)
+     (space:call $socket (request $rid project-since $uuid $id $limit $lease $since $head $guard) 5000)))
+(= (space:query-positions $socket (space $uuid $id $name $backend $kind $rev $n) $pattern $template $limit $lease)
+   (let $rid (space:request-id)
+     (space:call $socket (request $rid query-positions $uuid $id $pattern $template $limit $lease) 5000)))
+
 ; Explicit grants stay reference-only: supplying one for an observation never
 ; installs it as the account's ambient/default grant.
 (= (space:describe-authorized $socket (space $uuid $id $name $backend $kind $rev $count) $grant)

@@ -390,16 +390,33 @@ to all eligible records can still be passed directly as a selector. It receives
 `(query k eligibleRows)` and chooses its own result shape and tie policy.
 Each row has the form `(Memory id revision profile vector document metadata)`.
 
-The durable API captures a cursor on one revision and builds the index in
-pages. Subsequent queries reuse that prepared revision. A revision change
-builds a new projection. The snapshot row and lease allowances are explicit
-and still apply. Use `(Measured method)` to return
+The durable API prepares a positioned snapshot on first read and rechecks
+read authority on every query. A subscription belongs to a service boot, store,
+principal, grant generation and pair of record tags. Between reads the owner
+retains a bounded sequence of committed occurrence edits. Appending a matching
+row prepares its direction codes and certificate once. Deletion frees the
+row and reuses an existing prepared slot; it calls no vector quantizer.
+Ordered deletion preserves the order of the surviving occurrences. An
+unordered deletion moves the tail into the hole, including when that tail
+or the removed atom belongs to another record kind. Custom selectors see
+the resulting source order.
+
+Each worker applies a contiguous edit sequence against its expected revision
+under a lock. A new boot, unavailable history, change to the profile or failed
+revalidation causes a fresh snapshot. Reads through older owners continue to
+use their supported snapshot protocol. Row and lease allowances still apply.
+Use `(Measured method)` to return
 `(RecallAnswer hits (RecallStats examined eligible reranked codeBytes
 certificateBytes exactVectorBytes heapPeak))`. The byte counts account for
 vector and certificate payloads, excluding metadata, temporary buffers and
 transport. For row scorers, `reranked` counts scorer invocations. Use
 `(Reference memory:nearest-l2)` or `(Reference memory:nearest-cosine)` to
 compare against the exhaustive reference on the same captured rows.
+
+For update diagnostics, `(Measured (Maintenance method))` returns
+`(RecallMaintenance totalPrepared lastPrepared lastRemoved answer)`.
+The counts describe the current view and its latest transition. A warm
+read repeats the counters. A new snapshot starts its own counts.
 
 A resident collection worker accepts `(MemoryRecall profile query k filter selector)`
 and `MemoryRecallMany` with a list of queries. To admit zero vectors at ingestion,
@@ -444,3 +461,7 @@ incumbent cosine screen, or two little-endian f64 files containing raw rows
 and queries. Each timed query is checked against exhaustive scoring, including
 the order of equal-distance IDs. The paired incumbent time covers candidate
 selection; the candidate time includes exact reranking.
+
+The `test-recall-update-growth` asymptotic gate interleaves public writes and
+both recall metrics on two store sizes. It asserts the number of prepared and
+removed rows and checks each resulting winner.
