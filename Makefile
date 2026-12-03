@@ -27147,6 +27147,11 @@ test-lib-dict-profiles: $(BIN)
 	echo "PASS: dictionaries keep their semantics in every PeTTa profile"
 SUITE_CORRECTNESS_GATES += test-lib-dict-profiles
 
+.PHONY: test-raise-v1
+SUITE_CORRECTNESS_GATES += test-raise-v1
+test-raise-v1: $(BIN) tests/support/check_raise_v1.py
+	@python3 tests/support/check_raise_v1.py ./$(BIN)
+
 .PHONY: test-lib-math-binary64-roundtrip
 test-lib-math-binary64-roundtrip: $(BIN)
 	@set -e; \

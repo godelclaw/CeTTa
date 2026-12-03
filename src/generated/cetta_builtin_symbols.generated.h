@@ -755,7 +755,8 @@
     cesta_table_apply_0(lib_tensor_load_all, "__cetta_lib_tensor_load_all") \
     cesta_table_apply_0(lib_tensor_map_all, "__cetta_lib_tensor_map_all") \
     cesta_table_apply_0(lib_tensor_save_npy, "__cetta_lib_tensor_save_npy") \
-    cesta_table_apply_0(lib_tensor_save_safetensors, "__cetta_lib_tensor_save_safetensors")
+    cesta_table_apply_0(lib_tensor_save_safetensors, "__cetta_lib_tensor_save_safetensors") \
+    cesta_table_apply_0(raise_op, "raise")
 
 #define CETTA_PETTA_ONLY_BUILTIN_SYMBOL_ROWS(cesta_table_apply_0) \
     cesta_table_apply_0(petta_member) \
@@ -967,7 +968,8 @@
     cesta_table_apply_0(compile_rule_program_run_native) \
     cesta_table_apply_0(compile_link_package) \
     cesta_table_apply_0(remove_all_atom) \
-    cesta_table_apply_0(sort_numbers_atom)
+    cesta_table_apply_0(sort_numbers_atom) \
+    cesta_table_apply_0(raise_op)
 
 #define CETTA_PURE_GROUNDED_SYMBOL_ROWS(cesta_table_apply_0) \
     cesta_table_apply_0(car_atom) \

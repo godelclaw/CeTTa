@@ -3932,6 +3932,16 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
     if (head_id == g_builtin_syms.format_args)
         return grounded_format_args(a, head, args, nargs);
 
+    if (head_id == g_builtin_syms.raise_op) {
+        if (nargs != 1u)
+            return grounded_incorrect_arity(a, head, args, nargs);
+        Atom *context = atom_symbol(a, "raise");
+        Atom *error = context ? atom_error(a, args[0], context) : NULL;
+        if (error)
+            g_grounded_raised = true;
+        return error;
+    }
+
     if (grounded_op_is_term_order(head_id)) {
         if (nargs != 2u)
             return grounded_incorrect_arity(a, head, args, nargs);
