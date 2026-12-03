@@ -274,10 +274,14 @@ def parse_perf(stderr):
     return counters
 
 
-def execute(binary, case, source, seed, perf=True, fixed_layout=False):
+def execute(binary, case, source, seed, perf=True, fixed_layout=False,
+            heap_offset=None, preload=None):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("CETTA_")}
     env["CETTA_PLACEMENT_KEY"] = str(seed)
+    if heap_offset and preload:
+        env["CETTA_LAYOUT_HEAP_OFFSET"] = str(heap_offset)
+        env["LD_PRELOAD"] = " ".join(filter(None, (str(preload), env.get("LD_PRELOAD"))))
     argv = command(binary, case, source)
     if perf:
         argv = ["perf", "stat", "--no-big-num", "-x", ";", "-e",
@@ -294,6 +298,29 @@ def execute(binary, case, source, seed, perf=True, fixed_layout=False):
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+# Which byte of a page each heap object starts at is fixed for one binary and
+# input, and it can decide whether hot loads split across pages: the same
+# work then costs several percent more cycles.  Seeds and address-space
+# randomization move whole pages, never these offsets, so each matched pair
+# also shifts both programs' heaps by the same offset, 0 to 4080 bytes in
+# steps of 16.  Fixed-layout runs keep one placement.
+HEAP_OFFSET_STEPS = 256
+
+
+def build_heap_offset_preload(root, work):
+    source = root / "tests" / "support" / "heap_offset_preload.c"
+    target = work / "heap_offset_preload.so"
+    compiler = os.environ.get("CC", "cc")
+    run = subprocess.run([compiler, "-O2", "-shared", "-fPIC", "-o", str(target), str(source)],
+                         capture_output=True, text=True)
+    return target if run.returncode == 0 and target.is_file() else None
+
+
+def heap_offset(seed, turn):
+    mixed = (seed * 2654435761 + (turn + 1) * 40503) & 0xffffffff
+    return (mixed % HEAP_OFFSET_STEPS) * 16
 
 
 def compare_samples(case, baseline, candidate):
@@ -625,12 +652,15 @@ def main():
     except (OSError, subprocess.CalledProcessError) as error:
         print(f"UNAVAILABLE: ordinary-performance baseline is unusable: {error}")
         return 2
+    preload = None if args.fixed_layout else build_heap_offset_preload(root, work)
     report = {"candidate": str(candidate), "baseline": str(baseline),
               "candidate_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
               "baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
               "rounds": args.rounds, "seeds": args.seeds,
               "max_batches": MAX_BATCHES,
               "fixed_layout": args.fixed_layout,
+              "heap_offsets": ("fixed layout" if args.fixed_layout else
+                               "sampled per matched pair" if preload else "unavailable"),
               "method": "alternating matched pairs; median paired delta; fixed-seed percentile bootstrap; instructions: at or below zero passes, above zero fails, otherwise resampled then undecided; cycles: a measured loss fails; a failure must repeat on fresh samples; wall time reported",
               "cases": {}}
     overall = "pass"
@@ -660,12 +690,15 @@ def main():
                         if turn % 2:
                             order = tuple(reversed(order))
                         pair = {}
+                        offset = None if args.fixed_layout else heap_offset(seed, turn)
                         for label, binary in order:
                             pair[label] = execute(binary, case, source, seed,
-                                                  fixed_layout=args.fixed_layout)
+                                                  fixed_layout=args.fixed_layout,
+                                                  heap_offset=offset, preload=preload)
                         pairs.append((pair["baseline"], pair["candidate"]))
                         verdict, reason = compare_samples(case, pair["baseline"], pair["candidate"])
-                        rows.append({"seed": seed, "turn": turn, "validation": verdict,
+                        rows.append({"seed": seed, "turn": turn, "heap_offset": offset,
+                                     "validation": verdict,
                                      "validation_reason": reason,
                                      "baseline_seconds": pair["baseline"]["seconds"],
                                      "candidate_seconds": pair["candidate"]["seconds"],
