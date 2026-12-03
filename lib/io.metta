@@ -34,7 +34,8 @@
 (: http:request (-> Atom Atom Expression %Undefined% Number Number Bool Atom Atom Atom))
 (: http:timeouts (-> Number Number Number Atom))
 (: http:header (-> String String Atom))
-; Host-authorized scoped credential header:
+; Host-authorized scoped credential header (accepted by both http:request and
+; ws:connect (headers (...))):
 ; (http:credential ALIAS) or (http:credential ALIAS HEADER PUBLIC-PREFIX).
 ; Authorized strictly by process-environment CETTA_IO_AUTH_<ALIAS>_HEADER,
 ; CETTA_IO_AUTH_<ALIAS>_ENV, optional CETTA_IO_AUTH_<ALIAS>_PREFIX (default ""),
@@ -42,11 +43,14 @@
 ; ASCII and Unicode whitespace identically to crypto:env-trimmed-nonempty?
 ; before validation and reflection guarding), and one or more explicit trailing-
 ; slash scopes in CETTA_IO_AUTH_<ALIAS>_URL_PREFIX and/or whitespace-separated
-; CETTA_IO_AUTH_<ALIAS>_URL_PREFIXES. The 3-argument form verifies that HEADER
-; matches the configured header name (case-insensitively) and PUBLIC-PREFIX
-; matches the configured prefix exactly. Never follows redirects and guards
-; responses, headers, incremental reads, and saved bodies against credential
-; reflection.
+; CETTA_IO_AUTH_<ALIAS>_URL_PREFIXES. For ws:connect, ws:// matches ws:// or
+; http:// scopes and wss:// matches wss:// or https:// scopes on the exact same
+; origin and path prefix (never downgrading TLS); http:request matches only
+; http:// or https:// scopes of the same scheme. The 3-argument form verifies
+; that HEADER matches the configured header name (case-insensitively) and
+; PUBLIC-PREFIX matches the configured prefix exactly. Never follows redirects
+; and guards responses, headers, incremental reads, saved bodies, WebSocket
+; handshakes, close reasons, and returned frames against credential reflection.
 (: http:credential (-> String Atom))
 (: http:credential (-> String String String Atom))
 ; Host-authorized scoped credential URL for path-segment secrets:
@@ -287,7 +291,11 @@
 ; (tcp:watched ((HANDLE REVENTS) ...)) with kernel POLL* bitmasks (POLLNVAL=32
 ; for closed/unknown handles; empty watch list waits until cancelled/timed out).
 ; ws:connect also accepts
-; (headers ((http:header NAME VALUE) ...)) for custom HTTP upgrade headers,
+; (headers ((http:header NAME VALUE) | (http:credential ALIAS [HEADER PUBLIC-PREFIX]) ...))
+; for custom and host-authorized credential HTTP upgrade headers (with
+; http/https <-> ws/wss same-origin scope correspondence, redirect refusal,
+; and reflection guarding across handshake headers/errors, close reasons, and
+; returned text/binary frames),
 ; (ping-interval MS) and (ping-timeout MS) for periodic RFC 6455 keepalive
 ; pings and pong-timeout failure (1011 "keepalive ping timeout"),
 ; (close-timeout MS|none) for the closing-handshake deadline (default 5000 ms),

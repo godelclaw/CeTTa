@@ -46,6 +46,8 @@ typedef struct {
     bool has_close_timeout;        /* false = stock 5000ms close wait default */
     bool close_timeout_unbounded;  /* true = wait for peer Close/EOF without deadline */
     bool accept_binary;            /* false = stock 1003 refusal; true = accept binary frames */
+    const char *const *credential_guards; /* retained host secrets to guard against reflection */
+    size_t credential_guard_count;        /* at most 16 */
 } CettaWsOptions;
 
 /* Starts connecting.  NULL when the provider is unavailable or out of memory.

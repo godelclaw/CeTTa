@@ -33,6 +33,8 @@
  * is also the size of its input buffer afterwards. */
 #define WS_REQUEST_MAX 16384u
 #define WS_ACCEPT_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+#define WS_CREDENTIAL_REFLECTED_CODE 94
+#define WS_MAX_CREDENTIAL_GUARDS 16u
 
 typedef struct WsSendOutcome {
     struct WsSendOutcome *next;
@@ -72,6 +74,10 @@ struct CettaWsConnection {
     char *ca_file;          /* a client's trust anchors for TLS, else the default store */
     char **headers;         /* a WebSocket client's custom upgrade headers */
     size_t header_count;
+    char **guard_secrets;   /* host-retained credential secrets guarded on wire */
+    size_t *guard_secret_lens;
+    size_t guard_count;
+    size_t guard_max_len;
     uint32_t connect_timeout_ms;
     uint32_t ping_interval_ms;
     uint32_t ping_timeout_ms;
@@ -155,6 +161,41 @@ static void send_outcomes_free(WsSendOutcome *o) {
     }
 }
 
+static void ws_wipe_bytes(void *ptr, size_t len) {
+    if (!ptr || !len) return;
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--) *p++ = 0;
+}
+
+static void ws_wipe_headers(CettaWsConnection *c) {
+    if (!c || !c->headers) return;
+    for (size_t i = 0u; i < c->header_count; ++i) {
+        if (c->headers[i]) {
+            ws_wipe_bytes(c->headers[i], strlen(c->headers[i]));
+            free(c->headers[i]);
+        }
+    }
+    free(c->headers);
+    c->headers = NULL;
+    c->header_count = 0u;
+}
+
+static bool ws_bytes_contain_secret(const CettaWsConnection *c,
+                                    const void *data, size_t size) {
+    if (!c || !c->guard_count || !data || !size) return false;
+    const unsigned char *hay = (const unsigned char *)data;
+    for (size_t i = 0u; i < c->guard_count; ++i) {
+        const unsigned char *needle = (const unsigned char *)c->guard_secrets[i];
+        size_t nlen = c->guard_secret_lens[i];
+        if (!needle || !nlen || nlen > size) continue;
+        for (size_t off = 0u; off + nlen <= size; ++off) {
+            if (hay[off] == needle[0] && memcmp(hay + off, needle, nlen) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
 static void connection_free(CettaWsConnection *c) {
     texts_free(c->inbox);
     texts_free(c->outbox);
@@ -163,21 +204,20 @@ static void connection_free(CettaWsConnection *c) {
     close(c->control[1]);
     if (c->url) {
         /* URLs may carry credentials. */
-        volatile char *p = c->url;
-        while (*p) *p++ = 0;
+        ws_wipe_bytes(c->url, strlen(c->url));
         free(c->url);
     }
     free(c->ca_file);
-    if (c->headers) {
-        for (size_t i = 0u; i < c->header_count; ++i) {
-            if (c->headers[i]) {
-                /* Upgrade headers may carry bearer tokens or cookies. */
-                volatile char *p = c->headers[i];
-                while (*p) *p++ = 0;
-                free(c->headers[i]);
+    ws_wipe_headers(c);
+    if (c->guard_secrets) {
+        for (size_t i = 0u; i < c->guard_count; ++i) {
+            if (c->guard_secrets[i]) {
+                ws_wipe_bytes(c->guard_secrets[i], c->guard_secret_lens[i]);
+                free(c->guard_secrets[i]);
             }
         }
-        free(c->headers);
+        free(c->guard_secrets);
+        free(c->guard_secret_lens);
     }
     free(c->unix_path);
     free(c->posix_host);
@@ -248,6 +288,21 @@ static void finish_detail(CettaWsConnection *c, int code, const char *reason, si
         c->fd = -1;
         gate_drop(c->gate, true);
         c->gate = NULL;
+    }
+    if (c->guard_count > 0u) {
+        bool leaked = (reason && reason_length && ws_bytes_contain_secret(c, reason, reason_length)) ||
+                      (message && *message && ws_bytes_contain_secret(c, message, strlen(message))) ||
+                      (os_detail && *os_detail && ws_bytes_contain_secret(c, os_detail, strlen(os_detail)));
+        if (leaked) {
+            code = 1008;
+            reason = "credential reflected";
+            reason_length = 20u;
+            transport = WS_CREDENTIAL_REFLECTED_CODE;
+            message = "credential-in-response";
+            os_errno = 0;
+            gai_errno = 0;
+            os_detail = "";
+        }
     }
     pthread_mutex_lock(&c->lock);
     if (c->state != CETTA_WS_CLOSED) {
@@ -372,6 +427,70 @@ static void send_close(CURL *easy, curl_socket_t fd, int code, const char *reaso
     }
 }
 
+typedef struct {
+    const CettaWsConnection *c;
+    char *tail;
+    size_t tail_len;
+    size_t tail_cap;
+    char *win;
+    bool *reflected;
+} WsGuardScanner;
+
+static bool ws_guard_scan_chunk(WsGuardScanner *s, const char *data, size_t len) {
+    if (!s || !s->c || !s->c->guard_count || !len) return false;
+    if (*s->reflected) return true;
+    if (ws_bytes_contain_secret(s->c, data, len)) {
+        *s->reflected = true;
+        return true;
+    }
+    if (s->tail_cap && s->tail_len) {
+        size_t head_take = len < s->tail_cap ? len : s->tail_cap;
+        memcpy(s->win, s->tail, s->tail_len);
+        memcpy(s->win + s->tail_len, data, head_take);
+        if (ws_bytes_contain_secret(s->c, s->win, s->tail_len + head_take)) {
+            ws_wipe_bytes(s->win, s->tail_len + head_take);
+            *s->reflected = true;
+            return true;
+        }
+        ws_wipe_bytes(s->win, s->tail_len + head_take);
+    }
+    if (s->tail_cap) {
+        if (len >= s->tail_cap) {
+            memcpy(s->tail, data + (len - s->tail_cap), s->tail_cap);
+            s->tail_len = s->tail_cap;
+        } else {
+            size_t total = s->tail_len + len;
+            if (total > s->tail_cap) {
+                size_t drop = total - s->tail_cap;
+                memmove(s->tail, s->tail + drop, s->tail_len - drop);
+                s->tail_len -= drop;
+            }
+            memcpy(s->tail + s->tail_len, data, len);
+            s->tail_len += len;
+        }
+    }
+    return false;
+}
+
+static size_t ws_handshake_guard_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    WsGuardScanner *s = (WsGuardScanner *)userdata;
+    if (!size || !nmemb) return 0u;
+    if (size > SIZE_MAX / nmemb) {
+        if (s && s->reflected) *s->reflected = true;
+        return 0u;
+    }
+    size_t total = size * nmemb;
+    if (ws_guard_scan_chunk(s, ptr, total)) return 0u;
+    return total;
+}
+
+static void ws_wipe_slist(struct curl_slist *list) {
+    for (struct curl_slist *node = list; node; node = node->next) {
+        if (node->data) ws_wipe_bytes(node->data, strlen(node->data));
+    }
+    if (list) curl_slist_free_all(list);
+}
+
 static void *client_worker(void *argument) {
     CettaWsConnection *c = argument;
     char *buffer = malloc(WS_READ_CHUNK), *message = NULL;
@@ -388,10 +507,35 @@ static void *client_worker(void *argument) {
     bool pong_due = false;
     curl_socket_t fd = CURL_SOCKET_BAD;
     struct curl_slist *ws_headers = NULL;
+    char *hdr_tail = NULL, *body_tail = NULL, *scan_win = NULL;
+    size_t tail_cap = 0u, win_cap = 0u;
+    bool handshake_reflected = false;
+    WsGuardScanner hdr_scanner = {0}, body_scanner = {0};
     CURL *easy = buffer ? curl_easy_init() : NULL;
     if (!easy) {
         finish(c, 1006, "", 0, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
         goto done;
+    }
+    if (c->guard_count > 0u) {
+        tail_cap = c->guard_max_len > 1u ? (c->guard_max_len - 1u) : 0u;
+        win_cap = tail_cap ? (2u * tail_cap) : 0u;
+        if (tail_cap) {
+            hdr_tail = malloc(tail_cap);
+            body_tail = malloc(tail_cap);
+            scan_win = malloc(win_cap);
+            if (!hdr_tail || !body_tail || !scan_win) {
+                finish(c, 1006, "", 0, CURLE_OUT_OF_MEMORY, curl_easy_strerror(CURLE_OUT_OF_MEMORY));
+                goto done;
+            }
+        }
+        hdr_scanner = (WsGuardScanner){
+            .c = c, .tail = hdr_tail, .tail_len = 0u, .tail_cap = tail_cap,
+            .win = scan_win, .reflected = &handshake_reflected,
+        };
+        body_scanner = (WsGuardScanner){
+            .c = c, .tail = body_tail, .tail_len = 0u, .tail_cap = tail_cap,
+            .win = scan_win, .reflected = &handshake_reflected,
+        };
     }
     curl_easy_setopt(easy, CURLOPT_URL, c->url);
     CURLcode code = connection_trust(easy, c->ca_file);
@@ -411,6 +555,7 @@ static void *client_worker(void *argument) {
         goto done;
     }
     curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "ws,wss");
+    curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(easy, CURLOPT_CONNECT_ONLY, 2L);
     /* Connect-only mode would queue an automatic pong until the next send;
      * pongs are sent here instead, between whole frames. */
@@ -418,7 +563,33 @@ static void *client_worker(void *argument) {
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, (long)c->connect_timeout_ms);
     curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, (long)c->connect_timeout_ms);
+    if (c->guard_count > 0u) {
+        /* Guard handshake status line, response headers, and any HTTP error
+         * response body against credential reflection and suppress stdout dumps. */
+        curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, ws_handshake_guard_cb);
+        curl_easy_setopt(easy, CURLOPT_HEADERDATA, &hdr_scanner);
+        curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, ws_handshake_guard_cb);
+        curl_easy_setopt(easy, CURLOPT_WRITEDATA, &body_scanner);
+    }
     code = curl_easy_perform(easy);
+    /* Immediately clear upgrade headers and handshake scan buffers so secret
+     * header lines never outlive the opening handshake. */
+    curl_easy_setopt(easy, CURLOPT_HTTPHEADER, NULL);
+    curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, NULL);
+    curl_easy_setopt(easy, CURLOPT_HEADERDATA, NULL);
+    curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, NULL);
+    curl_easy_setopt(easy, CURLOPT_WRITEDATA, NULL);
+    ws_wipe_slist(ws_headers);
+    ws_headers = NULL;
+    ws_wipe_headers(c);
+    ws_wipe_bytes(hdr_tail, tail_cap); free(hdr_tail); hdr_tail = NULL;
+    ws_wipe_bytes(body_tail, tail_cap); free(body_tail); body_tail = NULL;
+    ws_wipe_bytes(scan_win, win_cap); free(scan_win); scan_win = NULL;
+    if (handshake_reflected) {
+        finish(c, 1008, "credential reflected", 20u,
+               WS_CREDENTIAL_REFLECTED_CODE, "credential-in-response");
+        goto done;
+    }
     if (code == CURLE_OK && (curl_easy_getinfo(easy, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK ||
                              fd == CURL_SOCKET_BAD))
         code = CURLE_COULDNT_CONNECT;
@@ -544,6 +715,14 @@ static void *client_worker(void *argument) {
             if (!meta) continue;
             if (meta->flags & CURLWS_CLOSE) {
                 int peer = got >= 2u ? ((unsigned char)buffer[0] << 8 | (unsigned char)buffer[1]) : 1005;
+                if (c->guard_count > 0u && got > 2u &&
+                    ws_bytes_contain_secret(c, buffer + 2, got - 2u)) {
+                    ws_wipe_bytes(buffer, got);
+                    if (!close_sent) send_close(easy, fd, 1008, "credential reflected");
+                    finish(c, 1008, "credential reflected", 20u,
+                           WS_CREDENTIAL_REFLECTED_CODE, "credential-in-response");
+                    goto done;
+                }
                 if (!close_sent) send_close(easy, fd, peer == 1005 ? 1000 : peer, "");
                 finish(c, peer, got > 2u ? buffer + 2 : "", got > 2u ? got - 2u : 0u, 0, "");
                 goto done;
@@ -593,6 +772,14 @@ static void *client_worker(void *argument) {
             length += got;
             if (meta->bytesleft != 0 || (meta->flags & CURLWS_CONT)) continue;
             assembling = false;
+            if (c->guard_count > 0u && length > 0u &&
+                ws_bytes_contain_secret(c, message, length)) {
+                ws_wipe_bytes(message, length);
+                send_close(easy, fd, 1008, "credential reflected");
+                finish(c, 1008, "credential reflected", 20u,
+                       WS_CREDENTIAL_REFLECTED_CODE, "credential-in-response");
+                goto done;
+            }
             if (binary) {
                 if (!c->accept_binary) {
                     send_close(easy, fd, 1003, "binary messages are not accepted");
@@ -657,10 +844,19 @@ static void *client_worker(void *argument) {
         }
     }
 done:
+    if (c->guard_count > 0u) {
+        ws_wipe_bytes(message, capacity);
+        ws_wipe_bytes(buffer, WS_READ_CHUNK);
+        ws_wipe_bytes(pong, sizeof(pong));
+    }
+    ws_wipe_bytes(hdr_tail, tail_cap); free(hdr_tail);
+    ws_wipe_bytes(body_tail, tail_cap); free(body_tail);
+    ws_wipe_bytes(scan_win, win_cap); free(scan_win);
     free(message);
     free(buffer);
     if (easy) curl_easy_cleanup(easy);
-    if (ws_headers) curl_slist_free_all(ws_headers);
+    ws_wipe_slist(ws_headers);
+    ws_wipe_headers(c);
     unreference(c);
     return NULL;
 }
@@ -672,6 +868,8 @@ CettaWsConnection *cetta_ws_open_ex(const char *url, uint32_t connect_timeout_ms
     pthread_once(&ws_curl_once, ws_init_curl);
     if (!ws_curl_ready || !url || max_message_bytes == 0u ||
         (header_count && !headers) ||
+        (options && options->credential_guard_count > WS_MAX_CREDENTIAL_GUARDS) ||
+        (options && options->credential_guard_count && !options->credential_guards) ||
         (strncmp(url, "ws://", 5) && strncmp(url, "wss://", 6)))
         return NULL;
     CettaWsConnection *c = connection_new(max_message_bytes, wakeup_fd);
@@ -700,6 +898,26 @@ CettaWsConnection *cetta_ws_open_ex(const char *url, uint32_t connect_timeout_ms
         c->has_close_timeout = options->has_close_timeout;
         c->close_timeout_unbounded = options->close_timeout_unbounded;
         c->accept_binary = options->accept_binary;
+        if (options->credential_guard_count) {
+            c->guard_secrets = calloc(options->credential_guard_count, sizeof(*c->guard_secrets));
+            c->guard_secret_lens = calloc(options->credential_guard_count, sizeof(*c->guard_secret_lens));
+            if (!c->guard_secrets || !c->guard_secret_lens) {
+                connection_free(c);
+                return NULL;
+            }
+            c->guard_count = options->credential_guard_count;
+            for (size_t i = 0u; i < options->credential_guard_count; ++i) {
+                const char *g = options->credential_guards[i];
+                size_t glen = g ? strlen(g) : 0u;
+                if (!glen || !(c->guard_secrets[i] = malloc(glen + 1u))) {
+                    connection_free(c);
+                    return NULL;
+                }
+                memcpy(c->guard_secrets[i], g, glen + 1u);
+                c->guard_secret_lens[i] = glen;
+                if (glen > c->guard_max_len) c->guard_max_len = glen;
+            }
+        }
     }
     if (!c->url || (ca_file && !c->ca_file) || !start_worker(c, client_worker)) {
         connection_free(c);

@@ -753,12 +753,54 @@ static bool io_ascii_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+typedef enum {
+    IO_SCHEME_NONE = 0,
+    IO_SCHEME_HTTP = 1,
+    IO_SCHEME_HTTPS = 2,
+    IO_SCHEME_WS = 3,
+    IO_SCHEME_WSS = 4
+} IoUrlScheme;
+
+static IoUrlScheme io_url_scheme_n(const char *s, size_t len, size_t *scheme_len_out) {
+    if (!s) return IO_SCHEME_NONE;
+    if (len >= 8u && memcmp(s, "https://", 8u) == 0) {
+        if (scheme_len_out) *scheme_len_out = 8u;
+        return IO_SCHEME_HTTPS;
+    }
+    if (len >= 7u && memcmp(s, "http://", 7u) == 0) {
+        if (scheme_len_out) *scheme_len_out = 7u;
+        return IO_SCHEME_HTTP;
+    }
+    if (len >= 6u && memcmp(s, "wss://", 6u) == 0) {
+        if (scheme_len_out) *scheme_len_out = 6u;
+        return IO_SCHEME_WSS;
+    }
+    if (len >= 5u && memcmp(s, "ws://", 5u) == 0) {
+        if (scheme_len_out) *scheme_len_out = 5u;
+        return IO_SCHEME_WS;
+    }
+    return IO_SCHEME_NONE;
+}
+
+static bool io_header_schemes_compatible(IoUrlScheme url_scheme, IoUrlScheme scope_scheme) {
+    switch (url_scheme) {
+    case IO_SCHEME_HTTP:
+        return scope_scheme == IO_SCHEME_HTTP;
+    case IO_SCHEME_HTTPS:
+        return scope_scheme == IO_SCHEME_HTTPS;
+    case IO_SCHEME_WS:
+        return scope_scheme == IO_SCHEME_WS || scope_scheme == IO_SCHEME_HTTP;
+    case IO_SCHEME_WSS:
+        return scope_scheme == IO_SCHEME_WSS || scope_scheme == IO_SCHEME_HTTPS;
+    default:
+        return false;
+    }
+}
+
 static bool io_header_scope_valid(const char *scope, size_t len) {
     if (!scope || len == 0u || len > 4096u) return false;
     size_t scheme_len = 0u;
-    if (len >= 8u && memcmp(scope, "https://", 8u) == 0) scheme_len = 8u;
-    else if (len >= 7u && memcmp(scope, "http://", 7u) == 0) scheme_len = 7u;
-    else return false;
+    if (io_url_scheme_n(scope, len, &scheme_len) == IO_SCHEME_NONE) return false;
     const char *auth_start = scope + scheme_len;
     const char *path_start = memchr(auth_start, '/', len - scheme_len);
     if (!path_start || path_start == auth_start || scope[len - 1u] != '/')
@@ -774,10 +816,18 @@ static bool io_header_scope_valid(const char *scope, size_t len) {
 static bool io_header_url_matches_scope(const char *url, const char *scope, size_t scope_len) {
     if (!url || !scope || !scope_len) return false;
     size_t url_len = strlen(url);
-    if (url_len <= scope_len || memcmp(url, scope, scope_len) != 0)
+    size_t url_scheme_len = 0u, scope_scheme_len = 0u;
+    IoUrlScheme url_scheme = io_url_scheme_n(url, url_len, &url_scheme_len);
+    IoUrlScheme scope_scheme = io_url_scheme_n(scope, scope_len, &scope_scheme_len);
+    if (!io_header_schemes_compatible(url_scheme, scope_scheme))
         return false;
-    size_t scheme_len = (scope[4] == 's') ? 8u : 7u;
-    const char *path_start = strchr(url + scheme_len, '/');
+    const char *url_rest = url + url_scheme_len;
+    size_t url_rest_len = url_len - url_scheme_len;
+    const char *scope_rest = scope + scope_scheme_len;
+    size_t scope_rest_len = scope_len - scope_scheme_len;
+    if (url_rest_len <= scope_rest_len || memcmp(url_rest, scope_rest, scope_rest_len) != 0)
+        return false;
+    const char *path_start = strchr(url_rest, '/');
     if (!path_start) return false;
     const char *q = strchr(path_start, '?');
     size_t path_len = q ? (size_t)(q - path_start) : strlen(path_start);
@@ -2755,16 +2805,54 @@ static bool io_ws_managed_header(const char *name) {
            !strcasecmp(name, "transfer-encoding");
 }
 
-static bool io_parse_ws_headers(Atom *atom, CettaIoHeader **headers_out,
+static bool io_parse_ws_headers(Atom *atom, const char *url, CettaIoHeader **headers_out,
                                 char *error, size_t error_size) {
     CettaIoHeader *head = NULL;
     CettaIoHeader *tail = NULL;
+    size_t cred_count = 0u;
     if (!atom || atom->kind != ATOM_EXPR || atom->expr.len > 256u) {
         snprintf(error, error_size, "expected at most 256 http:header values");
         return false;
     }
     for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
-        Atom *item = atom->expr.elems[i];
+        Atom *item = atom_prime_held_payload(atom->expr.elems[i]);
+        if (item && item->kind == ATOM_EXPR &&
+            (item->expr.len == 2u || item->expr.len == 4u) &&
+            atom_is_symbol(item->expr.elems[0], "http:credential")) {
+            bool verify_authored = (item->expr.len == 4u);
+            const char *alias = io_text_arg(item->expr.elems[1]);
+            const char *authored_key = verify_authored ? io_text_arg(item->expr.elems[2]) : NULL;
+            const char *authored_prefix = verify_authored ? io_text_arg(item->expr.elems[3]) : NULL;
+            if (cred_count >= 16u) {
+                io_header_list_free(head);
+                snprintf(error, error_size, "expected at most 16 http:credential values");
+                return false;
+            }
+            CettaIoHeader *copy = cetta_malloc(sizeof(*copy));
+            memset(copy, 0, sizeof(*copy));
+            if ((verify_authored && (!authored_key || !authored_prefix)) ||
+                !io_credential_header(alias, authored_key, authored_prefix, url, false, copy) ||
+                !io_valid_ws_header_name(copy->key) || !io_valid_ws_header_value(copy->value)) {
+                io_header_list_free(copy);
+                io_header_list_free(head);
+                snprintf(error, error_size, "credential reference is unavailable or outside its host scope");
+                return false;
+            }
+            if (io_ws_managed_header(copy->key)) {
+                io_header_list_free(copy);
+                io_header_list_free(head);
+                snprintf(error, error_size,
+                         "custom WebSocket headers may not override Upgrade, Connection, "
+                         "Sec-WebSocket-Key, Sec-WebSocket-Version, Sec-WebSocket-Accept, "
+                         "Content-Length or Transfer-Encoding");
+                return false;
+            }
+            cred_count++;
+            if (tail) tail->next = copy;
+            else head = copy;
+            tail = copy;
+            continue;
+        }
         const char *key;
         const char *value;
         if (!item || item->kind != ATOM_EXPR || item->expr.len != 3u ||
@@ -2794,16 +2882,27 @@ static bool io_parse_ws_headers(Atom *atom, CettaIoHeader **headers_out,
         else head = copy;
         tail = copy;
     }
+    for (CettaIoHeader *a = head; a; a = a->next) {
+        for (CettaIoHeader *b = a->next; b; b = b->next) {
+            if ((a->credential_secret || b->credential_secret) &&
+                strcasecmp(a->key, b->key) == 0) {
+                io_header_list_free(head);
+                snprintf(error, error_size, "credential headers must not be overridden or duplicated");
+                return false;
+            }
+        }
+    }
     *headers_out = head;
     return true;
 }
 
 /* The options of a WebSocket connection: each at most once, in any order:
- * (ca-file PATH), (headers ((http:header NAME VALUE) ...)),
+ * (ca-file PATH), (headers ((http:header NAME VALUE) | (http:credential ...) ...)),
  * (ping-interval MS), (ping-timeout MS), (close-timeout MS|none),
  * and (binary accept|reject). */
-static bool io_ws_connect_options(Atom *options, char **ca_file, CettaIoHeader **headers_out,
-                                  CettaWsOptions *ws_opts, char *error, size_t error_size) {
+static bool io_ws_connect_options(Atom *options, const char *url, char **ca_file,
+                                  CettaIoHeader **headers_out, CettaWsOptions *ws_opts,
+                                  char *error, size_t error_size) {
     bool seen_headers = false, seen_ping_interval = false, seen_ping_timeout = false;
     bool seen_close_timeout = false, seen_binary = false;
     memset(ws_opts, 0, sizeof(*ws_opts));
@@ -2817,7 +2916,7 @@ static bool io_ws_connect_options(Atom *options, char **ca_file, CettaIoHeader *
             const char *path = io_text_arg(entry->expr.elems[1]);
             if (!path || !*path || *ca_file || !(*ca_file = io_strdup(path))) goto fail;
         } else if (atom_is_symbol(entry->expr.elems[0], "headers")) {
-            if (seen_headers || !io_parse_ws_headers(entry->expr.elems[1], headers_out, error, error_size))
+            if (seen_headers || !io_parse_ws_headers(entry->expr.elems[1], url, headers_out, error, error_size))
                 goto fail;
             seen_headers = true;
         } else if (atom_is_symbol(entry->expr.elems[0], "ping-interval")) {
@@ -2925,21 +3024,24 @@ static CettaIoRequest *io_parse_ws(CettaIoRuntime *runtime, Atom *input, char *e
     if (atom_is_symbol(x[0], "ws:connect")) {
         const char *url = n == 4 || n == 5 ? io_text_arg(x[1]) : NULL;
         if (!url || !io_nonnegative_int_arg(x[2], &first) || first > (int64_t)UINT32_MAX ||
-            !io_nonnegative_int_arg(x[3], &second) || !second ||
-            (n == 5 && !io_ws_connect_options(x[4], &ca_file, &headers, &ws_opts, error, error_size))) {
+            !io_nonnegative_int_arg(x[3], &second) || !second) {
+            snprintf(error, error_size, "expected (ws:connect url connect-timeout-ms max-message-bytes), "
+                     "optionally followed by ((ca-file path) (headers ((http:header key value) | (http:credential ...) ...)) "
+                     "(ping-interval ms) (ping-timeout ms) (close-timeout ms|none) (binary accept|reject))");
+            return NULL;
+        }
+        if (strncmp(url, "ws://", 5) && strncmp(url, "wss://", 6)) {
+            snprintf(error, error_size, "a WebSocket URL begins with ws:// or wss://");
+            return NULL;
+        }
+        if (n == 5 && !io_ws_connect_options(x[4], url, &ca_file, &headers, &ws_opts, error, error_size)) {
             free(ca_file);
             io_header_list_free(headers);
             if (!error[0]) {
                 snprintf(error, error_size, "expected (ws:connect url connect-timeout-ms max-message-bytes), "
-                         "optionally followed by ((ca-file path) (headers ((http:header key value) ...)) "
+                         "optionally followed by ((ca-file path) (headers ((http:header key value) | (http:credential ...) ...)) "
                          "(ping-interval ms) (ping-timeout ms) (close-timeout ms|none) (binary accept|reject))");
             }
-            return NULL;
-        }
-        if (strncmp(url, "ws://", 5) && strncmp(url, "wss://", 6)) {
-            free(ca_file);
-            io_header_list_free(headers);
-            snprintf(error, error_size, "a WebSocket URL begins with ws:// or wss://");
             return NULL;
         }
     } else if (n < 2 || !io_nonnegative_int_arg(x[1], &first) ||
@@ -4158,9 +4260,21 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
                 }
             } else {
                 size_t header_count = 0u;
-                for (CettaIoHeader *h = request->headers; h; h = h->next) header_count++;
-                char **formatted = header_count ? calloc(header_count, sizeof(*formatted)) : NULL;
-                bool ok = !header_count || formatted != NULL;
+                size_t guard_count = 0u;
+                const char *guards[16];
+                for (CettaIoHeader *h = request->headers; h; h = h->next) {
+                    header_count++;
+                    if (h->credential_secret) {
+                        if (guard_count >= 16u) {
+                            guard_count = 17u;
+                            break;
+                        }
+                        guards[guard_count++] = h->credential_secret;
+                    }
+                }
+                bool ok = guard_count <= 16u;
+                char **formatted = (ok && header_count) ? calloc(header_count, sizeof(*formatted)) : NULL;
+                if (ok && header_count && !formatted) ok = false;
                 size_t idx = 0u;
                 for (CettaIoHeader *h = request->headers; ok && h; h = h->next, ++idx) {
                     size_t klen = strlen(h->key);
@@ -4177,9 +4291,12 @@ static Atom *io_submit(CettaIoRuntime *runtime, Arena *arena,
                     else snprintf(formatted[idx], sz, "%s;", h->key);
                 }
                 if (ok) {
+                    CettaWsOptions open_opts = request->ws_options;
+                    open_opts.credential_guards = guard_count ? guards : NULL;
+                    open_opts.credential_guard_count = guard_count;
                     connection = cetta_ws_open_ex(request->url, (uint32_t)request->timeout_ms, request->max_bytes,
                                                   request->ca_file, (const char *const *)formatted, header_count,
-                                                  &request->ws_options, runtime->wakeup[1]);
+                                                  &open_opts, runtime->wakeup[1]);
                 }
                 if (formatted) {
                     for (size_t i = 0u; i < header_count; ++i) {
