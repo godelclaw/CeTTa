@@ -27,9 +27,10 @@ Unversioned language names retain their existing defaults.
                  stays as written when its signatures disagree on whether
                  an argument is held. Whether a call is
                  well typed, and how, does not depend on where each
-                 argument stands: a typing that a parameter rejects while a
-                 part of it conversion could reduce is still open is checked
-                 again once the other arguments have bound it.
+                 argument stands: an equality a call in it leaves open waits
+                 until the other arguments are matched, the parts of a type
+                 constructor around it bind as usual, and the pending
+                 equalities are then decided as their variables allow.
                  In every profile, function runs its body as minimal MeTTa,
                  as Rust HE does: a non-instruction body is data, and only a
                  body that becomes (return X) returns.

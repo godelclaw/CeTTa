@@ -161,11 +161,13 @@ typedef struct {
     /* Optional normal forms for a retry after syntactic refinement fails. */
     bool (*convert)(void *context, Atom **actual, Atom **expected,
                     const Bindings *bindings);
-    /* An argument whose parameter type is still open when it fails may be
-     * met once later arguments bind its variables: a call that does not
-     * apply is folded again with those arguments last. Whether a call is
-     * well typed does not depend on where each argument stands. */
-    bool reorder_open_arguments;
+    /* A call that does not apply, where an argument failed while its
+     * parameter type was still open, is typed by the static checker, whose
+     * equalities later arguments may decide: whether a call is well typed
+     * does not depend on where each argument stands. The function types
+     * `signature` takes in the valid typings of `call`. */
+    uint32_t (*call_types)(void *context, Arena *arena, Atom *call,
+                           Atom *signature, Atom ***types);
     /* The remaining services are optional; NULL keeps HE's reading. They
      * serve a client whose telescope and type equality are richer. */
     /* Reads one domain. A binder that is not a variable is a name: it is

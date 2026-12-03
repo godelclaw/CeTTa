@@ -27,3 +27,14 @@
 (: o-last (-> (Tag $b) (Fo $b) (R $b)))
 !(get-type (o-first value tag))
 !(get-type (o-last tag value))
+; Each argument binds what the other waits for: the first binds $a and
+; leaves (Fo $b) pending, the second binds $b and leaves (Fo $a); both are
+; decided at the end, in either order.
+(: R2 (-> Bool Bool Type))
+(: Pair (-> Type Type Type))
+(: left (Pair (Tag True) Nat))
+(: right (Pair (Tag False) Nat))
+(: both (-> (Pair (Tag $a) (Fo $b)) (Pair (Tag $b) (Fo $a)) (R2 $a $b)))
+(: both-swapped (-> (Pair (Tag $b) (Fo $a)) (Pair (Tag $a) (Fo $b)) (R2 $a $b)))
+!(get-type (both left right))
+!(get-type (both-swapped right left))

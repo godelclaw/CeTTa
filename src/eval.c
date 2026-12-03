@@ -32420,6 +32420,15 @@ typedef struct {
     uint32_t unfinished_count;
 } HeTypeEvalApplication;
 
+/* The static checker's result types of a call under one signature. */
+static uint32_t he_type_eval_call_types(void *context, Arena *arena, Atom *call,
+                                        Atom *signature, Atom ***types) {
+    HeTypeEvalApplication *application = context;
+    return application->dtt
+        ? space_he_dtt_call_types(application->space, arena, call, signature, types)
+        : space_he_call_types(application->space, arena, call, signature, types);
+}
+
 static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) {
     HeTypeEvalApplication *application = context;
     /* Applicability is a source preflight, not evaluation. Under AI a
@@ -32769,7 +32778,8 @@ static bool check_function_applicable(
                : space_session_he_dtt() ? he_dtt_refine : NULL)
             : match_types_builder,
         .convert = space_session_he_type_conversion() ? he_type_eval_convert : NULL,
-        .reorder_open_arguments = space_session_he_type_conversion() || dtt,
+        .call_types = space_session_he_type_conversion() || dtt
+            ? he_type_eval_call_types : NULL,
         .domain = dependent ? dependent_type_eval_domain : NULL,
         .instantiate = dependent ? dependent_type_eval_instantiate : NULL,
         .takes_source = language == CETTA_LANGUAGE_PRIME

@@ -3,5 +3,7 @@
 [()]
 [first]
 [last]
-[(R True), (R False)]
+[(R True), (R True), (R False)]
 [(R True), (R True), (R False), (R False)]
+[(R2 True False)]
+[(R2 True False)]
