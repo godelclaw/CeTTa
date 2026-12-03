@@ -35346,6 +35346,7 @@ static bool petta_machine_effect_head(SymbolId head) {
         "test", "assertEqual", "assertEqualToResult", "assertAlphaEqual",
         "assert", "py-call", "py-atom", "py-dot", "call", "call-predicate",
         "assertzPredicate", "assertaPredicate", "retractPredicate",
+        "raise", "__cetta_lib_space_replace_first",
     };
     const char *name = symbol_bytes(g_symbols, head);
     if (!name)

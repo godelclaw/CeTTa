@@ -241,6 +241,7 @@ static const struct {
     {"new-space", "(-> Atom SpaceType)"},
     {"new-space", "(-> Atom Atom SpaceType)"},
     {"import-as!", "(-> Atom Atom Atom (->))"},
+    {"raise", "(-> %Undefined% %Undefined%)"},
 };
 
 /* The extended profile's own operations: the transform family.  An

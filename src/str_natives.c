@@ -6,6 +6,7 @@
 #include "string_ops.h"
 #include "unicode_category15.h"
 #include "python_lower15.h"
+#include "python_casefold15.h"
 #include "str_stream.h"
 #include "utf8.h"
 
@@ -536,6 +537,71 @@ static Atom *str_python_lower(Arena *a, Atom *const *args, CettaStrRefusal *r) {
             out = malloc((size_t)total + 1u);
             if (!out)
                 return str_expects(r, "memory for the lowercase text");
+        }
+    }
+    Atom *result = atom_string_n(a, out, written);
+    free(out);
+    return result;
+}
+
+/* Full Unicode 15.0.0 casefold mapping (C and F) of a single code point:
+ * its width and mapped code points in out (itself when absent). */
+static uint8_t casefold15_map(uint32_t code, uint32_t out[CETTA_PYTHON_CASEFOLD15_WIDTH]) {
+    size_t low = 0u, high = CETTA_PYTHON_CASEFOLD15_MAPPINGS;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2u;
+        if (cetta_python_casefold15_from[middle] < code) low = middle + 1u;
+        else high = middle;
+    }
+    if (low < CETTA_PYTHON_CASEFOLD15_MAPPINGS && cetta_python_casefold15_from[low] == code) {
+        uint8_t width = cetta_python_casefold15_widths[low];
+        for (uint8_t k = 0u; k < width; k++) out[k] = cetta_python_casefold15_to[low][k];
+        return width;
+    }
+    out[0] = code;
+    return 1u;
+}
+
+/* CPython 3.12's str.casefold of a Python text (UTF-8 extended by
+ * surrogatepass, as str:python-codepoints and str:python-lower read it):
+ * full Unicode 15.0.0 case folding (C and F mappings), context-independent,
+ * expanding one code point to up to three code points. Lone surrogates are
+ * kept; other malformed bytes are refused with StrMalformedUtf8V1. */
+static Atom *str_python_casefold(Arena *a, Atom *const *args, CettaStrRefusal *r) {
+    const char *text;
+    size_t len;
+    if (!str_text(args[0], &text, &len))
+        return str_expects(r, "expected text argument");
+    uint64_t total = 0u;
+    char *out = NULL;
+    size_t written = 0u;
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t at = 0u; at < len;) {
+            uint32_t code, width;
+            if (!cetta_utf8_decode_surrogatepass((const uint8_t *)text, len, at, &code, &width)) {
+                free(out);
+                return str_refuses(r, "StrMalformedUtf8V1", at);
+            }
+            uint32_t mapped[CETTA_PYTHON_CASEFOLD15_WIDTH];
+            uint8_t count = casefold15_map(code, mapped);
+            for (uint8_t m = 0u; m < count; m++) {
+                uint8_t encoded[4];
+                size_t bytes = cetta_utf8_encode(mapped[m], encoded);
+                if (pass == 0) {
+                    total += bytes;
+                } else {
+                    memcpy(out + written, encoded, bytes);
+                    written += bytes;
+                }
+            }
+            at += width;
+        }
+        if (pass == 0) {
+            if (total > CETTA_STRING_BYTES_MAX)
+                return str_expects(r, "expected a text whose casefold fits a string");
+            out = malloc((size_t)total + 1u);
+            if (!out)
+                return str_expects(r, "memory for the casefolded text");
         }
     }
     Atom *result = atom_string_n(a, out, written);
@@ -1970,6 +2036,7 @@ static const CettaStrNative str_natives[] = {
     {"python-codepoints", 1u, 0u, str_python_codepoints, CETTA_STR_RESULT_STRUCTURE},
     {"from-python-codepoints", 1u, 1u << 0, str_from_python_codepoints, CETTA_STR_RESULT_ATOM},
     {"python-lower", 1u, 0u, str_python_lower, CETTA_STR_RESULT_ATOM},
+    {"python-casefold", 1u, 0u, str_python_casefold, CETTA_STR_RESULT_ATOM},
     {"codepoints", 1u, 0u, str_codepoints, CETTA_STR_RESULT_STRUCTURE},
     {"from-codepoints", 1u, 1u << 0, str_from_codepoints, CETTA_STR_RESULT_ATOM},
     {"is-all-in", 2u, 0u, str_all_in, CETTA_STR_RESULT_ATOM},

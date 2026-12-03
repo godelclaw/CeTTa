@@ -18,9 +18,9 @@
     {
       "source": "dict.metta",
       "output": "dict.metta",
-      "source_sha256": "acd9c1e422a7ef858ffb0b456d578fd4610887595c11d73fab57a7947c4d4280",
-      "output_sha256": "6e5f2dc63b1e7dceeafdd47e34208a8020667780ba809d56089be962c62c6085",
-      "edits": 11,
+      "source_sha256": "9343c2099dcca38c7a0247a30b694fd385691b5171eebbbe451005bf94e2e09f",
+      "output_sha256": "6e7c4e1ebf3e5293403bc5b9960a648d610bf2638b83181990858a99ef9ec23d",
+      "edits": 14,
       "code_diagnostics": 0
     },
     {
@@ -621,9 +621,9 @@
     {
       "source": "str.metta",
       "output": "str.metta",
-      "source_sha256": "232752e7b4d1ad63e360079bdef0ee0af66c903b8623a9c462f2ca41e4a26d71",
-      "output_sha256": "a6c8abc1693151ec5a10ef9c58a32b2929f92f3170f9de13bbfdad537c40cf66",
-      "edits": 69,
+      "source_sha256": "049837391921b8922458b7c213568996e35d5c88fde6aaf816f11483d13b8753",
+      "output_sha256": "8570beda89c916bd6b283dc470623cf7b7686ecd519f53f3a6312d1b6915aec4",
+      "edits": 70,
       "code_diagnostics": 0,
       "dialect_replacements": 4
     },

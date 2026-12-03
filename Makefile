@@ -27229,6 +27229,16 @@ test-lib-dict-profiles: $(BIN)
 	echo "PASS: dictionaries keep their semantics in every PeTTa profile"
 SUITE_CORRECTNESS_GATES += test-lib-dict-profiles
 
+.PHONY: test-raise-v1
+SUITE_CORRECTNESS_GATES += test-raise-v1
+test-raise-v1: $(BIN) tests/support/check_raise_v1.py
+	@python3 tests/support/check_raise_v1.py ./$(BIN)
+
+.PHONY: test-dict-set-v1
+SUITE_CORRECTNESS_GATES += test-dict-set-v1
+test-dict-set-v1: $(BIN) tests/support/check_dict_set_v1.py lib/dict.metta lib/prime/dict.metta
+	@python3 tests/support/check_dict_set_v1.py ./$(BIN)
+
 .PHONY: test-lib-math-binary64-roundtrip
 test-lib-math-binary64-roundtrip: $(BIN)
 	@set -e; \
@@ -37614,6 +37624,13 @@ SUITE_CORRECTNESS_GATES += test-python-lower-v1
 test-python-lower-v1: $(BIN) tests/support/check_python_lower_v1.py src/python_lower15.h tools/generate_python_lower15.py
 	@$(PYTHON_LOWER_TEST_PYTHON) tools/generate_python_lower15.py src/python_lower15.h --check
 	@$(PYTHON_LOWER_TEST_PYTHON) tests/support/check_python_lower_v1.py ./$(BIN)
+
+# str:python-casefold against CPython 3.12's own str.casefold (Unicode 15.0.0).
+.PHONY: test-python-casefold-v1
+SUITE_CORRECTNESS_GATES += test-python-casefold-v1
+test-python-casefold-v1: $(BIN) tests/support/check_python_casefold_v1.py src/python_casefold15.h tools/generate_python_casefold15.py
+	@$(PYTHON_LOWER_TEST_PYTHON) tools/generate_python_casefold15.py src/python_casefold15.h --check
+	@$(PYTHON_LOWER_TEST_PYTHON) tests/support/check_python_casefold_v1.py ./$(BIN)
 
 .PHONY: test-expanduser-v1
 SUITE_CORRECTNESS_GATES += test-expanduser-v1

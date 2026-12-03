@@ -9,8 +9,9 @@
 ;     >1 match  -> `(Error dict:get (AmbiguousDictKey $key))`.
 ;   - An error names its operation by symbol, not by the call: PeTTa evaluates
 ;     an embedded call again, which would rebuild the same error without end.
-;   - Four explicit update policies over keys:
-;     `dict:put!`            (replace: overwrites any prior value for $key)
+;   - Five explicit update policies over keys:
+;     `dict:put!`            (replace: overwrites any prior value for $key, moving it to the end)
+;     `dict:set!`            (in-place replace: Python insertion-order update; appends new keys)
 ;     `dict:put-keep-first!` (keep-first: preserves existing binding if present)
 ;     `dict:put-reject!`     (reject: raises `DuplicateDictKey` if $key exists)
 ;     `dict:put-merge!`      (merge: combines `$old` and `$val` with `$combine`)
@@ -64,6 +65,19 @@
 (= (dict:put! $d $key $val)
    (let $_ (dict:remove! $d $key)
      (add-atom $d (dict:entry $key $val))))
+
+(= (dict:set! $d $key $val)
+   (let $vals (collapse (match $d (dict:entry $key $v) $v))
+     (let $n (size-atom $vals)
+       (if (== $n 0)
+           (add-atom $d (dict:entry $key $val))
+           (if (== $n 1)
+               (let $old (car-atom $vals)
+                 (if (__cetta_lib_space_replace_first $d (dict:entry $key $old) (dict:entry $key $val))
+                     ()
+                     (let $_ (remove-atom $d (dict:entry $key $old))
+                       (add-atom $d (dict:entry $key $val)))))
+               (Error dict:set! (AmbiguousDictKey $key)))))))
 
 (= (dict:put-keep-first! $d $key $val)
    (if (dict:has-key? $d $key)
