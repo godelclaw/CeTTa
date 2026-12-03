@@ -401,6 +401,19 @@ unordered deletion moves the tail into the hole, including when that tail
 or the removed atom belongs to another record kind. Custom selectors see
 the resulting source order.
 
+The underlying `space:project-since` request takes a store descriptor, row
+and lease allowances, a cursor, the projected record head, and a guard head.
+Pass `none` initially. A successful response contains
+`(projection boot token descriptor status)`. Resume with
+`(since boot token revision)`. A `current` status certifies the retained
+revision. For `rebuild`, open the snapshot again. Otherwise `(edits batch ...)`
+lists consecutive committed batches in order. Within a batch, `(put row)`
+appends a matching occurrence, `skip` appends an unprojected slot, and
+`(erase position)` removes one physical slot according to the store's ordering
+mode. Initial `space:query-positions` pages return `(at position row)`.
+Positions are zero-based. The guard head lets a change in descriptive data,
+such as the embedding profile, request revalidation of the entire view.
+
 Each worker applies a contiguous edit sequence against its expected revision
 under a lock. A new boot, unavailable history, change to the profile or failed
 revalidation causes a fresh snapshot. Reads through older owners continue to
