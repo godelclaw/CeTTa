@@ -1361,7 +1361,7 @@ static size_t observation_request_base_length(Atom *request) {
     Atom *operation=part(request,2);
     if (atom_is_symbol(operation,"describe") || atom_is_symbol(operation,"verify")) return 5;
     if (atom_is_symbol(operation,"project-since")) return 10;
-    if (atom_is_symbol(operation,"query-positions")) return 9;
+    if (atom_is_symbol(operation,"query-positions") || atom_is_symbol(operation,"query-order")) return 9;
     if (atom_is_symbol(operation,"count")) return 6;
     if (atom_is_symbol(operation,"watch") || atom_is_symbol(operation,"read-version")) return 7;
     if (atom_is_symbol(operation,"query") || atom_is_symbol(operation,"query-first") ||
@@ -1814,6 +1814,15 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
     uint64_t limit = 0, lease = 0;
     if (!counting && (!integer(part(request,7),&limit) || !integer(part(request,8),&lease) ||
         !limit || limit > query_row_limit(s) || lease < 1 || lease > 300000)) return error(a,request,"limit");
+    bool order=!counting && atom_is_symbol(part(request,2),"query-order");
+    if (order) {
+        uint64_t revision;
+        Atom *fence=part(request,6);
+        if (!shape(fence,"version",3) || !integer(part(fence,2),&revision))
+            return error(a,request,"invalid-order-fence");
+        if (!boot_matches(s,part(fence,1)) || revision!=st->revision)
+            return error(a,request,"stale-order");
+    }
     expire(s);
     if (now_ms()>=deadline) return error(a,request,"query-time-limit");
     size_t slot = SNAPSHOTS;
@@ -1827,6 +1836,13 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
     if (!store_consistent(st) || !(positioned ? space_occurrence_cursor_init_scan(st->space,&cursor) :
                                    space_occurrence_cursor_init(st->space,pattern,&cursor)))
         return error(a,request,"backend");
+    /* The consumer already has matching slots at the fenced revision. A
+     * source-ordered cursor needs no permutation. Other access paths are
+     * observed below using exactly the cursor and matcher of ordinary query. */
+    if (order && space_occurrence_cursor_in_slot_order(&cursor)) {
+        space_occurrence_cursor_release(&cursor);
+        return reply(a,request,true,atom_symbol(a,"slot-order"));
+    }
     Snapshot q = {.id=s->next_cursor,.source=st->id,.revision=st->revision,.holder=holder,
                   .authority_grant=authority_grant,
                   .authority_generation=authority_generation};
@@ -1862,7 +1878,8 @@ static Atom *query(Service *s, Arena *a, Atom *request, Store *st, bool counting
             if (!counting) {
                 if (q.count == limit) failure="query-row-limit";
                 else {
-                    Atom *value = original_records ? source : bindings_apply(&bindings,&scratch,projection);
+                    Atom *value = order ? atom_int(&scratch,index) :
+                        original_records ? source : bindings_apply(&bindings,&scratch,projection);
                     if (value && positioned) {
                         Atom *pair[]={atom_int(&scratch,index),value};
                         value=form(&scratch,"at",pair,2);
@@ -2312,7 +2329,7 @@ static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes
             atom_symbol(a,"bounded-receipts"),atom_symbol(a,"journal-checkpoint"),atom_symbol(a,"no-eval"),
             atom_symbol(a,"portable-value-keys"),atom_symbol(a,"native-match-index"),
             atom_symbol(a,"tensor-ctn1-native"),atom_symbol(a,"tensor-f32-native"),
-            atom_symbol(a,"revision-waits"),atom_symbol(a,"read-version"),atom_symbol(a,"project-since"),atom_symbol(a,"query-positions"),atom_symbol(a,"first-occurrence"),
+            atom_symbol(a,"revision-waits"),atom_symbol(a,"read-version"),atom_symbol(a,"project-since"),atom_symbol(a,"query-positions"),atom_symbol(a,"query-order"),atom_symbol(a,"first-occurrence"),
             atom_symbol(a,"peer-principals"),atom_symbol(a,"one-shot-tickets"),
             atom_symbol(a,"attenuating-grants"),atom_symbol(a,"account-origins"),
             atom_symbol(a,"explicit-read-grants"),atom_symbol(a,"stable-principals"),
@@ -2693,7 +2710,7 @@ static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes
                       atom_int(a,st->revision),atom_int(a,space_length64(st->space))};
         return reply(a,request,true,form(a,"verified",args,4));
     }
-    if ((atom_is_symbol(part(request,2),"query") || atom_is_symbol(part(request,2),"query-positions") || atom_is_symbol(part(request,2),"query-first") ||
+    if ((atom_is_symbol(part(request,2),"query") || atom_is_symbol(part(request,2),"query-order") || atom_is_symbol(part(request,2),"query-positions") || atom_is_symbol(part(request,2),"query-first") ||
          atom_is_symbol(part(request,2),"query-profile") || atom_is_symbol(part(request,2),"query-first-profile")) &&
         observation_request_shape(request)) {
         if (!(rights & RIGHT_READ)) return error(a,request,"forbidden");

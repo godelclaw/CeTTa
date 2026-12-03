@@ -741,7 +741,7 @@
            (case (get-state &memory-raw-index)
              (((RecallView $stamp $h) (memory:select-view (Versioned $h $stamp) $query $k $filter $selector))
               ($old
-               (case (__cetta_lib_store_recall from-space $profile $dimensions &memory-records)
+               (case (__cetta_lib_store_recall from-space $profile $dimensions &memory-records (Memory $id $rev $p $v $doc $meta))
                  (((MemoryFailure $id $why) (MemoryFailure $id $why))
                   ($h (let* (($_ (__cetta_lib_store_recall bind $h $stamp))
                              ($_ (change-state! &memory-raw-index (RecallView $stamp $h))))
@@ -751,7 +751,8 @@
 
 (= (memory:query-view $handle $query $k $filter $method)
    (case $handle
-     (((Versioned $h $rev) (__cetta_lib_store_recall query $h $query $k $filter $method $rev))
+     (((OwnerOrder $h $rev $positions) (__cetta_lib_store_recall query $h $query $k $filter $method $rev $positions))
+      ((Versioned $h $rev) (__cetta_lib_store_recall query $h $query $k $filter $method $rev))
       ($h (__cetta_lib_store_recall query $h $query $k $filter $method)))))
 
 (= (memory:select-view $h $query $k $filter $selector)

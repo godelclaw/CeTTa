@@ -1322,6 +1322,98 @@ class ServiceTests(unittest.TestCase):
             reader.close()
 
     @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_owner_enumeration_at_tied_cutoff(self):
+        q = csp.Tensor.vector([1., 0.])
+        pattern = E("Memory", *(Var(j) for j in range(6)))
+        for backend in ("native", "native-ordered"):
+            with self.subTest(backend=backend):
+                space = self.client.open("tied-cutoff-" + backend, backend)
+                space.add(E("MemoryProfile", "p", '{"embedding_output_dim":2}'))
+                # Equal canonical IDs and distances, distinguishable documents.
+                # Interleave duplicates above and below the small-space scan threshold.
+                row = lambda name: E("Memory", "same", 1, "p", q, name, (("type", "chunk"),))
+                a, b, c = (row(name) for name in ("alpha", "beta", "gamma"))
+                space.batch(*(E("add", r) for r in [a, b, c, a] * 5), E("add", E("Other", 0)))
+                reader = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+                self.addCleanup(reader.close)
+                def recall(method, k):
+                    return reader.call(E("recall", self.fixture.socket, space.describe(), q, k, E("Kind", "chunk"), method))
+                def check():
+                    # An unordered owner can promote a cold scan to its trie
+                    # within one revision. Exercise the warmed cutoff here;
+                    # the paired-cursor test checks each cold and warm read.
+                    for _ in range(8):
+                        space.match_count(pattern)
+                    expected = list(space.match(pattern, Var(4)))
+                    self.assertEqual(list(recall(S("group-test:docs"), 3)), expected)
+                    for method in (S("memory:nearest-l2"), S("memory:nearest-cosine"),
+                                   E("Reference", S("memory:nearest-l2")), E("RankBy", S("group-test:rank-score")),
+                                   E("RankBy", S("group-test:visit-rank"))):
+                        for k in (3, len(expected)):
+                            found = recall(method, k)
+                            self.assertEqual([hit[1][3] for hit in found], expected[:k], method)
+                check()
+                space.batch(E("remove", a), E("remove", b), E("add", c), E("add", a))
+                check()
+                space.batch(*(E("remove", r) for r in [a, b, c, a] * 4))
+                check()
+                reader.close()
+
+    def test_paired_cursor_order_on_cold_and_warm_reads(self):
+        pattern = E("Memory", *(Var(j) for j in range(6)))
+        for backend in ("native", "native-ordered"):
+            oracle = self.client.open("ordinary-"+backend, backend)
+            coordinates = self.client.open("coordinates-"+backend, backend)
+            q = csp.Tensor.vector([1.,0.])
+            row = lambda name: E("Memory", "id", 1, "p", q, name, ())
+            slots = [E("Unrelated", 0), *[row(n) for n in ("A","B","C","A")]*6]
+            ops = [E("add", r) for r in slots]
+            for store in (oracle, coordinates):
+                store.batch(*ops)
+            boot = self.client.hello()[3]
+            for _ in range(12):
+                # Each store takes exactly one corresponding cursor per read.
+                expected = oracle.match(pattern, Var(4))
+                reply = self.client.call("query-order", coordinates.uuid, coordinates.id, pattern,
+                                         E("version",boot,coordinates.revision), 128, 30000)
+                if reply == S("slot-order"):
+                    positions = list(range(1, len(slots)))
+                else:
+                    positions = []
+                    try:
+                        while True:
+                            page = coordinates.fetch(reply,len(positions),3)
+                            positions.extend(page[3][1:])
+                            if page[5]:
+                                break
+                    finally:
+                        coordinates.close_query(reply)
+                self.assertCountEqual(positions, range(1,len(slots)))
+                self.assertEqual([slots[pos][5] for pos in positions], expected)
+            self.denied("stale-order", self.client.call, "query-order", coordinates.uuid, coordinates.id,
+                        pattern, E("version",boot,coordinates.revision-1), 128, 30000)
+            self.denied("stale-order", self.client.call, "query-order", coordinates.uuid, coordinates.id,
+                        pattern, E("version","different-boot",coordinates.revision), 128, 30000)
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_native_resident_observed_order(self):
+        reader = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+        self.addCleanup(reader.close)
+        q = csp.Tensor.vector([1.,0.])
+        row = lambda doc: E("Memory","id",1,"p",q,doc,())
+        def send(command):
+            return reader.call(E("resident",command))
+        send(E("load","p",2,S("finite"),tuple(row(c) for c in "abca"*6)))
+        for change in (None, (E("remove",row("a")),E("add",row("d")))):
+            if change:
+                send(E("apply",change))
+            for _ in range(8):
+                expected = reader.call(E("resident-docs"))
+            found = send(E("MemoryRecall","p",q,3,S("All"),S("memory:nearest-l2")))
+            self.assertEqual([item[1][3] for item in found],list(expected[:3]))
+            self.assertEqual(send(E("MemoryRecall","p",q,1,S("All"),S("group-test:docs"))),expected)
+
+    @unittest.skipUnless(WORKER, "provide native worker")
     def test_recall_native_resident_incremental_updates(self):
         reader = Worker(WORKER, ROOT / "lib/petta/lib_memory_collection.metta","memory:dispatch",language="petta")
         self.addCleanup(reader.close)
@@ -2088,7 +2180,8 @@ class PrincipalTests(unittest.TestCase):
         for operation, args in (("describe", ()), ("verify", ()), ("count", (Var(0),)),
                                 ("query", (Var(0), Var(0), 10, 1000)), ("read-version", (10, 1000)),
                                 ("project-since", (10, 1000, S("none"), S("Memory"), S("MemoryProfile"))),
-                                ("query-positions",(Var(0),Var(0),10,1000)), ("watch", (0, 10)),
+                                ("query-positions",(Var(0),Var(0),10,1000)),
+                                ("query-order",(Var(0),E("version","none",0),10,1000)), ("watch", (0, 10)),
                                 ("batch", (0, E("ops"))), ("drop", (0, 0)),
                                 ("grant", (E("account", MEMBER), E("rights"), S("none"), S("none"))),
                                 ("append", (E("bundle", S("loose")),))):

@@ -24,7 +24,8 @@ struct Record {
 };
 typedef struct {
     Arena owner;
-    Atom *profile;
+    Atom *profile, *local_source, *local_pattern;
+    SpaceReadToken local_read;
     size_t width, count, used, span, invalid;
     uint64_t last_prepared;
     size_t last_removed;
@@ -32,7 +33,7 @@ typedef struct {
     uint64_t serial;
     CettaRecallIndex *index;
     Record **buckets, *order;
-    size_t bucket_count;
+    size_t bucket_count, repeated_ids;
     double *zero;
     bool positioned, ordered, poisoned;
     pthread_rwlock_t access;
@@ -148,8 +149,13 @@ static void storage(const void *raw,CettaStorageCensus *census) {
     pthread_rwlock_unlock((pthread_rwlock_t *)&s->access);
 }
 static size_t id_bucket(Record *r,size_t n) { return atom_hash(r->record->expr.elems[1])%n; }
+static bool bucket_contains_id(const Record *head, const Record *key) {
+    for (const Record *r=head; r; r=r->sibling)
+        if (r->key_length==key->key_length && !memcmp(r->key,key->key,key->key_length)) return true;
+    return false;
+}
 static bool reserve_rows(Records *s) {
-    if (!s->positioned && s->used>=s->bucket_count) {
+    if (s->used>=s->bucket_count) {
         size_t rows=s->used>s->count ? s->used : s->count;
         if (rows>(SIZE_MAX-16)/2) return false;
         size_t n=rows*2+16;
@@ -183,7 +189,9 @@ static bool put(Records *s,Atom *row,size_t pos) {
         s->invalid++;
     }
     if (s->bucket_count) {
-        size_t b=id_bucket(r,s->bucket_count); r->sibling=s->buckets[b]; s->buckets[b]=r;
+        size_t b=id_bucket(r,s->bucket_count);
+        if (bucket_contains_id(s->buckets[b],r)) ++s->repeated_ids;
+        r->sibling=s->buckets[b]; s->buckets[b]=r;
     }
     r->slot=s->used; r->position=pos; r->priority=node_priority(s->serial++);
     cetta_recall_attach(s->index,s->used++,r); s->order=join(s->order,r);
@@ -206,6 +214,7 @@ static bool erase_position(Records *s,size_t pos) {
         Record **link=&s->buckets[id_bucket(gone,s->bucket_count)];
         while (*link!=gone) link=&(*link)->sibling;
         *link=gone->sibling;
+        if (bucket_contains_id(s->buckets[id_bucket(gone,s->bucket_count)],gone)) --s->repeated_ids;
     }
     size_t i=gone->slot;
     Record *moved=record_at(s,--s->used); moved->slot=i;
@@ -274,7 +283,7 @@ typedef struct {
     Arena callback;
     ScoreKey *unused;
     size_t bad;
-    size_t *sequence;
+    size_t *sequence, *rank;
 } Scan;
 static bool eligible(void *context,size_t i) {
     Scan *scan=context;
@@ -291,7 +300,9 @@ static int compare_ids(void *context,size_t i,size_t j) {
     int order=memcmp(a->key,b->key,n);
     if (order) return order;
     if (a->key_length!=b->key_length) return a->key_length>b->key_length ? 1 : -1;
-    size_t x=source_position(a),y=source_position(b); return (x>y)-(x<y);
+    const size_t *rank=((Scan *)context)->rank;
+    size_t x=rank ? rank[i] : source_position(a), y=rank ? rank[j] : source_position(b);
+    return (x>y)-(x<y);
 }
 static int compare_keys(const void *left, const void *right) {
     const ScoreKey *a=left,*b=right;
@@ -343,7 +354,76 @@ static bool custom_score(void *context,size_t i,CettaRecallHit *hit) {
     }
     free(values); arena_reset(a,mark); return ok;
 }
-static Atom *search(Arena *a,Space *space,Records *s,Atom *query,Atom *karg,Atom *filter,Atom *selector) {
+/* Translate a coordinate from the owner's cursor to a prepared slot.
+ * Pending suffix shifts belong to descendants; readers never push a shift. */
+static Record *find_position(const Records *s, size_t position) {
+    int64_t shift=0;
+    for (Record *r=s->order;r;) {
+        size_t at=(size_t)((int64_t)r->position+shift);
+        if (at==position) return r;
+        shift+=r->shift;
+        r=position<at ? r->left : r->right;
+    }
+    return NULL;
+}
+static void free_order(Scan *scan) {
+    free(scan->sequence); free(scan->rank);
+}
+static bool add_ordinal(Scan *scan,size_t ordinal,size_t position) {
+    Record *r=find_position(scan->s,position);
+    if (!r || ordinal>=scan->s->used || scan->rank[r->slot]!=SIZE_MAX) return false;
+    scan->rank[r->slot]=ordinal;
+    if (scan->sequence) scan->sequence[ordinal]=r->slot;
+    return true;
+}
+
+/* Physical slots transport edits. An indexed query may enumerate those slots
+ * in another order. Validate the entire permutation before any user callback. */
+static Atom *prepare_order(Scan *scan,bool iterate,Atom *owner_order) {
+    Records *s=scan->s;
+    if (!s->used || (!iterate && !s->repeated_ids)) return NULL;
+    if (s->positioned && !owner_order)
+        return atom_expr2(scan->output,atom_symbol(scan->output,"RecallOrderRequired"),atom_int(scan->output,s->revision));
+    if (iterate) {
+        scan->sequence=malloc(s->used*sizeof(*scan->sequence));
+        if (!scan->sequence) return fault(scan->output,NULL,"allocation-failure");
+    }
+    SpaceOccurrenceCursor cursor; space_occurrence_cursor_init_empty(&cursor);
+    bool local=s->local_source!=NULL;
+    if (local && (!space_read_token_is_current(s->local_read) ||
+        !space_occurrence_cursor_init(s->local_source->ground.ptr,s->local_pattern,&cursor))) {
+        space_occurrence_cursor_release(&cursor);
+        return fault(scan->output,NULL,"stale-order");
+    }
+    bool slots=local ? space_occurrence_cursor_in_slot_order(&cursor) :
+                      !owner_order || atom_is_symbol(owner_order,"slot-order");
+    bool valid=true;
+    if (slots) {
+        if (iterate) { size_t n=0; order_slots(s->order,scan->sequence,&n); valid=n==s->used; }
+    } else {
+        scan->rank=malloc(s->used*sizeof(*scan->rank));
+        if (!scan->rank) {
+            space_occurrence_cursor_release(&cursor); return fault(scan->output,NULL,"allocation-failure");
+        }
+        for (size_t i=0;i<s->used;i++) scan->rank[i]=SIZE_MAX;
+        if (local) {
+            CettaIndex at; size_t n=0; SpaceOccurrenceCursorStep step;
+            while ((step=space_occurrence_cursor_next(&cursor,&at,NULL))==SPACE_OCCURRENCE_CURSOR_ITEM)
+                if (!add_ordinal(scan,n++,at)) { valid=false; break; }
+            valid=valid && step==SPACE_OCCURRENCE_CURSOR_END && n==s->used;
+        } else {
+            valid=owner_order->kind==ATOM_EXPR && owner_order->expr.len==s->used;
+            for (size_t i=0;valid && i<s->used;i++) {
+                size_t at;
+                valid=natural(owner_order->expr.elems[i],&at) && add_ordinal(scan,i,at);
+            }
+        }
+    }
+    space_occurrence_cursor_release(&cursor);
+    if (local && !space_read_token_is_current(s->local_read)) valid=false;
+    return valid ? NULL : fault(scan->output,NULL,"invalid-owner-order");
+}
+static Atom *search(Arena *a,Space *space,Records *s,Atom *query,Atom *karg,Atom *filter,Atom *selector,Atom *owner_order) {
     if (s->used!=s->count || s->poisoned) return fault(a,NULL,"incomplete-index");
     if (!valid_filter(filter)) return fault(a,NULL,"invalid-filter");
     Scan scan={.s=s,.filter=filter,.space=space,.output=a,.query=query,.bad=SIZE_MAX};
@@ -351,26 +431,24 @@ static Atom *search(Arena *a,Space *space,Records *s,Atom *query,Atom *karg,Atom
     if (maintenance) selector=selector->expr.elems[1];
     bool reference=tag(selector,"Reference",2);
     if (reference) selector=selector->expr.elems[1];
-    if (s->used && (tag(selector,"RankBy",2) || atom_is_symbol(selector,"eligible"))) {
-        scan.sequence=malloc(s->used*sizeof(*scan.sequence));
-        if (!scan.sequence) return fault(a,NULL,"allocation-failure");
-        size_t next=0; order_slots(s->order,scan.sequence,&next);
-    }
+    bool iterate=tag(selector,"RankBy",2) || atom_is_symbol(selector,"eligible");
+    Atom *order_error=prepare_order(&scan,iterate,owner_order);
+    if (order_error) { free_order(&scan); return order_error; }
     if (atom_is_symbol(selector,"eligible")) {
         Atom **rows=s->count ? malloc(s->count*sizeof(*rows)) : NULL;
-        if (s->count && !rows) { free(scan.sequence); return fault(a,NULL,"allocation-failure"); }
+        if (s->count && !rows) { free_order(&scan); return fault(a,NULL,"allocation-failure"); }
         CettaExprLen n=0;
         for (size_t i=0;i<s->count;i++) if (eligible(&scan,i))
             rows[n++]=atom_deep_copy(a,record_at(s,scan.sequence[i])->record);
-        Atom *result=atom_expr(a,rows,n); free(rows); free(scan.sequence);
+        Atom *result=atom_expr(a,rows,n); free(rows); free_order(&scan);
         if (scan.bad!=SIZE_MAX) return fault(a,record_at(s,scan.bad)->record->expr.elems[1],record_at(s,scan.bad)->invalid);
         return result;
     }
     size_t k;
-    if (!natural(karg,&k)) { free(scan.sequence); return fault(a,NULL,"invalid-count"); }
+    if (!natural(karg,&k)) { free_order(&scan); return fault(a,NULL,"invalid-count"); }
     size_t cap=k<s->count ? k : s->count;
     CettaRecallHit *hits=cap ? malloc(cap*sizeof(*hits)) : NULL;
-    if (cap && !hits) { free(scan.sequence); return fault(a,NULL,"allocation-failure"); }
+    if (cap && !hits) { free_order(&scan); return fault(a,NULL,"allocation-failure"); }
     CettaRecallView view={.context=&scan,.eligible=(!s->invalid && atom_is_symbol(filter,"All")) ? NULL : eligible,.tie=compare_ids};
     CettaRecallStats stats;
     size_t count=0,bad=SIZE_MAX; const char *failure=NULL;
@@ -389,7 +467,7 @@ static Atom *search(Arena *a,Space *space,Records *s,Atom *query,Atom *karg,Atom
                                           q,k,reference,hits,&count,&bad,&stats);
     }
     if (scan.sequence && bad!=SIZE_MAX) bad=scan.sequence[bad];
-    free(scan.sequence);
+    free_order(&scan);
     if (scan.bad!=SIZE_MAX) { bad=scan.bad; failure=record_at(s,bad)->invalid; }
     if (failure) {
         for (size_t i=0;i<count;i++) if (hits[i].key) recycle_key(&scan,hits[i].key);
@@ -457,6 +535,7 @@ static Atom *apply_changes(Arena *a,Records *s,Atom **args,bool local) {
         for (size_t i=0;i<ops->expr.len;i++) if (!apply_edit(s,ops->expr.elems[i],local)) goto invalid;
     }
     if (s->span!=span) goto invalid;
+    if (local && s->local_source) s->local_read=space_read_token(s->local_source->ground.ptr);
     s->revision=after; s->last_prepared=cetta_recall_preparations(s->index)-old; s->count=s->used;
     return atom_int(a,s->count);
 invalid:
@@ -494,9 +573,9 @@ static Atom *projected_query(Arena *a, Space *space, Records *s, Atom **args) {
             if (measured) method=method->expr.elems[1];
             bool native=measured || tag(method,"RankBy",2) || tag(method,"Reference",2) || tag(method,"Maintenance",2)
                 || atom_is_symbol(method,"memory:nearest-cosine") || atom_is_symbol(method,"memory:nearest-l2");
-            answer=search(a,space,s,args[7],args[8],args[9],native ? method : atom_symbol(a,"eligible"));
+            answer=search(a,space,s,args[7],args[8],args[9],native ? method : atom_symbol(a,"eligible"),NULL);
             if (native && !measured && tag(answer,"RecallAnswer",3)) answer=answer->expr.elems[1];
-            else if (!native && !tag(answer,"MemoryFailure",3)) answer=atom_expr2(a,atom_symbol(a,"RecallRows"),answer);
+            else if (!native && !tag(answer,"MemoryFailure",3) && !tag(answer,"RecallOrderRequired",2)) answer=atom_expr2(a,atom_symbol(a,"RecallRows"),answer);
         }
     }
     pthread_rwlock_unlock(&s->access);
@@ -529,7 +608,7 @@ Atom *cetta_recall_dispatch(CettaLibraryContext *ctx,Space *space,Arena *a,Atom 
     if (!n) return fault(a,NULL,"invalid-command");
     bool from_space=atom_is_symbol(args[0],"from-space");
     bool layout=atom_is_symbol(args[0],"layout");
-    if (((from_space || atom_is_symbol(args[0],"new")) && n==4) || (layout && n==7)) {
+    if ((from_space && (n==4 || n==5)) || (atom_is_symbol(args[0],"new") && n==4) || (layout && n==7)) {
         size_t width,count;
         Space *source=NULL;
         if (!natural(args[2],&width) || !width) return fault(a,NULL,"dimensions");
@@ -546,6 +625,15 @@ Atom *cetta_recall_dispatch(CettaLibraryContext *ctx,Space *space,Arena *a,Atom 
             s->revision=revision; s->positioned=true; s->ordered=atom_is_symbol(args[6],"native-ordered");
         } else if (from_space) {
             s->ordered=space_is_ordered(source);
+            s->local_source=atom_deep_copy(&s->owner,args[3]);
+            if (n==5) s->local_pattern=atom_deep_copy(&s->owner,args[4]);
+            else {
+                Atom *parts[7]={atom_symbol(&s->owner,"Memory")};
+                const char *names[]={"id","rev","profile","vector","doc","meta"};
+                for (size_t i=0;i<6;i++) parts[i+1]=atom_var(&s->owner,names[i]);
+                s->local_pattern=atom_expr(&s->owner,parts,7);
+            }
+            s->local_read=space_read_token(source);
             SpaceOccurrenceCursor cursor;
             space_occurrence_cursor_init_empty(&cursor);
             bool ready = space_occurrence_cursor_init_scan(source, &cursor);
@@ -589,10 +677,10 @@ Atom *cetta_recall_dispatch(CettaLibraryContext *ctx,Space *space,Arena *a,Atom 
         } else if (bind && n==3 && !s->positioned && s->used==s->count && natural(args[2],&s->revision))
             result=atom_int(a,s->count);
         else if (local && n==6) result=apply_changes(a,s,args,true);
-        else if (atom_is_symbol(args[0],"query") && (n==6 || n==7)) {
+        else if (atom_is_symbol(args[0],"query") && (n==6 || n==7 || n==8)) {
             size_t rev;
-            result=n==7 && (!natural(args[6],&rev) || rev!=s->revision) ? fault(a,NULL,"stale-projection")
-                : search(a,space,s,args[2],args[3],args[4],args[5]);
+            result=n>=7 && (!natural(args[6],&rev) || rev!=s->revision) ? fault(a,NULL,"stale-projection")
+                : search(a,space,s,args[2],args[3],args[4],args[5],n==8 ? args[7] : NULL);
         } else result=fault(a,NULL,"invalid-command");
         pthread_rwlock_unlock(&s->access);
     }

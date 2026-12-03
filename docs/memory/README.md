@@ -414,6 +414,22 @@ mode. Initial `space:query-positions` pages return `(at position row)`.
 Positions are zero-based. The guard head lets a change in descriptive data,
 such as the embedding profile, request revalidation of the entire view.
 
+Physical slot edits and query enumeration serve different purposes. An unordered
+owner can enumerate a discrimination-trie leaf's duplicate occurrences together,
+and its cold and warm access paths can differ at the same revision. A row scorer
+or whole-collection selector follows the cursor used by an ordinary owner query.
+For equal distances the built-in metrics compare canonical ID bytes. Equal IDs
+are then ordered by occurrence in the owner's query. Unique-ID distance queries
+can skip the enumeration request.
+
+The read-authorized `space:query-order` operation takes the pattern, expected
+boot and revision, row allowance and lease. It returns `slot-order` when the
+cursor certifies ascending slots, or a paged snapshot of its matching slot
+coordinates in traversal order. The worker validates the coordinates before
+running a callback or settling a duplicate-ID tie. Fetching order reuses the
+prepared vectors and certificates. An older owner can supply an ordinary row
+snapshot for an order-sensitive read.
+
 Each worker applies a contiguous edit sequence against its expected revision
 under a lock. A new boot, unavailable history, change to the profile or failed
 revalidation causes a fresh snapshot. Reads through older owners continue to

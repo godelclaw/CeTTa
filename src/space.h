@@ -1299,6 +1299,12 @@ typedef struct {
     bool kept_turn;
 } SpaceOccurrenceCursor;
 
+/* Sufficient certificate for consuming matching physical slots in ascending
+ * order. A backend or flat frontier without this certificate is read normally. */
+static inline bool space_occurrence_cursor_in_slot_order(const SpaceOccurrenceCursor *c) {
+    return !c->source_ops && !c->kept &&
+           (c->full_scan || c->head_mode || (c->row_order && !c->flat_mode));
+}
 void space_occurrence_cursor_init_empty(SpaceOccurrenceCursor *cursor);
 bool space_occurrence_cursor_init(Space *s, Atom *pattern,
                                   SpaceOccurrenceCursor *cursor);
