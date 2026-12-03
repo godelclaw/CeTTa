@@ -28,7 +28,7 @@ WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 FIXTURE_TOKEN = "mm-fixture-999001-AaBbCcDdEeFf001122334455"
 FIXTURE_DOTENV_TOKEN = "mm-dotenv-999002-ZzYyXxWwVv998877665544"
-FIXTURE_API_KEY = "ws-apikey-fixture-777888999000"
+FIXTURE_ACCESS_KEY = "ws-fixture-secret-777888999000"
 
 IMPORTS = {
     "petta": (
@@ -380,7 +380,7 @@ def run_case(binary: Path, dialect: str, body: str, env: dict[str, str], work: P
     stdout = proc.stdout.decode("utf-8", "surrogateescape")
     stderr = proc.stderr.decode("utf-8", "surrogateescape")
     assert proc.returncode == 0, f"{dialect}/{tag} exit {proc.returncode}\nOUT:\n{stdout}\nERR:\n{stderr}"
-    for secret in (FIXTURE_TOKEN, FIXTURE_DOTENV_TOKEN, FIXTURE_API_KEY):
+    for secret in (FIXTURE_TOKEN, FIXTURE_DOTENV_TOKEN, FIXTURE_ACCESS_KEY):
         assert secret not in stdout, f"{dialect}/{tag}: SECRET LEAKED IN STDOUT: {stdout!r}"
         assert secret not in stderr, f"{dialect}/{tag}: SECRET LEAKED IN STDERR: {stderr!r}"
     return stdout
@@ -442,7 +442,7 @@ def main() -> int:
                 {
                     "WS_PLAIN_SECRET": FIXTURE_TOKEN,
                     "WS_PADDED_SECRET": padded_token,
-                    "WS_APIKEY_SECRET": FIXTURE_API_KEY,
+                    "WS_APIKEY_SECRET": FIXTURE_ACCESS_KEY,
                     "WS_DOTENV_SECRET": "unused-initial",
                     "WS_EMPTY_SECRET": "",
                     "WS_ONLY_UNI": "\u00a0\u3000\u2028",
@@ -561,7 +561,7 @@ def main() -> int:
                 assert expected_auth_line in p1_recs[1]["raw"]
                 assert expected_auth_line in p1_recs[2]["raw"]
                 assert expected_auth_line in p2_recs[0]["raw"]
-                assert f"X-Api-Key: {FIXTURE_API_KEY}\r\n".encode("ascii") in p1_recs[3]["raw"]
+                assert f"X-Api-Key: {FIXTURE_ACCESS_KEY}\r\n".encode("ascii") in p1_recs[3]["raw"]
                 checks += 6
 
                 # 2. Clean binary frame round-trip with credential + (binary accept)

@@ -37673,6 +37673,17 @@ test-io-http-files-v1: $(BIN) lib/io.metta lib/petta/io.metta lib/prime/io.metta
 		tests/support/check_io_http_files_v1.py
 	@python3 tests/support/check_io_http_files_v1.py ./$(BIN)
 
+# Host-authorized scoped credentials, as request headers (http:credential with
+# one or three arguments, URL prefixes, Python trim) and on ws:connect (same
+# origin, redirect refusal, TLS, no reflection in handshakes, close reasons or
+# frames), in PeTTa, HE and Prime against loopback peers.
+.PHONY: test-http-credential-header-v1 test-ws-credential-v1
+SUITE_CORRECTNESS_GATES += test-http-credential-header-v1 test-ws-credential-v1
+test-http-credential-header-v1: $(BIN) tests/support/check_http_credential_header_v1.py
+	@python3 tests/support/check_http_credential_header_v1.py ./$(BIN)
+test-ws-credential-v1: $(BIN) tests/support/check_ws_credential_v1.py
+	@python3 tests/support/check_ws_credential_v1.py ./$(BIN)
+
 .PHONY: test-filesystem-core-v1 test-filesystem-core-body-v1
 test-filesystem-core-v1:
 	+$(MAKE) BUILD=core ENABLE_PYTHON=0 ENABLE_LIB_PROLOG=0 ENABLE_HTTP=0 ENABLE_GMP=0 \

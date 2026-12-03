@@ -18,9 +18,9 @@ import tempfile
 import threading
 from pathlib import Path
 
-FIXTURE_TOKEN = "xoxb-fixture-999001-AaBbCcDdEeFf001122334455"
-FIXTURE_DOTENV_TOKEN = "xoxb-dotenv-999002-ZzYyXxWwVv998877665544"
-FIXTURE_API_KEY = "apikey-fixture-777888999000"
+FIXTURE_TOKEN = "fixture-secret-fixture-999001-AaBbCcDdEeFf001122334455"
+FIXTURE_DOTENV_TOKEN = "fixture-secret-dotenv-999002-ZzYyXxWwVv998877665544"
+FIXTURE_ACCESS_KEY = "fixture-secret-key-777888999000"
 FIXTURE_BASIC_VAL = "Basic dXNlcjpmaXh0dXJl"
 
 IMPORTS = {
@@ -180,7 +180,7 @@ def run_case(binary: Path, dialect: str, body: str, env: dict[str, str], work: P
     stdout = proc.stdout.decode("utf-8", "surrogateescape")
     stderr = proc.stderr.decode("utf-8", "surrogateescape")
     assert proc.returncode == 0, f"{dialect}/{tag} exit {proc.returncode}\nOUT:\n{stdout}\nERR:\n{stderr}"
-    for secret in (FIXTURE_TOKEN, FIXTURE_DOTENV_TOKEN, FIXTURE_API_KEY, FIXTURE_BASIC_VAL):
+    for secret in (FIXTURE_TOKEN, FIXTURE_DOTENV_TOKEN, FIXTURE_ACCESS_KEY, FIXTURE_BASIC_VAL):
         assert secret not in stdout, f"{dialect}/{tag}: SECRET LEAKED IN STDOUT: {stdout!r}"
         assert secret not in stderr, f"{dialect}/{tag}: SECRET LEAKED IN STDERR: {stderr!r}"
     return stdout
@@ -242,17 +242,17 @@ def main() -> int:
                     "HDR_PLAIN_SECRET": FIXTURE_TOKEN,
                     "HDR_PADDED_SECRET": padded_token,
                     "HDR_SPACED_SECRET": padded_spaces_only,
-                    "HDR_APIKEY_SECRET": FIXTURE_API_KEY,
+                    "HDR_APIKEY_SECRET": FIXTURE_ACCESS_KEY,
                     "HDR_BASIC_PADDED": padded_basic,
                     "HDR_EMPTY_SECRET": "",
                     "HDR_WS_ASCII": " \t\r\n ",
                     "HDR_WS_UNICODE": "\u00a0\u1680\u2000\u2028\u2029\u202f\u205f\u3000\u0085",
-                    "HDR_INT_LF": "xoxb-bad\nsecret",
-                    "HDR_INT_CR": "xoxb-bad\rsecret",
-                    "HDR_INT_TAB": "xoxb-bad\tsecret",
-                    "HDR_INT_VTAB": "xoxb-bad\x0bsecret",
-                    "HDR_INT_UNI_NBSP": "xoxb-bad\u00a0secret",
-                    "HDR_INT_UNI_IDEO": "xoxb-bad\u3000secret",
+                    "HDR_INT_LF": "fixture-secret-bad\nsecret",
+                    "HDR_INT_CR": "fixture-secret-bad\rsecret",
+                    "HDR_INT_TAB": "fixture-secret-bad\tsecret",
+                    "HDR_INT_VTAB": "fixture-secret-bad\x0bsecret",
+                    "HDR_INT_UNI_NBSP": "fixture-secret-bad\u00a0secret",
+                    "HDR_INT_UNI_IDEO": "fixture-secret-bad\u3000secret",
                     "TRIM_DOTENV_SECRET": "initial-unused",
                     # 1. Preserved single-scope ordinary alias (no _TRIM)
                     "CETTA_IO_AUTH_LEGACY_URL_PREFIX": api_scope,
@@ -412,7 +412,7 @@ def main() -> int:
                 assert seen[0]["auth"] == f"Bearer {FIXTURE_TOKEN}"
                 assert seen[1]["auth"] == f"Bearer {FIXTURE_TOKEN}"
                 assert "Authorization" in seen[1]["raw_keys"]
-                assert seen[2]["apikey"] == FIXTURE_API_KEY
+                assert seen[2]["apikey"] == FIXTURE_ACCESS_KEY
                 assert seen[3]["auth"] == FIXTURE_BASIC_VAL
                 checks += 4
 
