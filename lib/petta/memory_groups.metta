@@ -152,15 +152,24 @@
    (if (not (memory:valid-filter? $filter)) (MemoryFailure query invalid-filter)
      (let $view (case (space:read-version $socket $handle $limit $lease)
          (((reply $_ ok (read-version $boot $h)) (memory:recall-snapshot $socket $boot $h $limit $lease))
-          ((reply $_ error unsupported-operation)
-           ; Older owners authorize a fresh snapshot through the usual reads.
-           (case (space:describe $socket $handle)
-             (((reply $_ ok $h) (memory:build-recall-view $socket AnyBoot $h $limit $lease))
-              ($error $error))))
+          ((reply $id error $reason)
+           (memory:legacy-recall-view $socket $handle $limit $lease (reply $id error $reason)))
           ($error $error)))
        (case $view
          (((RecallView $_ $index) (memory:select-view $index $query $k $filter $selector))
           ($error $error))))))
+
+; Earlier protocol versions may reject an unknown read as a revision
+; mismatch. Negotiate on refusal before using their authorized snapshot path.
+(= (memory:legacy-recall-view $socket $handle $limit $lease $refusal)
+   (let $rid (space:request-id)
+     (case (space:call $socket (request $rid hello) 5000)
+       (((reply $_ ok (service $_ $_ $_ $_ $caps))
+         (if (memory:member read-version (cdr-atom $caps)) $refusal
+           (case (space:describe $socket $handle)
+             (((reply $_ ok $h) (memory:build-recall-view $socket AnyBoot $h $limit $lease))
+              ($error $error)))))
+        ($error $error)))))
 
 (= (memory:recall-snapshot $socket $boot $h $limit $lease)
    (let $key ($socket $boot $h)
