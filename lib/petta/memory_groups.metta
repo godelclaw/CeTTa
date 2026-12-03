@@ -152,19 +152,23 @@
    (let* (((space $uuid $sid $_ $_ $_ $_ $_) $handle) ($key ($socket $uuid $sid))
           ($found (case (get-state &memory-durable-recall)
             (((Tracked $key $boot $token $index)
-              (memory:read-tracked $socket $handle $boot $token $index $limit $lease $query $k $filter $selector))
+              (__cetta_lib_store_recall live $index $socket $handle $boot $token $limit $lease $query $k $filter $selector))
              ($_ Reopen)))))
-     (memory:finish-selector $selector $query $k
-       (case $found
-         ((Reopen (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease))
-          ($answer $answer))))))
+     (case $found
+       ((Reopen (memory:finish-selector $selector $query $k
+                   (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease)))
+        ((RecallOrderRequired $rev $readBoot $idx)
+         (let $selection (memory:ordered-result $socket $handle $readBoot $idx $rev $limit $lease $query $k $filter $selector)
+           (memory:finish-selector $selector $query $k
+             (case $selection
+               ((Reopen (memory:open-recall $socket $key $handle $query $k $filter $selector $limit $lease))
+                ($success $success))))))
+        ((RecallRows $rows) (eval ($selector $query $k $rows)))
+        ($answer $answer)))))
 
-(= (memory:read-tracked $socket $handle $boot $token $index $limit $lease $query $k $filter $selector)
-   (case (__cetta_lib_store_recall live $index $socket $handle $boot $token $limit $lease $query $k $filter $selector)
-     (((RecallOrderRequired $rev)
-       (case (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
-         (((MemoryFailure query stale-projection) Reopen) ($observed $observed))))
-      ($answer $answer))))
+(= (memory:ordered-result $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
+   (case (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
+     (((MemoryFailure query stale-projection) Reopen) ($observed $observed))))
 
 (= (memory:read-in-owner-order $socket $handle $boot $index $rev $limit $lease $query $k $filter $selector)
    (let* (((space $uuid $sid $name $backend $kind $_ $count) $handle)
@@ -209,8 +213,11 @@
           ($error $error)))
        (case $view
          (((TrackedView $idx $boot $token $h)
-           (case (memory:read-tracked $socket $h $boot $token $idx $limit $lease $query $k $filter $selector)
-             ((Reopen (SpaceRefused stale-observation)) ($answer $answer))))
+           (let $read (case (__cetta_lib_store_recall live $idx $socket $h $boot $token $limit $lease $query $k $filter $selector)
+                  (((RecallOrderRequired $rev $currentBoot $currentIndex)
+                    (memory:ordered-result $socket $h $currentBoot $currentIndex $rev $limit $lease $query $k $filter $selector))
+                   ($ready $ready)))
+             (case $read ((Reopen (SpaceRefused stale-observation)) ($answer $answer)))))
           ((RecallView $_ $index) (memory:select-result $index $query $k $filter $selector))
           ($error $error))))))
 

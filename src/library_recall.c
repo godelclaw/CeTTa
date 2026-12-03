@@ -622,6 +622,9 @@ static Atom *live_query(CettaLibraryContext *ctx,Space *space,Arena *a,Records *
                  (Atom *[]){args[2],req,atom_int(&scratch,5000)},3);
     Atom *params[]={NULL,NULL,rev,args[4],args[5],reply,args[6],args[8],args[9],args[10],args[11]};
     Atom *answer=projected_query(a,space,s,params);
+    if (tag(answer,"RecallOrderRequired",2))
+        answer=atom_expr(a,(Atom *[]){answer->expr.elems[0],answer->expr.elems[1],
+            atom_deep_copy(a,args[4]),atom_deep_copy(a,args[1])},4);
     arena_free(&scratch);
     return answer;
 }
