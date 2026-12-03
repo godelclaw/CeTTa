@@ -12,6 +12,7 @@
 #include "siwc.h"
 #include "env_overlay.h"
 #include "tensor.h"
+#include "utf8.h"
 #include "ws.h"
 
 #include "symbol.h"
@@ -809,14 +810,46 @@ static const char *io_url_secret_suffix(const char *secret) {
     return strlen(tail) >= 16u ? tail : NULL;
 }
 
+/* Unicode 15 Python str.isspace set (identical to crypto:env-trimmed-nonempty?
+ * and str:strip-python). */
+static bool io_python_space(uint32_t c) {
+    return (c >= 9u && c <= 13u) || (c >= 0x1cu && c <= 0x20u) ||
+        c == 0x85u || c == 0xa0u || c == 0x1680u ||
+        (c >= 0x2000u && c <= 0x200au) || c == 0x2028u ||
+        c == 0x2029u || c == 0x202fu || c == 0x205fu || c == 0x3000u;
+}
+
+static char *io_trim_python_dup(const char *raw, size_t len) {
+    if (!raw || !len) return NULL;
+    size_t first = len, last = len;
+    for (size_t at = 0u; at < len;) {
+        uint32_t c = 0u, width = 1u;
+        bool valid = cetta_utf8_decode_one((const uint8_t *)raw, len, at, &c, &width);
+        bool space = valid && io_python_space(c);
+        if (!valid) width = 1u;
+        if (!space) {
+            if (first == len) first = at;
+            last = at + width;
+        }
+        at += width;
+    }
+    if (first >= len || last <= first) return NULL;
+    size_t trimmed_len = last - first;
+    char *copy = cetta_malloc(trimmed_len + 1u);
+    memcpy(copy, raw + first, trimmed_len);
+    copy[trimmed_len] = '\0';
+    return copy;
+}
+
 /* Host-authorized scoped credential URL for path-segment tokens:
  *   (http:credential-url ALIAS PUBLIC-SUFFIX)
  *   (http:credential-url ALIAS PUBLIC-PREFIX PUBLIC-SUFFIX)
  * Requires explicit host opt-in CETTA_IO_AUTH_<ALIAS>_URL_CREDENTIAL=path-segment,
  * CETTA_IO_AUTH_<ALIAS>_URL_PREFIX (scheme://authority/path-before-secret),
- * CETTA_IO_AUTH_<ALIAS>_ENV (host secret variable), and optional
- * CETTA_IO_AUTH_<ALIAS>_URL_SUFFIX_PREFIX (default "/"). Never follows redirects
- * and never exposes secret bytes to evaluator Atoms or diagnostics. */
+ * CETTA_IO_AUTH_<ALIAS>_ENV (host secret variable), optional
+ * CETTA_IO_AUTH_<ALIAS>_URL_SUFFIX_PREFIX (default "/"), and optional
+ * CETTA_IO_AUTH_<ALIAS>_URL_TRIM (none|python, default none). Never follows
+ * redirects and never exposes secret bytes to evaluator Atoms or diagnostics. */
 static bool io_credential_url(Atom *url_atom, bool follow,
                               char **url_out, char **sanitized_out, char **secret_out) {
     *url_out = NULL;
@@ -842,6 +875,14 @@ static bool io_credential_url(Atom *url_atom, bool follow,
     snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_CREDENTIAL", alias);
     const char *url_mode = getenv(name);
     if (!url_mode || strcmp(url_mode, "path-segment") != 0) return false;
+
+    snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_TRIM", alias);
+    const char *trim_mode = getenv(name);
+    bool trim_python = false;
+    if (trim_mode && *trim_mode) {
+        if (strcmp(trim_mode, "python") == 0) trim_python = true;
+        else if (strcmp(trim_mode, "none") != 0) return false;
+    }
 
     snprintf(name, sizeof(name), "CETTA_IO_AUTH_%s_URL_PREFIX", alias);
     const char *scope = getenv(name);
@@ -884,7 +925,14 @@ static bool io_credential_url(Atom *url_atom, bool follow,
         return false;
 
     char *secret = NULL;
-    if (!cetta_env_lookup_host_dup(variable, &secret, NULL)) return false;
+    size_t secret_raw_len = 0u;
+    if (!cetta_env_lookup_host_dup(variable, &secret, &secret_raw_len)) return false;
+    if (trim_python) {
+        char *trimmed = io_trim_python_dup(secret, secret_raw_len);
+        cetta_env_wipe_free(secret);
+        secret = trimmed;
+        if (!secret) return false;
+    }
     if (!io_url_credential_secret_safe(secret)) {
         cetta_env_wipe_free(secret);
         return false;

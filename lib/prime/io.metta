@@ -38,10 +38,13 @@
 ; (http:credential-url ALIAS PUBLIC-SUFFIX) or
 ; (http:credential-url ALIAS PUBLIC-PREFIX PUBLIC-SUFFIX).
 ; Authorized strictly by process-environment CETTA_IO_AUTH_<ALIAS>_URL_CREDENTIAL=path-segment,
-; CETTA_IO_AUTH_<ALIAS>_URL_PREFIX, CETTA_IO_AUTH_<ALIAS>_ENV, and optional
-; CETTA_IO_AUTH_<ALIAS>_URL_SUFFIX_PREFIX (default "/"). Never follows redirects
-; and guards responses, headers, incremental reads, and saved bodies against
-; credential reflection.
+; CETTA_IO_AUTH_<ALIAS>_URL_PREFIX, CETTA_IO_AUTH_<ALIAS>_ENV, optional
+; CETTA_IO_AUTH_<ALIAS>_URL_SUFFIX_PREFIX (default "/"), and optional
+; CETTA_IO_AUTH_<ALIAS>_URL_TRIM (none|python, default none; python trims ASCII
+; and Unicode whitespace identically to crypto:env-trimmed-nonempty? before
+; validation and reflection guarding). Never follows redirects and guards
+; responses, headers, incremental reads, and saved bodies against credential
+; reflection.
 (: http:credential-url (-> String String Atom))
 (: http:credential-url (-> String String String Atom))
 (: http:field (-> String %Undefined% Atom))

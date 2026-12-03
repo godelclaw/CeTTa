@@ -26,14 +26,17 @@ IMPORTS = {
     "petta": (
         "!(import! &self (library io))\n"
         "!(import! &self (library system))\n"
+        "!(import! &self (library crypto))\n"
     ),
     "he": (
         "!(import! &self io)\n"
         "!(import! &self system)\n"
+        "!(import! &self crypto)\n"
     ),
     "prime": (
         "!(import! &self io)\n"
         "!(import! &self system)\n"
+        "!(import! &self crypto)\n"
     ),
 }
 
@@ -238,9 +241,20 @@ def main() -> int:
             dotenv_file.write_text(f"BOT_TOKEN={FIXTURE_DOTENV_TOKEN}\n", encoding="utf-8")
 
             base_env = {k: v for k, v in os.environ.items() if not k.startswith("CETTA_IO_AUTH_")}
+            padded_unicode_token = (
+                " \t\r\n\u00a0\u1680\u2000\u2003\u2028\u2029\u202f\u205f\u3000\u0085"
+                + FIXTURE_TOKEN
+                + "\u3000\u200a\u00a0\t\r\n "
+            )
             base_env.update(
                 {
                     "BOT_TOKEN": FIXTURE_TOKEN,
+                    "PADDED_BOT_TOKEN": padded_unicode_token,
+                    "WS_ASCII_TOKEN": "   \t\r\n  ",
+                    "WS_UNICODE_TOKEN": "\u00a0\u1680\u2003\u2028\u2029\u3000\u0085",
+                    "INTERIOR_ASCII_TOKEN": "  999001:AAFixture SecretTail9876543210  ",
+                    "INTERIOR_UNICODE_TOKEN": "\u00a0999001:AAFixture\u00a0SecretTail9876543210\u3000",
+                    "PADDED_BAD_SLASH_TOKEN": "  123:bad/token  ",
                     "EXTRA_HEADER_SECRET": FIXTURE_EXTRA_HEADER_SECRET,
                     "BAD_SECRET": "123:bad/token",
                     "EMPTY_SECRET": "",
@@ -248,6 +262,46 @@ def main() -> int:
                     "CETTA_IO_AUTH_BOT_URL_CREDENTIAL": "path-segment",
                     "CETTA_IO_AUTH_BOT_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
                     "CETTA_IO_AUTH_BOT_ENV": "BOT_TOKEN",
+                    # 1b. Python-trimmed path-segment aliases (padded, empty, whitespace, interior ws, bogus trim)
+                    "CETTA_IO_AUTH_BOTTRIM_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_BOTTRIM_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_BOTTRIM_ENV": "PADDED_BOT_TOKEN",
+                    "CETTA_IO_AUTH_BOTTRIM_URL_TRIM": "python",
+                    "CETTA_IO_AUTH_BOTNOTRIM_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_BOTNOTRIM_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_BOTNOTRIM_ENV": "PADDED_BOT_TOKEN",
+                    "CETTA_IO_AUTH_BOTNONE_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_BOTNONE_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_BOTNONE_ENV": "PADDED_BOT_TOKEN",
+                    "CETTA_IO_AUTH_BOTNONE_URL_TRIM": "none",
+                    "CETTA_IO_AUTH_TRIMEMPTY_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_TRIMEMPTY_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_TRIMEMPTY_ENV": "EMPTY_SECRET",
+                    "CETTA_IO_AUTH_TRIMEMPTY_URL_TRIM": "python",
+                    "CETTA_IO_AUTH_TRIMWSASCII_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_TRIMWSASCII_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_TRIMWSASCII_ENV": "WS_ASCII_TOKEN",
+                    "CETTA_IO_AUTH_TRIMWSASCII_URL_TRIM": "python",
+                    "CETTA_IO_AUTH_TRIMWSUNI_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_TRIMWSUNI_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_TRIMWSUNI_ENV": "WS_UNICODE_TOKEN",
+                    "CETTA_IO_AUTH_TRIMWSUNI_URL_TRIM": "python",
+                    "CETTA_IO_AUTH_TRIMINTASCII_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_TRIMINTASCII_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_TRIMINTASCII_ENV": "INTERIOR_ASCII_TOKEN",
+                    "CETTA_IO_AUTH_TRIMINTASCII_URL_TRIM": "python",
+                    "CETTA_IO_AUTH_TRIMINTUNI_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_TRIMINTUNI_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_TRIMINTUNI_ENV": "INTERIOR_UNICODE_TOKEN",
+                    "CETTA_IO_AUTH_TRIMINTUNI_URL_TRIM": "python",
+                    "CETTA_IO_AUTH_TRIMBADSLASH_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_TRIMBADSLASH_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_TRIMBADSLASH_ENV": "PADDED_BAD_SLASH_TOKEN",
+                    "CETTA_IO_AUTH_TRIMBADSLASH_URL_TRIM": "python",
+                    "CETTA_IO_AUTH_TRIMBOGUS_URL_CREDENTIAL": "path-segment",
+                    "CETTA_IO_AUTH_TRIMBOGUS_URL_PREFIX": f"http://127.0.0.1:{port}/bot",
+                    "CETTA_IO_AUTH_TRIMBOGUS_ENV": "BOT_TOKEN",
+                    "CETTA_IO_AUTH_TRIMBOGUS_URL_TRIM": "bogus",
                     # 2. Trailing-slash origin prefix (allows /bot and /file/bot in 3-arg form)
                     "CETTA_IO_AUTH_BOTDIR_URL_CREDENTIAL": "path-segment",
                     "CETTA_IO_AUTH_BOTDIR_URL_PREFIX": f"http://127.0.0.1:{port}/",
@@ -451,6 +505,59 @@ def main() -> int:
                 )
                 assert "credential-in-response" in out and not save_hdr.exists(), out
                 checks += 1
+
+                # 8. Host-controlled Python trim (_URL_TRIM=python): parity with crypto:env-trimmed-nonempty?,
+                #    2-arg & 3-arg padded Unicode token, reflection guarding of retained segment, and refusals.
+                _LoopbackHandler.seen.clear()
+                out = run_case(
+                    args.binary,
+                    dialect,
+                    '!(println! (TRIM-NONEMPTY (crypto:env-trimmed-nonempty? "PADDED_BOT_TOKEN") (crypto:env-trimmed-nonempty? "WS_UNICODE_TOKEN") (crypto:env-trimmed-nonempty? "EMPTY_SECRET")))\n'
+                    '!(println! (run-req (http:request "GET" (http:credential-url "BOTTRIM" "/getMe") () "" 5000 65536 False)))\n'
+                    f'!(println! (run-req (http:request "GET" (http:credential-url "BOTTRIM" "http://127.0.0.1:{port}/bot" "/getMe") () "" 5000 65536 False)))\n',
+                    base_env,
+                    work,
+                    "trim_python_ok",
+                )
+                assert "(TRIM-NONEMPTY True False False)" in out or "(TRIM-NONEMPTY true false false)" in out, out
+                assert out.count("fixture_bot") == 2, out
+                assert _LoopbackHandler.seen[0]["path"] == f"/bot{FIXTURE_TOKEN}/getMe"
+                assert _LoopbackHandler.seen[1]["path"] == f"/bot{FIXTURE_TOKEN}/getMe"
+                checks += 3
+
+                # Reflection guards on the retained trimmed segment (full, post-colon tail, http:save)
+                save_trim_bad = work / f"saved_trim_bad_{dialect}.bin"
+                for tag, req_expr in [
+                    ("trim_reflect_full", '(http:request "GET" (http:credential-url "BOTTRIM" "/reflect-full") () "" 5000 65536 False)'),
+                    ("trim_reflect_tail", '(http:request "GET" (http:credential-url "BOTTRIM" "/reflect-tail") () "" 5000 65536 False)'),
+                    ("trim_reflect_save", f'(http:request "GET" (http:credential-url "BOTTRIM" "/reflect-full") () "" 5000 65536 False (http:save {mstr(str(save_trim_bad))}))'),
+                ]:
+                    out = run_case(args.binary, dialect, f"!(println! (run-req {req_expr}))\n", base_env, work, tag)
+                    assert "credential-in-response" in out, f"{dialect}/{tag}: {out!r}"
+                    checks += 1
+                assert not save_trim_bad.exists(), f"{dialect}: reflected trimmed save file must not be created!"
+                checks += 1
+
+                # Trim refusals: ordinary untrimmed alias, explicit none, empty, pure ASCII/Unicode ws,
+                # interior ASCII/Unicode ws, padded bad char, unknown trim mode, and follow-redirects=True.
+                trim_refusals = [
+                    ("trim_untouched_default", '(http:request "GET" (http:credential-url "BOTNOTRIM" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_explicit_none", '(http:request "GET" (http:credential-url "BOTNONE" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_empty", '(http:request "GET" (http:credential-url "TRIMEMPTY" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_ws_ascii", '(http:request "GET" (http:credential-url "TRIMWSASCII" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_ws_unicode", '(http:request "GET" (http:credential-url "TRIMWSUNI" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_interior_ascii", '(http:request "GET" (http:credential-url "TRIMINTASCII" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_interior_unicode", '(http:request "GET" (http:credential-url "TRIMINTUNI" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_bad_slash", '(http:request "GET" (http:credential-url "TRIMBADSLASH" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_bogus_mode", '(http:request "GET" (http:credential-url "TRIMBOGUS" "/getMe") () "" 5000 65536 False)'),
+                    ("trim_follow_true", '(http:request "GET" (http:credential-url "BOTTRIM" "/getMe") () "" 5000 65536 True)'),
+                ]
+                for tag, req_expr in trim_refusals:
+                    _LoopbackHandler.seen.clear()
+                    out = run_case(args.binary, dialect, f"!(println! (io:try-submit {req_expr}))\n", base_env, work, tag)
+                    assert ("failed" in out or "outside its host scope" in out) and "pending" not in out, f"{dialect}/{tag}: {out!r}"
+                    assert len(_LoopbackHandler.seen) == 0, f"{dialect}/{tag}: sent unexpected HTTP request!"
+                    checks += 1
 
     finally:
         httpd.shutdown()
