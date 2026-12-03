@@ -248,6 +248,10 @@ def exercise(binary, module, work):
         expect(call(E("scan-tier", S("int8"))) == E("ScanTier", S("int8")), 'int8 tier')
         loaded(mixed, "mixed")
         typed = [(None, S("All")), (lambda i: i % 3 == 0, where_atom({"flag": True})),
+                 (lambda i: has_lang[i], E("Exists", "lang")),
+                 (lambda i: not has_lang[i], E("Not", E("Exists", "lang"))),
+                 (lambda i: True, E("Kind", "memory")),
+                 (lambda i: False, E("Kind", "chunk")),
                  (lambda i: langs[i] == "cs" and has_lang[i], where_atom({"lang": "cs"})),
                  (lambda i: i % 6 == 0, where_atom({"level": -3})),
                  (lambda i: i % 8 == 2, where_atom({"weight": 0.5})),

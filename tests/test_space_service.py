@@ -6,10 +6,12 @@ import grp
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import os
 import pwd
 import socket
+import shutil
 import socketserver
 import struct
 import subprocess
@@ -918,6 +920,258 @@ class ServiceTests(unittest.TestCase):
             self.assertIn("rotated-principal",process.stdout)
             self.assertIn(f'"{space.name}" native bag',process.stdout)
             self.assertEqual(space.match(E("helper",Var(0)),Var(0)),[17])
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_group_replacement_replay_and_recovery(self):
+        space = self.space()
+        space.add(E("MemoryProfile", "p", '{"embedding_output_dim":2}'))
+        worker = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch",
+                        language="petta", import_mode="ancestor-walk")
+        self.addCleanup(worker.close)
+        sock = self.fixture.socket
+
+        def base():
+            return worker.call(E("read", sock, space.describe(), "file"))
+
+        def publish(before, key, meta, rows):
+            return worker.call(E("publish", sock, space.describe(), before, key, "p", 2, meta, rows))
+
+        def row(i, text):
+            return E("Memory", i, 1, "p", csp.Tensor.vector([1., 0.]), text, (("source", "file"),))
+
+        personal = row("personal", "personal")
+        before = base()
+        self.assertEqual(before[0], S("GroupBase"))
+        original = tuple(row(i, i) for i in ("one", "two", "three"))
+        self.assertEqual(publish(before, "first", "hash1", original),
+                         E("SpaceCommitted", E("GroupVersion", 1, "hash1", ("one", "two", "three"))))
+        prepared = base()
+        space.describe()
+        space.add(personal)
+        self.assertEqual(publish(prepared, "collision", "bad", (personal,))[0], S("SpaceRefused"))
+        corrupt = E("Memory", "one", 2, "p", csp.Tensor.vector([2.]), "invalid", ())
+        self.assertEqual(publish(prepared, "invalid", "bad", (corrupt,))[0], S("MemoryFailure"))
+        self.assertEqual(base(), prepared)
+        replacement = (row("one", "new"),)
+        expected = E("SpaceCommitted", E("GroupVersion", 2, "hash2", ("one",)))
+        self.assertEqual(publish(prepared, "second", "hash2", replacement), expected)
+        self.client.close()
+        self.fixture.restart(crash=True)
+        self.client = Client(sock)
+        self.addCleanup(self.client.close)
+        space = self.space()
+        self.assertEqual(publish(prepared, "second", "hash2", replacement), expected)
+        self.assertEqual(publish(prepared, "second", "hash2", original)[0], S("SpaceRefused"))
+        self.assertEqual(publish(prepared, "stale", "late", original), E("SpaceRefused", S("stale-group-version")))
+        pattern = E("Memory", *(Var(j) for j in range(6)))
+        self.assertCountEqual(space.match(pattern, pattern), [*replacement, personal])
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_group_indexing_concurrent_recall_and_unchanged_sources(self):
+        space = self.client.open("mixed")
+        handle = space.describe()
+        worker = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch",
+                        language="petta", import_mode="ancestor-walk")
+        self.addCleanup(worker.close)
+        foreground = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch",
+                            language="petta", import_mode="ancestor-walk")
+        self.addCleanup(foreground.close)
+        sock, profile, desc = self.fixture.socket, "fixture", '{"embedding_output_dim":2}'
+        self.assertEqual(foreground.call(E("profile", sock, handle, profile, desc)), E("MemoryProfile", profile, desc))
+        def recall(vector, kind):
+            return foreground.call(E("recall", sock, handle, csp.Tensor.vector(vector), 1,
+                                     E("Kind", kind), S("memory:nearest-l2")))
+        def read_row(identity):
+            observation = foreground.call(E("rows", sock, handle, identity))
+            self.assertEqual(observation[0], S("SpaceObserved"))
+            return observation[-1][0][-1][0]
+        directory = self.fixture.root / "priors"
+        directory.mkdir()
+        files = [f"{i:03}.md" for i in range(120)]
+        for i, name in enumerate(files):
+            (directory / name).write_text(f"prior {i}")
+
+        def index(name):
+            return worker.call(E("index-file", self.fixture.socket, handle, profile, str(directory), name))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            background = pool.submit(lambda: [index(name) for name in files])
+            try:
+                until = time.monotonic() + 15
+                while not (directory / "held").exists():
+                    if background.done():
+                        self.fail(f"worker finished before rendezvous: {background.result()[:1]}")
+                    if time.monotonic() >= until:
+                        self.fail("background preparation did not reach the rendezvous")
+                    time.sleep(.01)
+                prior = recall([1., 0.], "chunk")[0][1]
+                self.assertTrue(prior[3].startswith("prior "))
+                self.assertIn(("time", "knowledge_prior"), prior[4])
+                personal = E("Memory", "personal", 1, profile, csp.Tensor.vector([0., 1.]),
+                             "runtime memory", (("time", "runtime"),))
+                self.assertEqual(foreground.call(E("personal", sock, space.describe(), personal))[2], S("ok"))
+                self.assertEqual(recall([0., 1.], "memory")[0][1][1], "personal")
+            finally:
+                (directory / "release").touch()
+            outcomes = background.result(timeout=30)
+        self.assertTrue(all(result[0] == S("SpaceCommitted") for result in outcomes), outcomes[:1])
+        self.assertEqual(read_row("119.md_chunk_0")[5], "prior 119")
+        self.assertEqual(worker.call(E("embed-count")), 120)
+        self.assertTrue(all(index(name) == E("GroupUnchanged", 1) for name in files))
+        self.assertEqual(worker.call(E("embed-count")), 120)
+        (directory / files[0]).write_text("controlled failure")
+        self.assertEqual(index(files[0]), E("PreparationFailed", S("embedding")))
+        self.assertEqual(read_row("000.md_chunk_0")[5], "prior 0")
+        head = worker.call(E("read", self.fixture.socket, handle, "hash_000.md"))
+        self.assertEqual(head[5][1], hashlib.sha256(b"prior 0").hexdigest())
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_selectors_on_copied_preupgrade_rows(self):
+        from memory_collection import NativeCollection, plain, profile_identity
+        # Construct the historical wire format directly, then reopen an
+        # independent copy using the new collection entry points.
+        profile = {"embedding_backend": "fixture", "embedding_model": "model",
+                   "embedding_output_dim": 2, "hnsw:space": "cosine"}
+        identity, _, desc = profile_identity(profile)
+        space = self.client.open("historical")
+        self.assertEqual(json.loads(desc)["metric"], "cosine")
+        space.add(E("MemoryProfile", identity, desc))
+        def row(i, vector, extra=()):
+            return E("Memory", i, 1, identity, csp.Tensor.vector(vector), i, extra)
+        keep = (("source", "f"), ("breadcrumb", "alpha"), ("extra", ("a", "b")))
+        original = [row("far", [10, 0], keep), row("b", [1, 2]), row("a", [1, -2])]
+        space.batch(*(E("add", r) for r in original))
+        legacy = NativeCollection(self.fixture.socket, "historical", profile, WORKER)
+        try:
+            self.assertEqual(legacy.query([[1, 0]], 1)["ids"], [["far"]])
+            saved = legacy.get(ids=["far"], include=["documents", "metadatas", "embeddings"])
+        finally:
+            legacy.close()
+        self.fixture.stop()
+        copy = self.fixture.root / "copied-store"
+        shutil.copytree(self.fixture.data, copy)
+        self.fixture.data = copy
+        self.fixture.start()
+        self.client.close()
+        collection = NativeCollection(self.fixture.socket, "historical", profile, WORKER)
+        self.addCleanup(collection.close)
+        self.assertEqual(collection.get(ids=["far"], include=["documents", "metadatas", "embeddings"]), saved)
+        self.assertEqual(collection.query([[1, 0]], 1)["ids"], [["far"]])
+        self.client = Client(self.fixture.socket)
+        self.addCleanup(self.client.close)
+        space = self.client.open("historical")
+        handle, sock = space.describe(), self.fixture.socket
+        worker = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+        self.addCleanup(worker.close)
+        def recall(filt, selector, q=None, k=1):
+            return worker.call(E("recall", sock, handle, csp.Tensor.vector([1., 0.]) if q is None else q,
+                                 k, filt, S(selector)))
+        chunk = E("Not", E("Kind", "hash"))
+        self.assertEqual(recall(E("Exists", "breadcrumb"), "memory:nearest-cosine")[0][1][1], "far")
+        self.assertEqual(recall(S("All"), "memory:nearest-l2")[0][1][1], "a")
+        sentinel = row("hash_f", [0., 0.], (("type", "hash"), ("hash", "abc"), ("source", "f")))
+        self.assertEqual(worker.call(E("personal", sock, handle, sentinel))[2], S("ok"))
+        self.assertEqual(recall(S("All"), "memory:nearest-l2")[0][1][1], "hash_f")
+        hits = recall(chunk, "memory:nearest-l2", k=2)
+        self.assertEqual([hit[1][1] for hit in hits], ["a", "b"])
+        self.assertEqual([plain(hit[0]) for hit in hits], [4., 4.])
+        self.assertCountEqual(recall(S("All"), "group-test:ids", "arbitrary query"), ["far", "b", "a", "hash_f"])
+        self.assertEqual(recall(E("Kind", "hash"), "group-test:ids", "ignored"), ("hash_f",))
+        cosine = recall(chunk, "memory:nearest-cosine", k=3)
+        self.assertEqual([hit[1][1] for hit in cosine], ["far", "a", "b"])
+        self.assertTrue(math.isclose(plain(cosine[1][0]), 1 - 1 / math.sqrt(5),
+                                     rel_tol=1e-12, abs_tol=1e-12))
+        self.assertEqual(recall(chunk, "memory:nearest-l2", k=0), ())
+        self.assertEqual(recall(chunk, "memory:nearest-l2", k=-1)[0], S("MemoryFailure"))
+        self.assertEqual(recall(E("Kind", "absent"), "memory:nearest-cosine", csp.Tensor.vector([0., 0.]))[0],
+                         S("MemoryFailure"))
+        self.fixture.restart(crash=True)
+        self.assertEqual(recall(chunk, "memory:nearest-l2", k=2), hits)
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_interrupted_preparation_and_competing_publishers(self):
+        space = self.space()
+        handle, sock = space.describe(), self.fixture.socket
+        def new_worker():
+            worker = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+            self.addCleanup(worker.close)
+            return worker
+        first, second = new_worker(), new_worker()
+        directory = self.fixture.root
+        file = directory / "060.md"
+        release, held = directory / "release", directory / "held"
+        release.touch()
+        file.write_text("original")
+        desc = '{"embedding_output_dim":2}'
+        self.assertEqual(first.call(E("profile", sock, handle, "p", desc)), E("MemoryProfile", "p", desc))
+        def index(worker):
+            return worker.call(E("index-file", sock, handle, "p", str(directory), file.name))
+        self.assertEqual(index(first)[0], S("SpaceCommitted"))
+        old = first.call(E("read", sock, handle, "hash_060.md"))
+        def block():
+            release.unlink()
+            held.unlink(missing_ok=True)
+            file.write_text("new version")
+        def wait_held():
+            until = time.monotonic() + 5
+            while not held.exists():
+                if time.monotonic() >= until:
+                    self.fail("preparation never reached hold")
+                time.sleep(.005)
+        block()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(index, first)
+            try:
+                wait_held()
+                first.process.kill()
+            finally:
+                release.touch()
+            with self.assertRaises((WorkerUnavailable, BrokenPipeError)):
+                future.result(timeout=5)
+        self.client.close()
+        self.fixture.restart(crash=True)
+        self.assertEqual(second.call(E("read", sock, handle, "hash_060.md")), old)
+        rows = second.call(E("rows", sock, handle, "060.md_chunk_0"))
+        self.assertEqual(rows[-1][0][-1][0][5], "original")
+        block()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(index, first)
+            try:
+                wait_held()
+                winning = E("Memory", "winner", 2, "p", csp.Tensor.vector([0., 1.]), "winner", ())
+                self.assertEqual(second.call(E("publish", sock, handle, old, "winning-write", "p", 2,
+                                               "newer hash", (winning,)))[0], S("SpaceCommitted"))
+            finally:
+                release.touch()
+            self.assertEqual(future.result(timeout=5), E("SpaceRefused", S("stale-group-version")))
+        self.assertEqual(second.call(E("read", sock, handle, "hash_060.md"))[4:], (2, "newer hash", ("winner",)))
+        self.assertEqual(second.call(E("rows", sock, handle, "060.md_chunk_0"))[-1][0][-1], ())
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_collection_selectors_and_metadata_projection(self):
+        from memory_collection import plain
+        worker = Worker(WORKER, ROOT / "lib/petta/lib_memory_collection.metta", "memory:dispatch", language="petta")
+        self.addCleanup(worker.close)
+        vec = csp.Tensor.vector
+        def row(i, v, meta):
+            return E("Memory", i, 1, "p", vec(v), i, meta)
+        rows = (row("a", [1., 2.], (("type", "chunk"), ("label", "keep"))),
+                row("b", [10., 0.], (("type", "chunk"), ("label", "other"))))
+        self.assertEqual(worker.call(E("load", "p", 2, S("bogus"), ())), E("MemoryFailure", S("validation"), S("unsupported-domain")))
+        self.assertEqual(worker.call(E("index-fields", ("type",))), E("IndexFields", ("type",)))
+        self.assertEqual(worker.call(E("load", "p", 2, S("finite"), rows)), E("Loaded", 2))
+        keep = E("Eq", "label", "keep")
+        self.assertEqual(worker.call(E("MemoryQuery", "p", vec([1, 0]), 1, keep))[0][1][1], "a")
+        self.assertEqual(worker.call(E("records", ("a",)))[0], rows[0])
+        q = (vec([1, 0]), vec([10, 0]))
+        found = worker.call(E("MemoryRecallMany", "p", q, 1, E("Kind", "chunk"), S("memory:nearest-l2")))
+        self.assertEqual([(i, hits[0][1][1], plain(hits[0][0])) for i, hits in found], [(0, "a", 4.), (1, "b", 0.)])
+        def recall(profile, vector, filt):
+            return worker.call(E("MemoryRecall", profile, vector, 1, filt, S("memory:nearest-l2")))
+        self.assertEqual(recall("p", q[0], E("Not", S("unknown"))), E("MemoryFailure", S("query"), S("invalid-filter")))
+        self.assertEqual(recall("wrong", q[0], S("All")), E("MemoryFailure", S("query"), S("profile-mismatch")))
+        self.assertEqual(recall("p", vec([float("nan"), 0]), S("All"))[0], S("MemoryFailure"))
+        self.assertEqual(recall("p", vec([1]), S("All"))[0], S("MemoryFailure"))
 
     def transaction_worker(self):
         module = self.fixture.root / "transactions.metta"

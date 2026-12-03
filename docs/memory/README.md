@@ -340,3 +340,76 @@ revision-bound model, including stale-write refusal, deletion after recovery,
 view invalidation and shadow noninterference. Faithful native lookup, validation,
 durable I/O and numerical ranking remain implementation obligations. Runtime
 tests and mutation controls check those obligations separately.
+
+## Per-query recall in PeTTa
+
+Import `(library memory_groups)`. Given a socket and a named-space handle,
+`memory:ensure-profile` installs the supplied profile ID and JSON description
+on first use of an empty space. The description includes the positive integer
+`embedding_output_dim`. Reopening checks the original description.
+
+```metta
+(memory:recall-space $socket $space $query 5
+  (Or ((Kind "memory") (Kind "chunk"))) memory:nearest-l2 $rowLimit $leaseMs)
+```
+
+The two built-in selectors return ascending pairs
+`(distance (MemoryInfo id revision document metadata))`. Select
+`memory:nearest-l2` for the sum of squared coordinate differences or
+`memory:nearest-cosine` for one minus cosine similarity. Both use the raw f64
+vectors. Squared L2 admits a zero vector. Cosine requires nonzero finite norms.
+A failed eligible row fails the query. A normalized matrix alone cannot recover
+the lengths needed for raw-vector recall. The legacy packed cosine query and its
+scan tiers remain available for those matrices.
+
+`(Kind name)` uses the row's `"type"` metadata. Historical rows without that
+field match `(Kind "memory")`. Combine kind, `(Eq key value)` and
+`(Exists key)` with `Not`, `And` or `Or`. Choosing `All` includes bookkeeping
+rows stored as ordinary vector records. Filtering happens before ranking and
+before taking k. Both built-ins settle equal computed distances by lexicographic
+order of the IDs' canonical binary encodings. Tests compare reference and f64
+distances on their inputs at absolute or relative tolerance 1e-12. Tolerance
+does not merge nearby distances into a tie. More extreme inputs can overflow.
+
+A caller can pass its own MeTTa function in the selector position. It receives
+`(query k eligibleRows)` from one captured revision. Each row has the form
+`(Memory id revision profile vector document metadata)`. The function can use
+additional features, return a different result shape, or apply a different
+tie rule. The supplied query can be any value for that function. The snapshot
+row and lease allowances are explicit. Exceeding an allowance yields a refusal.
+This path materializes the rows and the built-in selectors sort the eligible
+results. It is an exact scan, with no index-speed claim.
+
+A resident collection worker accepts `(MemoryRecall profile query k filter selector)`
+and `MemoryRecallMany` with a list of queries. To admit zero vectors at ingestion,
+use `(load profile dimensions finite rows)` or the corresponding `insert` or
+`upsert` form. `(index-fields keys)` chooses which metadata fields the worker
+indexes. Other metadata remains readable and filters on it use the source rows.
+
+## Atomic group replacement
+
+`(memory:group-read socket space group)` returns a base containing the store
+identity, group, generation, metadata and owned IDs. Prepare replacement rows
+before publishing. Then call
+`(memory:group-replace socket space base key profile dimensions domain metadata rows)`.
+A single durable space transaction replaces the old rows and head and adds an
+operation receipt. An empty replacement clears the group's rows. Other groups
+and personal rows can coexist. Each group owns its row IDs exclusively. A
+collision, stale base or refused batch leaves the previous version readable.
+Use the group API for subsequent edits to owned rows.
+
+`memory:group-refresh` packages the read/prepare/publish sequence. Its final
+three arguments are caller-supplied functions. The reader receives the group
+and returns `(GroupInput bytes)`; the identity function receives those bytes;
+the preparer receives the group and the same bytes and returns
+`(GroupPrepared metadata rows)`. Include embedding or chunking configuration
+in the identity when a configuration change requires reindexing. A matching
+identity skips preparation. A failed preparation publishes nothing.
+
+A successful replacement returns `(SpaceCommitted (GroupVersion generation metadata ids))`.
+Retain the base, key and payload across an uncertain reply. Resubmitting the
+identical prepared command returns its durable result. Reusing the key for a
+changed payload is refused. A concurrent write can invalidate the observed
+space revision; retry the same prepared command after a definitive revision
+conflict. A changed group generation requires a new preparation decision.
+Replacements must fit one transaction under the service's configured limits.
