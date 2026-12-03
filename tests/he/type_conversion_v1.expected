@@ -16,3 +16,5 @@
 [first]
 [last]
 [3]
+[(R True), (R False)]
+[(R True), (R True), (R False), (R False)]

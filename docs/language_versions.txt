@@ -16,9 +16,14 @@ Unversioned language names retain their existing defaults.
                  In he and extended, a failed type match retries after
                  bounded, pure evaluation of the parts of both types that
                  have no variables. A part reduces only when evaluation has
-                 one valid result. Whether a call is well typed does not
-                 depend on where each argument stands: an argument whose
-                 parameter type is still open when it fails is checked
+                 one valid result. he-dtt evaluates a type with its
+                 variables held: a step may not decide anything about a
+                 held variable, so an equation applies only if it applies
+                 for every value of it, and (plus (S $n) Z) becomes
+                 (S (plus $n Z)) while (plus $n Z) stays. Whether a call is
+                 well typed, and how, does not depend on where each
+                 argument stands: a typing that a parameter rejects while a
+                 part of it conversion could reduce is still open is checked
                  again once the other arguments have bound it.
                  In every profile, function runs its body as minimal MeTTa,
                  as Rust HE does: a non-instruction body is data, and only a

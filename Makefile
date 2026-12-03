@@ -26686,7 +26686,8 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		equation_message:"an equation error shows the computed type" \
 		grounded_numbers:"grounded arithmetic as HE-fixed answers it" \
 		let_kind:"a let pattern fits a meta-typed value by its kind" \
-		argument_order:"either argument order types a call whose parameter waits on a later one"; do \
+		argument_order:"either argument order types a call whose parameter waits on a later one" \
+		symbolic_conversion:"a type with variables converts by the steps that hold for every value of them"; do \
 		fixture=tests/profile_he_dtt_$${case%%:*}; name=$${case#*:}; \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-dtt --lang he "$$fixture.metta" 2>&1); \
 		if [ "$$result" = "$$(cat "$$fixture.expected")" ]; then \

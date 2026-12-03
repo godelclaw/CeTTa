@@ -858,23 +858,351 @@ static bool dtt_is_held_symbol(const Atom *atom) {
         memcmp(atom_symbol_bytes(atom), "held:", 5u) == 0;
 }
 
-/* A closed part has no variables, held or not, so its value does not depend
- * on what they become. */
-static bool dtt_is_closed(Atom *atom) {
-    if (!atom || atom_has_vars(atom)) return false;
-    if (atom->kind == ATOM_SYMBOL) return !dtt_is_held_symbol(atom);
-    if (atom->kind != ATOM_EXPR) return true;
+/* ── Conversion with unknowns ──────────────────────────────────────────── */
+
+/* A type is converted with its variables held: each stands for one unknown
+ * atom, and no step may decide anything about it. An equation applies only
+ * if it applies for every value of the unknowns and no other equation
+ * applies for some of them; a comparison runs only if it has one answer for
+ * every value; `if` runs only on a known condition. A computation that would
+ * decide something becomes an unknown itself, which each of its occurrences
+ * stands for separately, since it may have several values; the steps around
+ * it go on. Parts without unknowns are evaluated as anywhere else, and an
+ * argument HE does not evaluate (an `Atom` parameter, or a meta-type its
+ * kind meets) is left as written. */
+typedef struct {
+    Dtt *d;
+    DttAtoms stuck_symbols, stuck;
+    uint32_t fuel, values, depth;
+    bool failed;
+} DttConversion;
+
+#define DTT_CONVERSION_STEPS 100000u
+/* How deeply arguments may nest while they are brought to normal form. */
+#define DTT_CONVERSION_DEPTH 2048u
+
+static bool dtt_conv_holds_unknown(Atom *atom) {
+    if (!atom) return false;
+    if (atom->kind == ATOM_SYMBOL) return dtt_is_held_symbol(atom);
+    if (atom->kind != ATOM_EXPR) return false;
     for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
-        if (!dtt_is_closed(atom->expr.elems[i])) return false;
-    return true;
+        if (dtt_conv_holds_unknown(atom->expr.elems[i])) return true;
+    return false;
+}
+
+static bool dtt_conv_is_stuck(DttConversion *c, Atom *atom) {
+    for (uint32_t i = 0u; i < c->stuck_symbols.len; i++)
+        if (atom_eq(c->stuck_symbols.items[i], atom)) return true;
+    return false;
+}
+
+/* The unknown that stands for `computation`. */
+static Atom *dtt_conv_unknown(DttConversion *c, Atom *computation) {
+    for (uint32_t i = 0u; i < c->stuck.len; i++)
+        if (atom_eq(c->stuck.items[i], computation))
+            return c->stuck_symbols.items[i];
+    char name[48];
+    snprintf(name, sizeof name, "held:stuck:%u:%u", g_dtt_scope, c->stuck.len);
+    Atom *symbol = atom_symbol(c->d->arena, name);
+    if (!symbol || !dtt_atoms_push(&c->stuck_symbols, symbol) ||
+        !dtt_atoms_push(&c->stuck, computation)) {
+        c->failed = true;
+        return computation;
+    }
+    return symbol;
+}
+
+/* The atom with each stuck computation written out again. */
+static Atom *dtt_conv_written(DttConversion *c, Atom *atom) {
+    for (uint32_t i = c->stuck.len; i-- > 0u;)
+        atom = dtt_replace_symbols(c->d->arena, atom, &c->stuck_symbols.items[i],
+                                   &c->stuck.items[i], 1u);
+    return atom;
+}
+
+/* The atom for every value of its unknowns, each of them a variable, or for
+ * one value of them, whatever it is, with each occurrence of a stuck
+ * computation a symbol of its own. */
+static Atom *dtt_conv_instance(DttConversion *c, Atom *atom, bool every_value,
+                               DttAtoms *held, DttAtoms *vars) {
+    Arena *a = c->d->arena;
+    if (!atom) return atom;
+    if (atom->kind == ATOM_EXPR) {
+        Atom **elems = NULL;
+        for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
+            Atom *part = atom->expr.elems[i];
+            Atom *next = dtt_conv_instance(c, part, every_value, held, vars);
+            if (next != part && !elems) {
+                elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
+                if (!elems) return atom;
+                memcpy(elems, atom->expr.elems, sizeof(Atom *) * i);
+            }
+            if (elems) elems[i] = next;
+        }
+        return elems ? atom_expr(a, elems, atom->expr.len) : atom;
+    }
+    if (!dtt_is_held_symbol(atom)) return atom;
+    if (dtt_conv_is_stuck(c, atom)) {
+        if (every_value) return atom_var_with_id(a, "unknown", fresh_var_id());
+        char name[48];
+        snprintf(name, sizeof name, "held:value:%u:%u", g_dtt_scope, c->values++);
+        return atom_symbol(a, name);
+    }
+    if (!every_value) return atom;
+    for (uint32_t i = 0u; i < held->len; i++)
+        if (atom_eq(held->items[i], atom)) return vars->items[i];
+    Atom *var = atom_var_with_id(a, "unknown", fresh_var_id());
+    if (!dtt_atoms_push(held, atom) || !dtt_atoms_push(vars, var))
+        c->failed = true;
+    return var;
+}
+
+static Atom *dtt_conv_opened(DttConversion *c, Atom *atom) {
+    DttAtoms held = {0}, vars = {0};
+    Atom *opened = dtt_conv_instance(c, atom, true, &held, &vars);
+    dtt_atoms_free(&held);
+    dtt_atoms_free(&vars);
+    return opened;
+}
+
+static Atom *dtt_conv_frozen(DttConversion *c, Atom *atom) {
+    return dtt_conv_instance(c, atom, false, NULL, NULL);
+}
+
+static CettaCount dtt_conv_applying(DttConversion *c, Atom *atom) {
+    QueryResults qr;
+    query_results_init(&qr);
+    query_equations(c->d->space, atom, c->d->arena, &qr);
+    CettaCount count = qr.len;
+    query_results_free(&qr);
+    return count;
+}
+
+/* Whether a comparison of `left` and `right` has one answer for every
+ * value of their unknowns: they are written alike, and a computation gives
+ * one value each time, or they differ for every value of them, each stuck
+ * computation standing for any atom. */
+static bool dtt_conv_comparison_decided(DttConversion *c, Atom *left,
+                                        Atom *right, bool *equal) {
+    Arena *a = c->d->arena;
+    if (atom_eq(dtt_conv_written(c, left), dtt_conv_written(c, right))) {
+        *equal = true;
+        return true;
+    }
+    Atom *pair[] = {left, right};
+    Atom *opened = dtt_conv_opened(c, atom_expr(a, pair, 2u));
+    Bindings b;
+    bindings_init(&b);
+    bool unify = match_atoms(opened->expr.elems[0], opened->expr.elems[1], &b, a);
+    bindings_free(&b);
+    *equal = false;
+    return !unify;
+}
+
+static bool dtt_conv_is_native(Atom *head) {
+    if (!head || head->kind != ATOM_SYMBOL) return false;
+    if (atom_is_symbol_named(head, "->") || atom_is_symbol_named(head, ":") ||
+        atom_is_symbol_named(head, ":<"))
+        return false;
+    SymbolId id = atom_symbol_current_id(head);
+    uint32_t flags = symbol_flags(g_symbols, id);
+    return is_grounded_op(id) ||
+        ((flags & CETTA_SYMBOL_FLAG_BUILTIN) &&
+         !(flags & CETTA_SYMBOL_FLAG_BUILTIN_CONSTRUCTOR));
+}
+
+static bool dtt_conv_is_value_native(Atom *head) {
+    static const char *const values[] = {
+        "==", "+", "-", "*", "/", "%", "<", ">", "<=", ">=",
+        "and", "or", "xor", "not",
+    };
+    for (size_t i = 0u; i < sizeof values / sizeof values[0]; i++)
+        if (atom_is_symbol_named(head, values[i])) return true;
+    return false;
+}
+
+/* Whether HE passes argument `index` of an application of `head` as
+ * written: one of the head's function types asks for `Atom` there, or for a
+ * meta-type the argument's kind meets. */
+static bool dtt_conv_as_written(DttConversion *c, Atom *head, Atom *arg,
+                                uint32_t index, uint32_t arity) {
+    DttTypings types = {0};
+    dtt_atom_types(c->d, head, &types, false);
+    bool written = false;
+    for (uint32_t i = 0u; i < types.len && !written; i++) {
+        Atom *type = types.items[i].type;
+        if (!dtt_is_func(type) || type->expr.len != arity + 2u) continue;
+        Atom *param = type->expr.elems[index + 1u];
+        if (param->kind == ATOM_EXPR && param->expr.len == 3u &&
+            atom_is_symbol_named(param->expr.elems[0], ":"))
+            param = param->expr.elems[2];
+        written = dtt_is_meta_type(param) && dtt_check_meta_type(c->d->arena, arg, param);
+    }
+    dtt_typings_free(&types);
+    return written;
+}
+
+static Atom *dtt_conv_normal(DttConversion *c, Atom *atom);
+
+/* The application with each argument HE evaluates in normal form. */
+static Atom *dtt_conv_arguments(DttConversion *c, Atom *atom) {
+    Arena *a = c->d->arena;
+    Atom *head = atom->expr.elems[0];
+    uint32_t arity = (uint32_t)atom->expr.len - 1u;
+    Atom **elems = NULL;
+    for (CettaExprIndex i = 0u; i < atom->expr.len && !c->failed; i++) {
+        Atom *part = atom->expr.elems[i];
+        Atom *next = part;
+        if (part->kind == ATOM_EXPR &&
+            (i == 0u || !dtt_conv_as_written(c, head, part, (uint32_t)i - 1u, arity)))
+            next = dtt_conv_normal(c, part);
+        if (next != part && !elems) {
+            elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
+            if (!elems) { c->failed = true; return atom; }
+            memcpy(elems, atom->expr.elems, sizeof(Atom *) * i);
+        }
+        if (elems) elems[i] = next;
+    }
+    return elems ? atom_expr(a, elems, atom->expr.len) : atom;
+}
+
+/* A built-in operation on atoms with unknowns: its result, or NULL with
+ * `*next` the atom its evaluation goes on with. */
+static Atom *dtt_conv_native(DttConversion *c, Atom *atom, Atom **next) {
+    Arena *a = c->d->arena;
+    Atom *head = atom->expr.elems[0];
+    *next = NULL;
+    if (atom_is_symbol_named(head, "if-equal") && atom->expr.len == 5u) {
+        bool equal = false;
+        if (!dtt_conv_comparison_decided(c, atom->expr.elems[1], atom->expr.elems[2], &equal))
+            return dtt_conv_unknown(c, atom);
+        *next = atom->expr.elems[equal ? 3u : 4u];
+        return NULL;
+    }
+    if (atom_is_symbol_named(head, "if") && atom->expr.len == 4u) {
+        Atom *condition = dtt_conv_normal(c, atom->expr.elems[1]);
+        if (c->failed) return atom;
+        if (atom_eq(condition, atom_true(a)) || atom_eq(condition, atom_bool(a, true))) {
+            *next = atom->expr.elems[2];
+            return NULL;
+        }
+        if (atom_eq(condition, atom_false(a)) || atom_eq(condition, atom_bool(a, false))) {
+            *next = atom->expr.elems[3];
+            return NULL;
+        }
+        Atom *elems[] = {head, condition, atom->expr.elems[2], atom->expr.elems[3]};
+        return dtt_conv_unknown(c, atom_expr(a, elems, 4u));
+    }
+    if (!dtt_conv_is_value_native(head))
+        return dtt_conv_unknown(c, atom);
+    Atom *applied = dtt_conv_arguments(c, atom);
+    if (c->failed) return atom;
+    bool equal = false;
+    if (dtt_conv_holds_unknown(applied) &&
+        !(atom_is_symbol_named(head, "==") && applied->expr.len == 3u &&
+          dtt_conv_comparison_decided(c, applied->expr.elems[1], applied->expr.elems[2], &equal)))
+        return dtt_conv_unknown(c, applied);
+    if (dtt_conv_holds_unknown(applied)) {
+        /* The answer HE's == gives two atoms that are, or are not, equal. */
+        Atom *same[] = {head, atom_true(a), equal ? atom_true(a) : atom_false(a)};
+        applied = atom_expr(a, same, 3u);
+    }
+    *next = applied;
+    return NULL;
+}
+
+/* One step of a computation with unknowns: its normal form, or NULL with
+ * `*next` the atom its evaluation goes on with. */
+static Atom *dtt_conv_step(DttConversion *c, Atom *atom, Atom **next) {
+    *next = NULL;
+    if (!dtt_conv_holds_unknown(atom)) {
+        Atom *normal = NULL;
+        if (space_session_type_normal_form &&
+            space_session_type_normal_form(c->d->space, c->d->arena, atom, &normal) && normal)
+            return normal;
+        c->failed = true;
+        return atom;
+    }
+    Atom *head = atom->expr.elems[0];
+    if (dtt_conv_is_native(head)) return dtt_conv_native(c, atom, next);
+    Atom *applied = dtt_conv_arguments(c, atom);
+    if (c->failed) return atom;
+    if (!dtt_conv_holds_unknown(applied) || !dtt_is_reducible(applied)) {
+        *next = applied;
+        return NULL;
+    }
+    if (dtt_is_held_symbol(applied->expr.elems[0]))
+        return dtt_conv_unknown(c, applied);
+    CettaCount each = dtt_conv_applying(c, dtt_conv_frozen(c, applied));
+    if (dtt_conv_applying(c, dtt_conv_opened(c, applied)) > each)
+        return dtt_conv_unknown(c, applied);
+    if (each == 0u) return applied;
+    QueryResults qr;
+    query_results_init(&qr);
+    query_equations(c->d->space, applied, c->d->arena, &qr);
+    Atom *body = qr.len == 1u
+        ? bindings_apply_if_vars(&qr.items[0].bindings, c->d->arena, qr.items[0].result)
+        : NULL;
+    query_results_free(&qr);
+    if (!body) {
+        /* Several equations apply: the type has no one normal form. */
+        c->failed = true;
+        return atom;
+    }
+    *next = body;
+    return NULL;
+}
+
+static Atom *dtt_conv_normal(DttConversion *c, Atom *atom) {
+    if (c->depth >= DTT_CONVERSION_DEPTH) c->failed = true;
+    if (c->failed) return atom;
+    c->depth++;
+    Atom *result = atom;
+    while (!c->failed && dtt_is_reducible(result)) {
+        if (c->fuel == 0u) {
+            c->failed = true;
+            break;
+        }
+        c->fuel--;
+        Atom *next = NULL;
+        Atom *normal = dtt_conv_step(c, result, &next);
+        if (!next) {
+            result = normal;
+            break;
+        }
+        result = next;
+    }
+    c->depth--;
+    return result;
+}
+
+/* The normal form of a type with its variables held, or NULL when its
+ * evaluation stops, has several or no results, only errors, or exceeds the
+ * step budget. */
+static Atom *dtt_conv_whole(Dtt *d, Atom *type) {
+    /* he and extended evaluate only the parts of a type without variables;
+     * the steps that hold for every value of them are he-dtt's. */
+    if (!space_he_dtt_active() &&
+        (atom_has_vars(type) || dtt_conv_holds_unknown(type)))
+        return NULL;
+    DttHeld held;
+    dtt_held_all(d->arena, &held, type);
+    DttConversion c = {.d = d, .fuel = DTT_CONVERSION_STEPS};
+    Atom *normal = dtt_conv_normal(&c, dtt_hold(d->arena, &held, type));
+    if (!c.failed && normal && !atom_is_empty(normal) && !atom_is_error(normal))
+        normal = dtt_release(d->arena, &held, dtt_conv_written(&c, normal));
+    else
+        normal = NULL;
+    dtt_atoms_free(&c.stuck_symbols);
+    dtt_atoms_free(&c.stuck);
+    dtt_held_free(&held);
+    return normal;
 }
 
 static Atom *dtt_reduce_parts(Dtt *d, Atom *type) {
     if (!dtt_is_reducible(type)) return type;
-    Atom *normal = NULL;
-    if (dtt_is_closed(type) &&
-        space_session_type_normal_form(d->space, d->arena, type, &normal) && normal)
-        return normal;
+    Atom *normal = dtt_conv_whole(d, type);
+    if (normal) return normal;
     Atom **elems = NULL;
     for (CettaExprIndex i = 0u; i < type->expr.len; i++) {
         Atom *part = type->expr.elems[i];
@@ -889,13 +1217,14 @@ static Atom *dtt_reduce_parts(Dtt *d, Atom *type) {
     return elems ? atom_expr(d->arena, elems, type->expr.len) : type;
 }
 
-/* The normal form of a type: each largest closed part of it is replaced by
- * its result when evaluated in the space. A part with variables is left as
- * written, because its value depends on what the variables become: with
- * (= (F $x) (if (== $x True) Nat Bool)), (F $b) is not Bool, since (F True)
- * is Nat. Only a deterministic evaluation gives a result: a part whose
- * evaluation has no result, several results, only errors or exceeds the step
- * budget is left as written, and its own parts are reduced in the same way. */
+/* The normal form of a type: its result when evaluated with its variables
+ * held, as above. With (= (plus Z $m) $m) and
+ * (= (plus (S $k) $m) (S (plus $k $m))), (plus (S $n) Z) becomes
+ * (S (plus $n Z)) and (plus Z $m) becomes $m, while (plus $n Z) stays; with
+ * (= (F $x) (if (== $x True) Nat Bool)), (F $b) becomes neither Nat nor Bool.
+ * A type whose evaluation stops, has no result, several results or only
+ * errors, or exceeds the step budget is left as written, and its own parts
+ * are brought to normal form in the same way. */
 static Atom *dtt_type_normal_form(Dtt *d, Atom *type) {
     if (!dtt_is_reducible(type) || g_dtt_converting ||
         !space_session_type_normal_form)
@@ -1174,6 +1503,8 @@ typedef struct {
     uint32_t count;
     const DttAtoms *typed;
     DttTypings *out;
+    /* The places where a parameter open by conversion rejected a typing. */
+    uint64_t open;
 } DttCheck;
 
 static bool dtt_same_tuple_heads(Atom *left, Atom *right) {
@@ -1301,8 +1632,12 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
         const DttTyping *typ = &actual->items[i];
         if (!dtt_valid(typ)) continue;
         Bindings m;
-        if (!dtt_match_types_conv(d, typ->type, expected, &bound, &m))
+        if (!dtt_match_types_conv(d, typ->type, expected, &bound, &m)) {
+            if (index < 64u && !(c->open & ((uint64_t)1u << index)) &&
+                space_he_open_by_conversion(d->space, a, dtt_apply(a, &bound, expected)))
+                c->open |= (uint64_t)1u << index;
             continue;
+        }
         Bindings merged;
         bool ok = dtt_merge(d, &m, &typ->vars, &merged);
         bindings_free(&m);
@@ -1337,48 +1672,21 @@ static void dtt_typings_move(DttTypings *to, const DttTypings *from) {
     }
 }
 
-/* The argument positions whose rejection names a parameter type that still
- * has variables, as a mask: such a parameter may be met once later
- * arguments bind them. */
-static uint64_t dtt_open_rejections(const DttTypings *typings) {
-    uint64_t open = 0u;
-    for (uint32_t i = 0u; i < typings->len; i++) {
-        Atom *error = typings->items[i].error;
-        if (typings->items[i].kind != DTT_ERROR || !error ||
-            error->kind != ATOM_EXPR || error->expr.len != 3u)
-            continue;
-        Atom *reason = error->expr.elems[2];
-        if (reason->kind != ATOM_EXPR || reason->expr.len != 4u ||
-            !atom_is_symbol_named(reason->expr.elems[0], "BadArgType"))
-            continue;
-        Atom *index = reason->expr.elems[1];
-        if (index->kind != ATOM_GROUNDED || index->ground.gkind != GV_INT ||
-            index->ground.ival < 1 || index->ground.ival > 64)
-            continue;
-        if (atom_has_vars(reason->expr.elems[2]))
-            open |= (uint64_t)1u << (index->ground.ival - 1);
-    }
-    return open;
-}
-
-/* Whether a call is well typed does not depend on where each argument
- * stands: a call rejected because some parameter types were still open is
- * checked again with those arguments after the others, until it applies or
- * no argument moves. A moved argument stays after the binders its type
- * names, which scope to the right. The valid typings of the attempt that
- * applies go to the check's output. */
-static bool dtt_check_reordered(DttCheck *c, const Bindings *b, Atom *heads,
-                                uint64_t open) {
+/* Whether a call is well typed, and how, does not depend on where each
+ * argument stands: when a parameter open by conversion rejected a typing,
+ * the call is checked again with those arguments after the others, until
+ * nothing moves. The valid typings of those orders go to `into`. */
+static void dtt_check_reordered(DttCheck *c, const Bindings *b, Atom *heads,
+                                uint64_t open, DttTypings *into) {
     uint32_t n = c->count;
-    if (n < 2u || n > 64u) return false;
+    if (n < 2u || n > 64u) return;
     uint32_t order[64], next[64];
     for (uint32_t k = 0u; k < n; k++) order[k] = k;
     Atom **args = arena_alloc(c->d->arena, sizeof(Atom *) * n);
     Atom **expected = arena_alloc(c->d->arena, sizeof(Atom *) * n);
     DttTypings *actual = cetta_malloc(sizeof(DttTypings) * n);
-    if (!args || !expected || !actual) { free(actual); return false; }
-    bool applied = false;
-    for (uint32_t round = 0u; round < n && open && !applied; round++) {
+    if (!args || !expected || !actual) { free(actual); return; }
+    for (uint32_t round = 0u; round < n && open; round++) {
         uint32_t m = 0u;
         for (uint32_t k = 0u; k < n; k++)
             if (!(open & ((uint64_t)1u << k))) next[m++] = order[k];
@@ -1398,20 +1706,19 @@ static bool dtt_check_reordered(DttCheck *c, const Bindings *b, Atom *heads,
         p.expected = expected;
         p.actual = actual;
         p.out = &found;
+        p.open = 0u;
         dtt_check_args(&p, 0u, b, heads);
         for (uint32_t i = 0u; i < found.len; i++) {
             const DttTyping *t = &found.items[i];
-            if (!dtt_valid(t)) continue;
-            applied = true;
-            dtt_typings_push_context(c->out, t->type, t->kind, t->error,
-                                     &t->vars, t->tuple_heads);
+            if (dtt_valid(t))
+                dtt_typings_push_context(into, t->type, t->kind, t->error,
+                                         &t->vars, t->tuple_heads);
         }
-        open = dtt_open_rejections(&found);
+        open = p.open;
         dtt_typings_free(&found);
         memcpy(order, next, sizeof(uint32_t) * n);
     }
     free(actual);
-    return applied;
 }
 
 static void dtt_check_arg_types(Dtt *d, Atom *atom, Atom *fn_type,
@@ -1432,13 +1739,29 @@ static void dtt_check_arg_types(Dtt *d, Atom *atom, Atom *fn_type,
                   .expected = expected, .count = nargs, .typed = typed,
                   .out = &found};
     dtt_check_args(&c, 0u, b, heads);
-    bool decided = false;
-    for (uint32_t i = 0u; i < found.len && !decided; i++)
-        decided = dtt_valid(&found.items[i]) || dtt_is_search_limit(&found.items[i]);
-    c.out = out;
-    uint64_t open = decided ? 0u : dtt_open_rejections(&found);
-    if (!(open && dtt_check_reordered(&c, b, heads, open)))
+    bool applied = false, limited = false;
+    for (uint32_t i = 0u; i < found.len; i++) {
+        applied |= dtt_valid(&found.items[i]);
+        limited |= dtt_is_search_limit(&found.items[i]);
+    }
+    DttTypings reordered = {0};
+    if (c.open && !limited)
+        dtt_check_reordered(&c, b, heads, c.open, &reordered);
+    /* When some order applies, the written order's errors no longer count,
+     * and a typing found twice is kept once. */
+    uint32_t start = out->len;
+    if (applied || reordered.len == 0u)
         dtt_typings_move(out, &found);
+    for (uint32_t i = 0u; i < reordered.len; i++) {
+        const DttTyping *t = &reordered.items[i];
+        bool known = false;
+        for (uint32_t j = start; j < out->len && !known; j++)
+            known = dtt_valid(&out->items[j]) && atom_alpha_eq(out->items[j].type, t->type);
+        if (!known)
+            dtt_typings_push_context(out, t->type, t->kind, t->error, &t->vars,
+                                     t->tuple_heads);
+    }
+    dtt_typings_free(&reordered);
     dtt_typings_free(&found);
 }
 

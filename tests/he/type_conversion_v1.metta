@@ -54,3 +54,17 @@
 !(f-first zero tagT)
 !(f-last tagT zero)
 !(+ 1 2)
+; A typing that a parameter rejects only while it is open still counts once
+; a later argument binds it, also when another typing fits at once: both
+; orders give (R True) and (R False).
+(: R (-> Bool Type))
+(= (Fo True) Nat)
+(= (Fo False) Nat)
+(: value (Fo True))
+(: value Nat)
+(: tag (Tag True))
+(: tag (Tag False))
+(: o-first (-> (Fo $b) (Tag $b) (R $b)))
+(: o-last (-> (Tag $b) (Fo $b) (R $b)))
+!(get-type (o-first value tag))
+!(get-type (o-last tag value))
