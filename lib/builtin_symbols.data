@@ -802,6 +802,8 @@
             (Row lib_tensor_save_safetensors "__cetta_lib_tensor_save_safetensors" false false false false false false false)
             ; User-level error raising (control effect, not pure).
             (Row raise_op "raise" false false false true false false false)
+            ; In-place row replacement for insertion-ordered dict:set!.
+            (Row lib_space_replace_first "__cetta_lib_space_replace_first" false false false true false false false)
         ))
     ; These operations project or transport existing values. Their result
     ; does not establish a new data origin for any selected component.

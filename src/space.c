@@ -15789,6 +15789,92 @@ static bool space_remove_atom_id_rows(Space *s, AtomId atom_id) {
     return false;
 }
 
+bool space_replace_first_atom_in_place(Space *s, Atom *old_atom, Atom *new_atom) {
+    if (!space_proof_prepare_storage(space_mutation_target(s)))
+        return false;
+    space_settle_marks(s);
+    s = space_mutation_target(s);
+    if (!s || !old_atom || !new_atom ||
+        s->match_backend.kind == SPACE_ENGINE_SOURCE ||
+        space_has_overlay_base(s) ||
+        s->kind == SPACE_KIND_SET ||
+        !space_tracks_atom_ids(s))
+        return false;
+    space_dense_settle_for_pattern(s, old_atom);
+    if (!space_match_backend_materialize_native_storage(s, NULL))
+        return false;
+    if (space_is_queue(s))
+        space_linearize(s);
+
+    AtomId old_id = term_universe_lookup_atom_id(s->native.universe, old_atom);
+    if (old_id != CETTA_ATOM_ID_NONE && space_atom_id_imported_only(s, old_id))
+        return false;
+
+    CettaIndex found_idx = s->native.len;
+    if (old_id != CETTA_ATOM_ID_NONE) {
+        CettaIndex start = s->imported_len;
+        bool before = false, found = false;
+        CettaIndex first = 0u;
+        if (!space_is_ordered(s))
+            (void)ensure_exact_index(s);
+        if (!space_is_ordered(s) &&
+            space_exact_rows(s, old_id, s->imported_len, &before, &found, &first)) {
+            if (!found)
+                return false;
+            start = first;
+        }
+        for (CettaIndex i = start; i < s->native.len; i++) {
+            if (space_get_atom_id_at64(s, i) == old_id) {
+                found_idx = i;
+                break;
+            }
+        }
+    } else {
+        for (CettaIndex i = s->imported_len; i < s->native.len; i++) {
+            Atom *candidate = space_get_at64(s, i);
+            if (candidate && atom_eq(candidate, old_atom)) {
+                found_idx = i;
+                old_id = space_get_atom_id_at64(s, i);
+                break;
+            }
+        }
+    }
+    if (found_idx >= s->native.len || old_id == CETTA_ATOM_ID_NONE)
+        return false;
+
+    SPACE_STORE_SCOPE();
+    AtomId new_id = term_universe_store_atom_id(s->native.universe, NULL, new_atom);
+    if (new_id == CETTA_ATOM_ID_NONE)
+        return false;
+    if (new_id == old_id)
+        return true;
+    if (!space_sync_atom_id_storage_width(s))
+        return false;
+
+    space_dense_note_row(s, new_id);
+    SpaceMutationEquationProjection projection =
+        (SpaceMutationEquationProjection)(
+            space_local_removal_equation_projection(s, found_idx) |
+            space_atom_equation_projection(s, new_id, new_atom));
+    space_pinned_occurrences_detach(s);
+    space_hold_row(s, new_id);
+    (void)space_atom_id_storage_store_at(
+        s->native.atom_ids, s->native.atom_id_width_bits, found_idx, new_id);
+    space_release_row(s, old_id);
+    bool exact_current = !s->native.exact_idx_dirty;
+    space_mark_derived_state_dirty(s);
+    if (exact_current) {
+        bool kept = exact_index_forget_row(s, old_id, found_idx) &&
+            exact_index_note_row(s, new_id, found_idx);
+        s->native.exact_idx_dirty = !kept;
+        if (!kept)
+            exact_index_give_up(s);
+    }
+    space_match_backend_note_remove(s);
+    space_publish_mutation(s, projection, SPACE_MUTATION_PREFIX_REWRITTEN);
+    return true;
+}
+
 bool space_remove_atom_ids_batch(Space *s, const AtomId *atom_ids,
                                  CettaCount atom_count,
                                  CettaCount *out_removed) {

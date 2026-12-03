@@ -18,9 +18,9 @@
     {
       "source": "dict.metta",
       "output": "dict.metta",
-      "source_sha256": "acd9c1e422a7ef858ffb0b456d578fd4610887595c11d73fab57a7947c4d4280",
-      "output_sha256": "6e5f2dc63b1e7dceeafdd47e34208a8020667780ba809d56089be962c62c6085",
-      "edits": 11,
+      "source_sha256": "9343c2099dcca38c7a0247a30b694fd385691b5171eebbbe451005bf94e2e09f",
+      "output_sha256": "6e7c4e1ebf3e5293403bc5b9960a648d610bf2638b83181990858a99ef9ec23d",
+      "edits": 14,
       "code_diagnostics": 0
     },
     {
@@ -209,7 +209,7 @@
     {
       "source": "langdef.metta",
       "output": "langdef.metta",
-      "source_sha256": "59969bcdf43c7a599d3c9705d7721df326f74399cd455117d755b4bcdc1f17eb",
+      "source_sha256": "8debeb8f1436408bc5dc2e651b7c937c8c42f97cad79d62b1cb8b7fee03f97d9",
       "output_sha256": "b7322255bad9480f7c827b4900d585442358937468e08c10cbf4c89843a61a81",
       "authored": true
     },

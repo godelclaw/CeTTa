@@ -2958,6 +2958,24 @@ static Atom *grounded_space_revision(Arena *a, Atom *head,
     return atom_int(a, (int64_t)revision);
 }
 
+static Atom *grounded_space_replace_first(Arena *a, Atom *head,
+                                          Atom **args, uint32_t nargs) {
+    if (nargs != 3u)
+        return grounded_incorrect_arity(a, head, args, nargs);
+    Atom *space_arg = atom_prime_held_payload(args[0]);
+    if (!(space_arg && space_arg->kind == ATOM_GROUNDED &&
+          space_arg->ground.gkind == GV_SPACE))
+        return grounded_bad_arg_type(a, head, args, nargs, 1,
+                                     atom_symbol(a, "SpaceType"), args[0]);
+    Atom *old_atom = atom_prime_held_payload(args[1]);
+    Atom *new_atom = atom_prime_held_payload(args[2]);
+    bool replaced = space_replace_first_atom_in_place(
+        (Space *)space_arg->ground.ptr, old_atom, new_atom);
+    return grounded_current_language_is_petta()
+        ? petta_semantics_boolean_value(a, replaced)
+        : atom_bool(a, replaced);
+}
+
 static Atom *grounded_foldl_in_space(Arena *a, Atom *head, Atom **args, uint32_t nargs) {
     CETTA_FRAME_IDENTITY_SCOPE(frame_identity_scope);
     if (nargs != 6)
@@ -4030,6 +4048,9 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
 
     if (head_id == g_builtin_syms.minimal_space_revision)
         return grounded_space_revision(a, head, args, nargs);
+
+    if (head_id == g_builtin_syms.lib_space_replace_first)
+        return grounded_space_replace_first(a, head, args, nargs);
 
     if (head_id == g_builtin_syms.minimal_foldl_atom ||
         head_id == g_builtin_syms.foldl_atom_in_space)

@@ -27152,6 +27152,11 @@ SUITE_CORRECTNESS_GATES += test-raise-v1
 test-raise-v1: $(BIN) tests/support/check_raise_v1.py
 	@python3 tests/support/check_raise_v1.py ./$(BIN)
 
+.PHONY: test-dict-set-v1
+SUITE_CORRECTNESS_GATES += test-dict-set-v1
+test-dict-set-v1: $(BIN) tests/support/check_dict_set_v1.py lib/dict.metta lib/prime/dict.metta
+	@python3 tests/support/check_dict_set_v1.py ./$(BIN)
+
 .PHONY: test-lib-math-binary64-roundtrip
 test-lib-math-binary64-roundtrip: $(BIN)
 	@set -e; \

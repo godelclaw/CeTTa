@@ -885,6 +885,9 @@ typedef enum {
 SpaceAdditiveCopyResult space_heap_additive_copy(
     TermUniverse *destination_universe, Space *left, Space *right, Space **out);
 void space_replace_contents(Space *dst, Space *src);
+/* Replace the first local occurrence matching `old_atom` with `new_atom` in
+ * place, preserving row order.  Returns false when absent or unsupported. */
+bool space_replace_first_atom_in_place(Space *s, Atom *old_atom, Atom *new_atom);
 /* Notified after a space takes over the contents of a space with another
  * lifetime identity, so that records keyed by the source's identity follow
  * its contents.  There is one subscriber. */
