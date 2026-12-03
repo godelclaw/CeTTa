@@ -434,3 +434,13 @@ changed payload is refused. A concurrent write can invalidate the observed
 space revision; retry the same prepared command after a definitive revision
 conflict. A changed group generation requires a new preparation decision.
 Replacements must fit one transaction under the service's configured limits.
+
+The staged asymptotic gate `test-recall-screen-growth` checks counters and
+answers at increasing row counts. It also checks a caller scorer with one
+score per eligible row and an independent count of tie comparisons.
+The resulting `recall-scan-<build-tag>` benchmark accepts row count, width
+and query count. Supply `historical` for clustered unit vectors and a paired
+incumbent cosine screen, or two little-endian f64 files containing raw rows
+and queries. Each timed query is checked against exhaustive scoring, including
+the order of equal-distance IDs. The paired incumbent time covers candidate
+selection; the candidate time includes exact reranking.

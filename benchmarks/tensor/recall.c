@@ -132,7 +132,19 @@ int main(int argc,char **argv) {
     double start=now();
     CettaRecallIndex *ix=cetta_recall_create(n,d); check(ix!=NULL,"create");
     for (size_t i=0;i<n;i++) check(cetta_recall_append(ix,wide+i*d),"append");
-    printf("{\"build_seconds\":%.6f,\"rows\":%zu,\"dimensions\":%zu}\n",now()-start,n,d);
+    double build_seconds=now()-start;
+    /* Exercise the candidate by itself before allocating a paired incumbent.
+     * This high-water includes the query workspace and excludes its peer. */
+    for (unsigned m=0;m<2;m++) {
+        CettaRecallHit warm[5]; size_t count,bad; CettaRecallStats stats;
+        CettaRecallView view={.tie=reverse_tie};
+        check(!cetta_recall_nearest(ix,view,m ? RECALL_SQUARED_L2 : RECALL_COSINE,q,k,false,
+                                    warm,&count,&bad,&stats),"candidate warmup");
+    }
+    struct rusage candidate;
+    check(!getrusage(RUSAGE_SELF,&candidate),"candidate rss");
+    printf("{\"build_seconds\":%.6f,\"rows\":%zu,\"dimensions\":%zu,\"candidate_rss_kib\":%ld}\n",
+           build_seconds,n,d,candidate.ru_maxrss);
     CettaDenseTensorV1 *legacy_codes=NULL, *legacy_record=NULL;
     if (historical) {
         size_t shape[]={n,d};
