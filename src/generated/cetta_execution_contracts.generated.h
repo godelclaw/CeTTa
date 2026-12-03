@@ -2,7 +2,7 @@
 #define CETTA_EXECUTION_CONTRACTS_GENERATED_H
 
 /* Generated from lib/gslt_execution_contracts.metta.
- * Source SHA-256: b4aefc56a833a99482c8e26d47de2969a5590438f758c5368914e50ac81712dc
+ * Source SHA-256: d22bfd44e5f23772ddfa7823eff389ffe62008b2c44ea62b440b7c6b02f8e62f
  */
 
 #include <stdbool.h>
@@ -246,6 +246,7 @@ static inline bool cetta_gslt_progress_inline(CettaGsltProgressAdvice progress) 
     X(lib_fs_next_entry, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_open_read, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_read_chunk, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
+    X(lib_fs_seek, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_close, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_open_write, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_write_all, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
@@ -253,9 +254,15 @@ static inline bool cetta_gslt_progress_inline(CettaGsltProgressAdvice progress) 
     X(lib_fs_lock, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_unlock, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_make_directories, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
+    X(lib_fs_resolve_path, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
+    X(lib_tar, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_set_mode, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_remove, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_fs_access, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
+    X(lib_chroma_info, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
+    X(lib_chroma_open, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
+    X(lib_chroma_request, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
+    X(lib_chroma_close, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_io_submit, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_io_poll, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE) \
     X(lib_io_http_read, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \

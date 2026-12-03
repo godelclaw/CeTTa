@@ -4,10 +4,12 @@
 #include "eval.h"
 #include "native_handle.h"
 #include "effect_policy.h"
+#include "tensor.h"
 #include "utf8.h"
 #include "unicode_text_layout.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
@@ -42,7 +44,7 @@ typedef struct {
     size_t capacity, first, last, maximum, scan;
     size_t *rows, row_count, row_capacity, dirty, layout_width;
     bool layout_valid;
-    bool text, paste;
+    bool text, paste, fixed;
 } HostBuffer;
 static const char *fd_kind = "host-fd", *buffer_kind = "host-buffer";
 static pthread_mutex_t terminal_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -88,6 +90,39 @@ static bool number(Atom *atom, int64_t low, int64_t high, int64_t *out) {
     if (!atom || atom->kind != ATOM_GROUNDED || atom->ground.gkind != GV_INT ||
         atom->ground.ival < low || atom->ground.ival > high) return false;
     *out = atom->ground.ival; return true;
+}
+static bool size_arg(Atom *atom, size_t *out) {
+    if (!atom || !out || atom->kind != ATOM_GROUNDED) return false;
+    if (atom->ground.gkind == GV_INT) {
+        if (atom->ground.ival < 0 || (uint64_t)atom->ground.ival > (uint64_t)SIZE_MAX) return false;
+        *out = (size_t)atom->ground.ival;
+        return true;
+    }
+    if (atom->ground.gkind != GV_BIGINT) return false;
+    const char *s = atom_bigint_cstr(atom);
+    if (!s || !*s) return false;
+    for (const char *p = s; *p; ++p)
+        if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || !end || *end || v > (unsigned long long)SIZE_MAX) return false;
+    *out = (size_t)v;
+    return true;
+}
+static bool checked_range(size_t offset, size_t len, size_t total) {
+    return offset <= total && len <= total - offset;
+}
+static Atom *size_atom(Arena *a, size_t n) {
+    if (n <= (size_t)INT64_MAX) return atom_int(a, (int64_t)n);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%" PRIu64, (uint64_t)n);
+    return atom_bigint(a, buf);
+}
+static bool u8_byte_vector(CettaTensor *t) {
+    return t && cetta_tensor_dtype(t) == CETTA_TENSOR_U8 &&
+        cetta_tensor_rank(t) == 1 &&
+        cetta_tensor_stored(t) == cetta_tensor_count(t);
 }
 static bool utf8(const char *bytes, size_t length) {
     for (size_t at = 0; at < length;) {
@@ -332,6 +367,112 @@ static Atom *buffer_string(Arena *a, HostBuffer *b) {
     size_t tail = b->capacity - b->last;
     if (tail) memcpy(bytes + b->first, b->bytes + b->last, tail);
     return atom_string_n(a, bytes, length);
+}
+static Atom *buffer_slice_bytes(Arena *a, HostBuffer *b, size_t offset, size_t len) {
+    if (b->text) return failure(a, "buffer-slice-bytes", EINVAL);
+    size_t total = buffer_length(b);
+    if (!checked_range(offset, len, total)) return failure(a, "buffer-slice-bytes", ERANGE);
+    uint8_t *copy = len ? malloc(len) : NULL;
+    if (len && !copy) return failure(a, "buffer-slice-bytes", ENOMEM);
+    if (len) {
+        if (b->fixed || offset + len <= b->first) {
+            memcpy(copy, b->bytes + offset, len);
+        } else if (offset >= b->first) {
+            memcpy(copy, b->bytes + b->last + (offset - b->first), len);
+        } else {
+            size_t head = b->first - offset;
+            memcpy(copy, b->bytes + offset, head);
+            memcpy(copy + head, b->bytes + b->last, len - head);
+        }
+    }
+    CettaTensor *tensor = NULL;
+    CettaTensorStatus status = cetta_tensor_new_take(CETTA_TENSOR_U8, &len, 1, copy, len, &tensor);
+    if (status != CETTA_TENSOR_OK) {
+        free(copy);
+        return failure(a, "buffer-slice-bytes", ENOMEM);
+    }
+    Atom *value = cetta_tensor_atom(a, tensor);
+    cetta_tensor_release(tensor);
+    return value ? value : failure(a, "buffer-slice-bytes", ENOMEM);
+}
+static Atom *buffer_write_bytes(Arena *a, HostBuffer *b, size_t dst_off, Atom *src_atom,
+                                bool has_slice, size_t src_off, size_t req_len) {
+    if (!b->fixed) return failure(a, "buffer-write-bytes", EINVAL);
+    CettaTensor *tensor = cetta_tensor_from_atom(src_atom);
+    if (!u8_byte_vector(tensor)) return failure(a, "buffer-write-bytes", EINVAL);
+    size_t src_total = cetta_tensor_count(tensor);
+    size_t copy_len = has_slice ? req_len : src_total;
+    if (!has_slice) src_off = 0u;
+    if (!checked_range(src_off, copy_len, src_total) || !checked_range(dst_off, copy_len, b->capacity))
+        return failure(a, "buffer-write-bytes", ERANGE);
+    if (copy_len) {
+        CettaTensorDenseSpan span;
+        if (cetta_tensor_dense_span(tensor, &span) && span.strides && span.strides[0] == 1) {
+            memcpy(b->bytes + dst_off,
+                   (const uint8_t *)span.allocation + span.offset + src_off, copy_len);
+        } else {
+            for (size_t i = 0u; i < copy_len; ++i) {
+                bool present = false;
+                CettaTensorScalar val;
+                if (cetta_tensor_get(tensor, src_off + i, &present, &val) != CETTA_TENSOR_OK || !present)
+                    return failure(a, "buffer-write-bytes", EINVAL);
+                b->bytes[dst_off + i] = val.u8;
+            }
+        }
+    }
+    return term(a, "HostWritten", (Atom *[]){size_atom(a, copy_len)}, 1u);
+}
+bool cetta_host_buffer_acquire_fixed_bytes(struct CettaLibraryContext *ctx,
+    Atom *handle, CettaNativeHandleUse *use, const uint8_t **ptr_out,
+    size_t *len_out, int *errno_out) {
+    if (ptr_out) *ptr_out = NULL;
+    if (len_out) *len_out = 0u;
+    if (errno_out) *errno_out = EINVAL;
+    if (!ctx || !handle || !use || !ptr_out || !len_out) return false;
+    memset(use, 0, sizeof(*use));
+    HostBuffer *b = acquire_buffer(ctx, handle, use);
+    if (!b) {
+        if (errno_out) *errno_out = EBADF;
+        return false;
+    }
+    if (!b->fixed) {
+        (void)cetta_native_handle_use_release(use);
+        if (errno_out) *errno_out = EINVAL;
+        return false;
+    }
+    *ptr_out = b->capacity ? (const uint8_t *)b->bytes : NULL;
+    *len_out = b->capacity;
+    if (errno_out) *errno_out = 0;
+    return true;
+}
+bool cetta_host_buffer_acquire_fixed_slice(struct CettaLibraryContext *ctx,
+    Atom *handle, size_t offset, size_t len,
+    CettaNativeHandleUse *use, uint8_t **ptr_out, int *errno_out) {
+    if (ptr_out) *ptr_out = NULL;
+    if (errno_out) *errno_out = EINVAL;
+    if (!ctx || !handle || !use || !ptr_out) return false;
+    memset(use, 0, sizeof(*use));
+    HostBuffer *b = acquire_buffer(ctx, handle, use);
+    if (!b) {
+        if (errno_out) *errno_out = EBADF;
+        return false;
+    }
+    if (!b->fixed) {
+        (void)cetta_native_handle_use_release(use);
+        if (errno_out) *errno_out = EINVAL;
+        return false;
+    }
+    if (!checked_range(offset, len, b->capacity)) {
+        (void)cetta_native_handle_use_release(use);
+        if (errno_out) *errno_out = ERANGE;
+        return false;
+    }
+    *ptr_out = len ? (uint8_t *)(b->bytes + offset) : NULL;
+    if (errno_out) *errno_out = 0;
+    return true;
+}
+void cetta_host_buffer_release_slice(CettaNativeHandleUse *use) {
+    if (use) (void)cetta_native_handle_use_release(use);
 }
 static Atom *buffer_insert(Arena *a, HostBuffer *b, const char *bytes, size_t count, bool append) {
     if (b->text && !utf8(bytes, count)) return failure(a, "buffer-insert", EILSEQ);
@@ -774,6 +915,31 @@ bool cetta_host_io_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **a
     } else if (!strcmp(operation, "markdown-parse") && nargs == 2u) {
         const char *bytes; size_t length;
         if (string_bytes(args[1], &bytes, &length)) answer = markdown_parse(a, bytes, length);
+    } else if (!strcmp(operation, "buffer-new-zeros") && nargs == 2u) {
+        size_t size = 0u;
+        if (!size_arg(args[1], &size)) answer = failure(a, operation, EINVAL);
+        else if (size > SIZE_MAX - sizeof(HostBuffer)) answer = failure(a, operation, ENOMEM);
+        else {
+            HostBuffer *b = calloc(1, sizeof(*b));
+            unsigned char *raw = (b && size) ? calloc(size, 1) : NULL;
+            uint64_t id = 0u;
+            if (!b || (size && !raw)) {
+                free(raw); free(b); answer = failure(a, operation, ENOMEM);
+            } else {
+                b->bytes = raw; b->capacity = size; b->first = size; b->last = size;
+                b->maximum = size; b->text = false; b->fixed = true;
+                if (!cetta_native_handle_alloc_sized(ctx, buffer_kind, b, release_buffer,
+                        sizeof(*b) + size, &id)) {
+                    release_buffer(b); answer = failure(a, operation, ENOMEM);
+                } else {
+                    Atom *owned = cetta_native_handle_owned_atom(ctx, a, buffer_kind, id);
+                    if (!owned) {
+                        (void)cetta_native_handle_close(ctx, buffer_kind, id);
+                        answer = failure(a, operation, ENOMEM);
+                    } else answer = owned;
+                }
+            }
+        }
     } else if (!strcmp(operation, "buffer-new") && nargs == 3u &&
                number(args[1], 1, INT_MAX, &value) && text(args[2])) {
         const char *mode = text(args[2]);
@@ -789,17 +955,57 @@ bool cetta_host_io_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **a
         HostBuffer *b = acquire_buffer(ctx, args[1], &use);
         if (!b) { answer = failure(a, operation, EBADF); goto completed; }
         const char *bytes; size_t length;
-        if ((!strcmp(operation, "buffer-append") || !strcmp(operation, "buffer-insert")) && nargs == 3u &&
-            string_bytes(args[2], &bytes, &length)) answer = buffer_insert(a, b, bytes, length, !strcmp(operation, "buffer-append"));
+        if (!strcmp(operation, "buffer-length") && nargs == 2u) {
+            answer = size_atom(a, buffer_length(b));
+        } else if (!strcmp(operation, "buffer-slice-bytes") && nargs == 4u) {
+            size_t off = 0u, slen = 0u;
+            answer = (size_arg(args[2], &off) && size_arg(args[3], &slen))
+                ? buffer_slice_bytes(a, b, off, slen) : failure(a, operation, EINVAL);
+        } else if (!strcmp(operation, "buffer-write-bytes") && (nargs == 4u || nargs == 6u)) {
+            size_t dst_off = 0u, src_off = 0u, req_len = 0u;
+            if (!size_arg(args[2], &dst_off) ||
+                (nargs == 6u && (!size_arg(args[4], &src_off) || !size_arg(args[5], &req_len))))
+                answer = failure(a, operation, EINVAL);
+            else
+                answer = buffer_write_bytes(a, b, dst_off, args[3], nargs == 6u, src_off, req_len);
+        } else if (!strcmp(operation, "buffer-copy-slice") && nargs == 6u) {
+            size_t dst_off = 0u, src_off = 0u, clen = 0u;
+            if (!b->fixed) answer = failure(a, operation, EINVAL);
+            else if (!size_arg(args[2], &dst_off) || !size_arg(args[4], &src_off) || !size_arg(args[5], &clen))
+                answer = failure(a, operation, EINVAL);
+            else if (cetta_native_handle_get_owned(ctx, buffer_kind, args[3]) == b) {
+                if (!checked_range(dst_off, clen, b->capacity) || !checked_range(src_off, clen, b->capacity))
+                    answer = failure(a, operation, ERANGE);
+                else {
+                    if (clen) memmove(b->bytes + dst_off, b->bytes + src_off, clen);
+                    answer = term(a, "HostWritten", (Atom *[]){size_atom(a, clen)}, 1u);
+                }
+            } else {
+                CettaNativeHandleUse src_use = {0};
+                HostBuffer *sb = acquire_buffer(ctx, args[3], &src_use);
+                if (!sb) answer = failure(a, operation, EBADF);
+                else if (!sb->fixed) answer = failure(a, operation, EINVAL);
+                else if (!checked_range(dst_off, clen, b->capacity) || !checked_range(src_off, clen, sb->capacity))
+                    answer = failure(a, operation, ERANGE);
+                else {
+                    if (clen) memmove(b->bytes + dst_off, sb->bytes + src_off, clen);
+                    answer = term(a, "HostWritten", (Atom *[]){size_atom(a, clen)}, 1u);
+                }
+                (void)cetta_native_handle_use_release(&src_use);
+            }
+        } else if ((!strcmp(operation, "buffer-append") || !strcmp(operation, "buffer-insert")) && nargs == 3u &&
+            string_bytes(args[2], &bytes, &length))
+            answer = b->fixed ? failure(a, operation, EINVAL) : buffer_insert(a, b, bytes, length, !strcmp(operation, "buffer-append"));
         else if (!strcmp(operation, "buffer-value") && nargs == 2u) answer = buffer_string(a, b);
         else if (!strcmp(operation, "buffer-info") && nargs == 2u)
-            answer = term(a, "HostBufferInfo", (Atom *[]){atom_int(a, (int64_t)buffer_length(b)), atom_int(a, (int64_t)b->first)}, 2u);
+            answer = term(a, "HostBufferInfo", (Atom *[]){size_atom(a, buffer_length(b)), size_atom(a, b->first)}, 2u);
         else if (!strcmp(operation, "buffer-viewport") && nargs == 4u &&
                  number(args[2], 1, 65536, &value) && number(args[3], 1, 65536, &extra))
-            answer = viewport(a, b, (size_t)value, (size_t)extra);
-        else if (!strcmp(operation, "buffer-line") && nargs == 2u) answer = buffer_line(a, b);
+            answer = b->fixed ? failure(a, operation, EINVAL) : viewport(a, b, (size_t)value, (size_t)extra);
+        else if (!strcmp(operation, "buffer-line") && nargs == 2u)
+            answer = b->fixed ? failure(a, operation, EINVAL) : buffer_line(a, b);
         else if (!strcmp(operation, "buffer-line-ready") && nargs == 2u) {
-            if (b->text) answer = failure(a, operation, EINVAL);
+            if (b->text || b->fixed) answer = failure(a, operation, EINVAL);
             else {
                 size_t length = buffer_length(b); buffer_seek(b, length);
                 bool found = b->bytes && memchr(b->bytes + b->scan, '\n', length - b->scan);
@@ -808,11 +1014,12 @@ bool cetta_host_io_call(CettaLibraryContext *ctx, Arena *a, Atom *head, Atom **a
             }
         }
         else if (!strcmp(operation, "buffer-input-event") && nargs == 3u && text(args[2]))
-            answer = strcmp(text(args[2]), "wait") && strcmp(text(args[2]), "flush")
+            answer = (b->fixed || (strcmp(text(args[2]), "wait") && strcmp(text(args[2]), "flush")))
                 ? failure(a, operation, EINVAL) : input_event(a, b, !strcmp(text(args[2]), "flush"));
-        else if (!strcmp(operation, "buffer-edit") && nargs == 3u) answer = edit_command(a, b, text(args[2]));
+        else if (!strcmp(operation, "buffer-edit") && nargs == 3u)
+            answer = b->fixed ? failure(a, operation, EINVAL) : edit_command(a, b, text(args[2]));
         else if (!strcmp(operation, "buffer-drop") && nargs == 3u && number(args[2], 0, INT_MAX, &value)) {
-            if (b->text || (size_t)value > buffer_length(b)) answer = failure(a, operation, EINVAL);
+            if (b->text || b->fixed || (size_t)value > buffer_length(b)) answer = failure(a, operation, EINVAL);
             else {
                 size_t length = buffer_length(b); buffer_seek(b, length);
                 if (length > (size_t)value) memmove(b->bytes, b->bytes + value, length - (size_t)value);

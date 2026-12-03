@@ -2733,6 +2733,91 @@ static bool main_load_planned_declaration_block(
     return ok;
 }
 
+/* Whether a language definition's manifest is a pipeline of stages: its root
+ * is (gslt-language-pipeline-v1 ...). */
+static bool main_langdef_manifest_is_pipeline(const char *path) {
+    static const char root[] = "gslt-language-pipeline-v1";
+    FILE *in = fopen(path, "rb");
+    if (!in) return false;
+    char text[512];
+    size_t n = fread(text, 1, sizeof text - 1u, in);
+    fclose(in);
+    text[n] = '\0';
+    size_t i = 0;
+    for (;;) {
+        while (i < n && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
+        if (i < n && text[i] == ';') { while (i < n && text[i] != '\n') i++; continue; }
+        break;
+    }
+    if (i >= n || text[i] != '(') return false;
+    i++;
+    size_t len = strlen(root);
+    return n - i >= len && memcmp(text + i, root, len) == 0 &&
+           (i + len == n || strchr(" \t\r\n()", text[i + len]) != NULL);
+}
+
+#include "native/python/py_compiled_stages.h"
+
+/* Whether a pipeline manifest declares (name PythonV1). */
+static bool main_pipeline_is_python_v1(const char *manifest_path) {
+    FILE *in = fopen(manifest_path, "rb");
+    if (!in) return false;
+    char text[512];
+    size_t n = fread(text, 1, sizeof text - 1u, in);
+    fclose(in);
+    text[n] = '\0';
+    return strstr(text, "(name PythonV1)") != NULL;
+}
+
+/* A language defined by a pipeline of stages runs via lib/language_pipeline.metta
+ * on the PeTTa lane, or refuses non-compilation stages when built compile-only. */
+static int main_run_language_pipeline(const char *argv0, const char *manifest_path,
+                                      const char *source_path, const char *stage) {
+    if (main_pipeline_is_python_v1(manifest_path)) {
+#ifdef CETTA_PYTHON_V1_FRONTEND_ONLY
+        if (!stage || (strcmp(stage, "ast") != 0 && strcmp(stage, "scope") != 0 &&
+                       strcmp(stage, "core") != 0)) {
+            fputs("error: this build supplies Python source compilation stages only\n", stderr);
+            return 1;
+        }
+#else
+        if (!stage || strcmp(stage, "ast") == 0 || strcmp(stage, "scope") == 0 ||
+            strcmp(stage, "core") == 0 || strcmp(stage, "run") == 0 ||
+            strcmp(stage, "image") == 0 || strcmp(stage, "lib-image") == 0) {
+            return cetta_py_pipeline_run(manifest_path, source_path, stage);
+        }
+#endif
+    }
+    char root[PATH_MAX], runner[PATH_MAX];
+    if (!cetta_library_root_for_exec_path(argv0, root, sizeof root)) {
+        fputs("error: cannot locate the CeTTa library for the language pipeline\n", stderr);
+        return 1;
+    }
+    int written = snprintf(runner, sizeof runner, "%s/lib/language_pipeline.metta", root);
+    if (written < 0 || (size_t)written >= sizeof runner) {
+        fputs("error: language pipeline path is too long\n", stderr);
+        return 1;
+    }
+    const char *args[10];
+    size_t k = 0;
+    args[k++] = argv0;
+    args[k++] = "--lang";
+    args[k++] = "petta";
+    args[k++] = "--no-results";
+    args[k++] = runner;
+    args[k++] = "--";   /* the manifest is data, not one more program */
+    args[k++] = manifest_path;
+    args[k++] = source_path;
+    if (stage) args[k++] = stage;
+    args[k] = NULL;
+    fflush(stdout);
+    fflush(stderr);
+    execv("/proc/self/exe", (char *const *)args);
+    execvp(argv0, (char *const *)args);
+    fprintf(stderr, "error: cannot run the language pipeline: %s\n", strerror(errno));
+    return 1;
+}
+
 static int main_run_langdef_source(const char *manifest_path,
                                    const char *filename,
                                    const char *inline_text,
@@ -2871,6 +2956,8 @@ static int cetta_main(int argc, char **argv) {
     size_t inline_cap = 0;
     const char *script_path = NULL;
     int script_arg_start = -1;
+    /* --stage NAME: a pipeline language stops after its stage NAME */
+    const char *pipeline_stage = NULL;
     int filename_arg_index = -1;
     int petta_file_arg_cursor = -1;
     int petta_file_arg_end = -1;
@@ -3000,6 +3087,14 @@ static int cetta_main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--emit-runtime-stats") == 0) {
             emit_runtime_stats = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--stage") == 0) {
+            if (i + 1 >= argc) {
+                print_usage(stderr);
+                return 1;
+            }
+            pipeline_stage = argv[++i];
             continue;
         }
         if (strcmp(argv[i], "--langdef-proof-backend") == 0) {
@@ -3421,6 +3516,21 @@ static int cetta_main(int argc, char **argv) {
             print_usage(stderr);
             free(inline_buf);
             return 1;
+        }
+        if (main_langdef_manifest_is_pipeline(source_endpoint.langdef_manifest_path)) {
+            if (!filename) {
+                fputs("error: a pipeline language reads its source from a file\n", stderr);
+                free(inline_buf);
+                return 2;
+            }
+            free(inline_buf);
+            return main_run_language_pipeline(argv[0], source_endpoint.langdef_manifest_path,
+                                              filename, pipeline_stage);
+        }
+        if (pipeline_stage) {
+            fputs("error: --stage selects a stage of a pipeline language\n", stderr);
+            free(inline_buf);
+            return 2;
         }
         int langdef_rc = main_run_langdef_source(
             source_endpoint.langdef_manifest_path,

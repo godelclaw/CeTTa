@@ -83,6 +83,34 @@
 (= (system:format-time $format $timestamp $zone)
    (function (chain (eval (__cetta_lib_system_host format-time $format $timestamp $zone)) $result
      (return $result))))
+; Zero-leak observation over effective env (process environ + native dotenv
+; overlay): absent, empty, or nonempty.
+(= (system:env-state $name)
+   (function (chain (eval (__cetta_lib_system_host env-state $name)) $result
+     (return $result))))
+; Read an ordinary (non-protected, non-tainted) value from effective env;
+; protected or interpolated-credential keys answer (system:env-protected NAME).
+(= (system:env-ordinary $name $default)
+   (function (chain (eval (__cetta_lib_system_host env-ordinary $name $default)) $result
+     (return $result))))
+; Load a .env file natively in C without materializing file or credential bytes
+; in evaluator memory. Registers $protected-keys monotonically and propagates
+; taint transitively across reloads.
+(= (system:dotenv-load $path $override $interpolate $encoding $protected-keys)
+   (function (chain (eval (__cetta_lib_system_host dotenv-load $path $override $interpolate $encoding $protected-keys)) $result
+     (return $result))))
+; Irreversibly seal the native overlay for production bootstrap so later work
+; cannot reload or replace overlay values.
+(= (system:env-seal)
+   (function (chain (eval (__cetta_lib_system_host env-seal)) $result
+     (return $result))))
+(= (system:env-sealed?)
+   (function (chain (eval (__cetta_lib_system_host env-sealed)) $result
+     (return $result))))
+; True when standard stream (stdin, stdout, or stderr) refers to a terminal.
+(= (system:stream-isatty? $stream)
+   (function (chain (eval (__cetta_lib_system_host stream-isatty $stream)) $result
+     (return $result))))
 ; A line of standard input without its newline and one carriage return
 ; before it, or end_of_file after the last line. With a number of
 ; milliseconds, the read waits at most that long and answers () when no line

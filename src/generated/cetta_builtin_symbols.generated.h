@@ -288,6 +288,13 @@
     cesta_table_apply_0(binary_value_kind, "binary:value-kind") \
     cesta_table_apply_0(binary_portable_kind, "binary:portable-kind") \
     cesta_table_apply_0(binary_is_unsigned, "binary:unsigned\?") \
+    cesta_table_apply_0(binary_base64_decode, "binary:base64-decode") \
+    cesta_table_apply_0(binary_base64_encode, "binary:base64-encode") \
+    cesta_table_apply_0(binary_raw_bytes, "binary:raw-bytes") \
+    cesta_table_apply_0(binary_from_raw_bytes, "binary:from-raw-bytes") \
+    cesta_table_apply_0(binary_from_f32_le, "binary:from-f32-le") \
+    cesta_table_apply_0(binary_to_f32_le, "binary:to-f32-le") \
+    cesta_table_apply_0(binary_f32_le_values, "binary:f32-le-values") \
     cesta_table_apply_0(heap_empty, "heap:empty") \
     cesta_table_apply_0(heap_insert, "heap:insert") \
     cesta_table_apply_0(heap_take, "heap:take") \
@@ -305,6 +312,7 @@
     cesta_table_apply_0(dag_stats, "dag:stats") \
     cesta_table_apply_0(dag_close, "dag:close") \
     cesta_table_apply_0(syntax_read, "syntax:read") \
+    cesta_table_apply_0(syntax_read_in, "syntax:read-in") \
     cesta_table_apply_0(syntax_restore, "syntax:restore") \
     cesta_table_apply_0(syntax_freeze, "syntax:freeze") \
     cesta_table_apply_0(syntax_write, "syntax:write") \
@@ -409,6 +417,7 @@
     cesta_table_apply_0(lib_fs_next_entry, "__cetta_lib_fs_next_entry") \
     cesta_table_apply_0(lib_fs_open_read, "__cetta_lib_fs_open_read") \
     cesta_table_apply_0(lib_fs_read_chunk, "__cetta_lib_fs_read_chunk") \
+    cesta_table_apply_0(lib_fs_seek, "__cetta_lib_fs_seek") \
     cesta_table_apply_0(lib_fs_close, "__cetta_lib_fs_close") \
     cesta_table_apply_0(lib_fs_open_write, "__cetta_lib_fs_open_write") \
     cesta_table_apply_0(lib_fs_write_all, "__cetta_lib_fs_write_all") \
@@ -416,6 +425,7 @@
     cesta_table_apply_0(lib_fs_lock, "__cetta_lib_fs_lock") \
     cesta_table_apply_0(lib_fs_unlock, "__cetta_lib_fs_unlock") \
     cesta_table_apply_0(lib_fs_make_directories, "__cetta_lib_fs_make_directories") \
+    cesta_table_apply_0(lib_fs_resolve_path, "__cetta_lib_fs_resolve_path") \
     cesta_table_apply_0(lib_fs_set_mode, "__cetta_lib_fs_set_mode") \
     cesta_table_apply_0(lib_fs_remove, "__cetta_lib_fs_remove") \
     cesta_table_apply_0(lib_fs_access, "__cetta_lib_fs_access") \
@@ -453,9 +463,11 @@
     cesta_table_apply_0(lib_json_object_get, "__cetta_lib_json_object_get") \
     cesta_table_apply_0(lib_str, "__cetta_lib_str") \
     cesta_table_apply_0(lib_str_value, "__cetta_lib_str_value") \
+    cesta_table_apply_0(lib_float, "__cetta_lib_float") \
     cesta_table_apply_0(lib_re, "__cetta_lib_re") \
     cesta_table_apply_0(lib_crypto, "__cetta_lib_crypto") \
     cesta_table_apply_0(lib_toml, "__cetta_lib_toml") \
+    cesta_table_apply_0(lib_tar, "__cetta_lib_tar") \
     cesta_table_apply_0(lib_lts_he_transitions, "__cetta_lib_lts_he_transitions") \
     cesta_table_apply_0(lib_lts_he_step_rules, "__cetta_lib_lts_he_step_rules") \
     cesta_table_apply_0(lib_lts_rho_transitions, "__cetta_lib_lts_rho_transitions") \
@@ -749,6 +761,10 @@
     cesta_table_apply_0(lib_system_redact_secrets, "__cetta_lib_system_redact_secrets") \
     cesta_table_apply_0(lib_io_http_head, "__cetta_lib_io_http_head") \
     cesta_table_apply_0(lib_host_io, "__cetta_lib_host_io") \
+    cesta_table_apply_0(lib_chroma_info, "__cetta_lib_chroma_info") \
+    cesta_table_apply_0(lib_chroma_open, "__cetta_lib_chroma_open") \
+    cesta_table_apply_0(lib_chroma_request, "__cetta_lib_chroma_request") \
+    cesta_table_apply_0(lib_chroma_close, "__cetta_lib_chroma_close") \
     cesta_table_apply_0(lib_tensor_file_info, "__cetta_lib_tensor_file_info") \
     cesta_table_apply_0(lib_tensor_load, "__cetta_lib_tensor_load") \
     cesta_table_apply_0(lib_tensor_map, "__cetta_lib_tensor_map") \
@@ -787,6 +803,13 @@
     cesta_table_apply_0(binary_value_kind) \
     cesta_table_apply_0(binary_portable_kind) \
     cesta_table_apply_0(binary_is_unsigned) \
+    cesta_table_apply_0(binary_base64_decode) \
+    cesta_table_apply_0(binary_base64_encode) \
+    cesta_table_apply_0(binary_raw_bytes) \
+    cesta_table_apply_0(binary_from_raw_bytes) \
+    cesta_table_apply_0(binary_from_f32_le) \
+    cesta_table_apply_0(binary_to_f32_le) \
+    cesta_table_apply_0(binary_f32_le_values) \
     cesta_table_apply_0(heap_empty) \
     cesta_table_apply_0(heap_insert) \
     cesta_table_apply_0(heap_take) \
@@ -804,6 +827,7 @@
     cesta_table_apply_0(dag_stats) \
     cesta_table_apply_0(dag_close) \
     cesta_table_apply_0(syntax_read) \
+    cesta_table_apply_0(syntax_read_in) \
     cesta_table_apply_0(syntax_restore) \
     cesta_table_apply_0(syntax_freeze) \
     cesta_table_apply_0(syntax_write) \
@@ -1109,6 +1133,7 @@
     cesta_table_apply_0(lib_json_get_last_v1) \
     cesta_table_apply_0(lib_json_object_get) \
     cesta_table_apply_0(lib_str) \
+    cesta_table_apply_0(lib_float) \
     cesta_table_apply_0(lib_lts_rho_transitions) \
     cesta_table_apply_0(lib_rhometta_run) \
     cesta_table_apply_0(lib_rhometta_run_canonical) \
