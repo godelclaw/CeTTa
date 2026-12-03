@@ -125,6 +125,15 @@
    (function
      (chain (eval (__cetta_lib_str python-lower $text)) $result (return $result))))
 
+; CPython 3.12's str.casefold over Unicode 15.0.0: full case folding (C and F
+; mappings), context-independent, expanding one code point to up to three
+; (e.g. ß -> ss, ﬁ -> fi, Σ -> σ, ς -> σ, İ -> i + U+0307, K -> k).
+; The text is read as str:python-codepoints reads it, so lone surrogates are
+; kept; other malformed bytes are refused.
+(= (str:python-casefold $text)
+   (function
+     (chain (eval (__cetta_lib_str python-casefold $text)) $result (return $result))))
+
 ; The codepoints of a text as a list value of one-codepoint strings, so that
 ; [$c | $rest] matches over its characters.
 (= (str:codepoints $text)
