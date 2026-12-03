@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import os
 import pwd
+import random
 import socket
 import shutil
 import socketserver
@@ -1217,6 +1218,33 @@ class ServiceTests(unittest.TestCase):
             opposite = worker.call(E("MemoryRecall", "p", vec([-magnitude, 0.]), 1,
                                      E("Kind", "scaled"), S("memory:nearest-cosine")))
             self.assertAlmostEqual(plain(opposite[0][0]), 2.)
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_collection_selectors_against_distance_oracle(self):
+        from memory_collection import plain
+        worker = Worker(WORKER, ROOT / "lib/petta/lib_memory_collection.metta", "memory:dispatch", language="petta")
+        self.addCleanup(worker.close)
+        rng = random.Random(1903)
+        dimensions = 17
+        def sample():
+            return [rng.uniform(-20, 20) for _ in range(dimensions)]
+        vectors = {f"{i:02}": sample() for i in range(32)}
+        vectors["31"] = vectors["00"]
+        rows = tuple(E("Memory", i, 1, "p", csp.Tensor.vector(vector), i, ())
+                     for i, vector in reversed(vectors.items()))
+        self.assertEqual(worker.call(E("load", "p", dimensions, S("finite"), rows)), E("Loaded", len(rows)))
+        for query in (vectors["00"], *(sample() for _ in range(5))):
+            for metric in ("l2", "cosine"):
+                def reference(v):
+                    if metric == "l2":
+                        return math.fsum((x - y) ** 2 for x, y in zip(query, v))
+                    return 1 - math.fsum(x * y for x, y in zip(query, v)) / (math.hypot(*query) * math.hypot(*v))
+                expected = sorted((reference(v), i) for i, v in vectors.items())
+                actual = worker.call(E("MemoryRecall", "p", csp.Tensor.vector(query), len(rows), S("All"),
+                                       S("memory:nearest-" + metric)))
+                self.assertEqual([hit[1][1] for hit in actual], [i for _, i in expected])
+                for hit, (distance, _) in zip(actual, expected):
+                    self.assertTrue(math.isclose(plain(hit[0]), distance, rel_tol=1e-12, abs_tol=1e-12))
 
     def transaction_worker(self):
         module = self.fixture.root / "transactions.metta"
