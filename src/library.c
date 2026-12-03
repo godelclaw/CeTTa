@@ -30,6 +30,7 @@
 #include "library_cwp.h"
 #include "library_space_service.h"
 #include "library_store.h"
+#include "library_recall.h"
 #include "library_act.h"
 #include "act_space.h"
 #include "library_math.h"
@@ -14470,7 +14471,8 @@ static Atom *cetta_library_dispatch_native_value(
         if (result) { *result_form = CETTA_CALL_RESULT_COMPLETED_VALUE; return result; }
     }
     if (ctx->active_mask & CETTA_LIBRARY_STORE) {
-        Atom *result=cetta_store_dispatch(ctx,a,head,args,nargs);
+        Atom *result=atom_is_symbol(head,"__cetta_lib_store_recall")
+            ? cetta_recall_dispatch(ctx,space,a,args,nargs) : cetta_store_dispatch(ctx,a,head,args,nargs);
         if (result) {
             *result_form=CETTA_CALL_RESULT_COMPLETED_VALUE;
             return result;

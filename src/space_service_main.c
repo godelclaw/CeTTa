@@ -1312,7 +1312,7 @@ static size_t observation_request_base_length(Atom *request) {
     Atom *operation=part(request,2);
     if (atom_is_symbol(operation,"describe") || atom_is_symbol(operation,"verify")) return 5;
     if (atom_is_symbol(operation,"count")) return 6;
-    if (atom_is_symbol(operation,"watch")) return 7;
+    if (atom_is_symbol(operation,"watch") || atom_is_symbol(operation,"read-version")) return 7;
     if (atom_is_symbol(operation,"query") || atom_is_symbol(operation,"query-first") ||
         atom_is_symbol(operation,"query-profile") ||
         atom_is_symbol(operation,"query-first-profile")) return 9;
@@ -2147,7 +2147,7 @@ static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes
             atom_symbol(a,"bounded-receipts"),atom_symbol(a,"journal-checkpoint"),atom_symbol(a,"no-eval"),
             atom_symbol(a,"portable-value-keys"),atom_symbol(a,"native-match-index"),
             atom_symbol(a,"tensor-ctn1-native"),atom_symbol(a,"tensor-f32-native"),
-            atom_symbol(a,"revision-waits"),atom_symbol(a,"first-occurrence"),
+            atom_symbol(a,"revision-waits"),atom_symbol(a,"read-version"),atom_symbol(a,"first-occurrence"),
             atom_symbol(a,"peer-principals"),atom_symbol(a,"one-shot-tickets"),
             atom_symbol(a,"attenuating-grants"),atom_symbol(a,"account-origins"),
             atom_symbol(a,"explicit-read-grants"),atom_symbol(a,"stable-principals"),
@@ -2502,6 +2502,17 @@ static Atom *dispatch(Service *s, Client *client, Arena *a, Atom *request, Bytes
     if (atom_is_symbol(part(request,2),"describe") && observation_request_shape(request)) {
         if (!(rights & RIGHT_OBSERVE)) return error(a,request,"forbidden");
         return reply(a,request,true,describe(s,a,st));
+    }
+    /* A cached read view must establish read authority again after each
+     * request. Its boot identity also separates two restored histories at
+     * the same store revision. The allowances are those of a query. */
+    if (atom_is_symbol(part(request,2),"read-version") && observation_request_shape(request)) {
+        uint64_t limit, lease;
+        if (!(rights & RIGHT_READ)) return error(a,request,"forbidden");
+        if (!integer(part(request,5),&limit) || !limit || limit>query_row_limit(s) ||
+            !integer(part(request,6),&lease) || !lease || lease>300000) return error(a,request,"limit");
+        Atom *parts[]={atom_string(a,s->boot),describe(s,a,st)};
+        return reply(a,request,true,form(a,"read-version",parts,2));
     }
     if (atom_is_symbol(part(request,2),"verify") && observation_request_shape(request)) {
         if (!(rights & RIGHT_READ)) return error(a,request,"forbidden");

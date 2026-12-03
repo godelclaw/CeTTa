@@ -11,6 +11,8 @@
 (= (space:list $socket) (let $rid (space:request-id) (case (space:call $socket (request $rid hello) 5000) (((reply $hello-id ok (service $version $uuid $boot $catalog $caps)) (let $list-id (space:request-id) (space:call $socket (request $list-id list $uuid) 5000))) ($other $other)))))
 (= (space:open $socket $name $backend) (let $rid (space:request-id) (case (space:call $socket (request $rid hello) 5000) (((reply $hello-id ok (service $version $uuid $boot $catalog $caps)) (let $open-id (space:request-id) (space:call $socket (request $open-id open $uuid $name $backend $catalog) 5000))) ($other $other)))))
 (= (space:describe $socket (space $uuid $id $name $backend $kind $rev $count)) (let $rid (space:request-id) (space:call $socket (request $rid describe $uuid $id) 5000)))
+(= (space:read-version $socket (space $uuid $id $_ $_ $_ $_ $_) $limit $lease)
+   (let $rid (space:request-id) (space:call $socket (request $rid read-version $uuid $id $limit $lease) 5000)))
 (= (space:describe-authorized $socket (space $uuid $id $name $backend $kind $rev $count) $grant) (let $rid (space:request-id) (space:call $socket (request $rid describe $uuid $id (authority $grant)) 5000)))
 (= (space:verify $socket (space $uuid $id $name $backend $kind $rev $count)) (let $rid (space:request-id) (space:call $socket (request $rid verify $uuid $id) 5000)))
 (= (space:verify-authorized $socket (space $uuid $id $name $backend $kind $rev $count) $grant) (let $rid (space:request-id) (space:call $socket (request $rid verify $uuid $id (authority $grant)) 5000)))

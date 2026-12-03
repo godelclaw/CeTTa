@@ -1183,6 +1183,77 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(second.call(E("rows", sock, handle, "060.md_chunk_0"))[-1][0][-1], ())
 
     @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_native_selection_and_revision(self):
+        space = self.space()
+        worker = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+        self.addCleanup(worker.close)
+        h, sock = space.describe(), self.fixture.socket
+        desc = '{"embedding_output_dim":4}'
+        self.assertEqual(worker.call(E("profile", sock, h, "p", desc)), E("MemoryProfile", "p", desc))
+        def row(i, direction, tag, priority):
+            return E("Memory", i, 1, "p", csp.Tensor.vector(direction), i, (("type", tag), ("priority", priority)))
+        rows = [row(f"{i:03}", [-1., i/100, 0., 0.], "chunk", i) for i in range(60)]
+        rows += [row("aa", [1.,0.,0.,0.], "chunk", 0), row("ab", [1.,0.,0.,0.], "chunk", 20),
+                 row("skip", [0.,0.,0.,0.], "hash", 100)]
+        space.describe()
+        space.batch(*(E("add", r) for r in reversed(rows)))
+        filt = E("And", (E("Kind", "chunk"), E("Exists", "priority")))
+        def measured(query, method, k=1):
+            result = worker.call(E("recall", sock, h, query, k, filt, E("Measured", method)))
+            self.assertEqual(result[0], S("RecallAnswer"), result)
+            return result[1:]
+        query = csp.Tensor.vector([1.,0.,0.,0.])
+        for method in (S("memory:nearest-cosine"), S("memory:nearest-l2")):
+            screened, stats = measured(query, method)
+            full, reference = measured(query, E("Reference", method))
+            self.assertEqual(screened, full)
+            self.assertEqual(screened[0][1][1], "aa")
+            self.assertEqual(stats[:3], (S("RecallStats"), 63, 62))
+            self.assertLess(stats[3], 8)
+            self.assertEqual((stats[4], stats[-1]), (4*62, 1))
+            self.assertEqual(reference[3], 62)
+        ranked, stats = measured("priority", E("RankBy", S("group-test:rank-score")), 2)
+        self.assertEqual([x[1][1] for x in ranked], ["059", "058"])
+        self.assertEqual((stats[2], stats[3], stats[-1]), (62, 62, 2))
+        space.describe()
+        space.batch(E("remove", rows[59]), E("add", row("changed", [1.,0.,0.,0.], "chunk", 200)))
+        new, stats = measured("priority", E("RankBy", S("group-test:rank-score")), 1)
+        self.assertEqual(new[0][1][1], "changed")
+        self.assertEqual(stats[2], 62)
+        # These adjacent integers alias if the scorer coerces them to f64.
+        space.describe()
+        space.batch(E("add", row("aaa", [1.,0.,0.,0.], "chunk", 2**53)),
+                    E("add", row("zzz", [1.,0.,0.,0.], "chunk", 2**53+1)))
+        exact, _ = measured("priority", E("RankBy", S("group-test:rank-score")), 1)
+        self.assertEqual((exact[0][0], exact[0][1][1]), (-(2**53+1), "zzz"))
+
+    @unittest.skipUnless(WORKER, "provide native worker")
+    def test_recall_native_reopen_at_same_revision(self):
+        space = self.space()
+        sock, handle = self.fixture.socket, space.describe()
+        worker = Worker(WORKER, ROOT / "tests/memory_group_worker.metta", "group-test:dispatch", language="petta")
+        self.addCleanup(worker.close)
+        space.add(E("MemoryProfile", "p", '{"embedding_output_dim":2}'))
+        self.client.close()
+        self.fixture.stop()
+        alternate = self.fixture.root / "other-history"
+        shutil.copytree(self.fixture.data, alternate)
+        def query_after_write(label):
+            self.fixture.start()
+            with Client(sock) as c:
+                store = c.open("test-native")
+                store.add(E("Memory", label, 1, "p", csp.Tensor.vector([1.,0.]), label, ()))
+                result = worker.call(E("recall", sock, handle, csp.Tensor.vector([1.,0.]), 1,
+                                       S("All"), S("memory:nearest-l2")))
+                self.assertEqual(result[0][1][1], label)
+                return store.describe()
+        first = query_after_write("first")
+        self.fixture.stop()
+        self.fixture.data = alternate
+        second = query_after_write("second")
+        self.assertEqual(first, second)
+
+    @unittest.skipUnless(WORKER, "provide native worker")
     def test_collection_selectors_and_metadata_projection(self):
         from memory_collection import plain
         worker = Worker(WORKER, ROOT / "lib/petta/lib_memory_collection.metta", "memory:dispatch", language="petta")
@@ -1882,7 +1953,7 @@ class PrincipalTests(unittest.TestCase):
         mail = member.open("mail")
         self.assertEqual(mail.revision, 0)
         for operation, args in (("describe", ()), ("verify", ()), ("count", (Var(0),)),
-                                ("query", (Var(0), Var(0), 10, 1000)), ("watch", (0, 10)),
+                                ("query", (Var(0), Var(0), 10, 1000)), ("read-version", (10, 1000)), ("watch", (0, 10)),
                                 ("batch", (0, E("ops"))), ("drop", (0, 0)),
                                 ("grant", (E("account", MEMBER), E("rights"), S("none"), S("none"))),
                                 ("append", (E("bundle", S("loose")),))):
@@ -2119,6 +2190,9 @@ class PrincipalTests(unittest.TestCase):
                     E("visible", Var(0)), Var(0), 10, 30000)
         authority = E("authority", grant)
         descriptor = member.call("describe", space.uuid, space.id, authority)
+        stamp = member.call("read-version", space.uuid, space.id, 10, 30000, authority)
+        self.assertEqual(stamp, E("read-version", member.hello()[3], descriptor))
+        self.denied("limit", member.call, "read-version", space.uuid, space.id, 0, 30000, authority)
         view = csp.Space(member, descriptor)
         self.assertEqual(view.verify(grant)[0], S("verified"))
         self.assertEqual(view.match_count(E("visible", Var(0)), grant=grant), 2)

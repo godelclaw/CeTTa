@@ -29,6 +29,8 @@
        (case (memory:field $meta $field) ((($weight) ($weight $id)) (() (0 $id))))))
      (map-atom (list:take $k (list:sort-by (|-> ($a $b) (> (car-atom $a) (car-atom $b))) $weighted))
        $pair (index-atom $pair 1))))
+(= (group-test:rank-score $field (Memory $id $_ $_ $_ $_ $metadata))
+   (case (memory:field $metadata $field) ((($priority) (- 0 $priority)) (() 0))))
 (= (group-test:dispatch $input)
    (case $input
      (((index-file $socket $handle $profile $dir $file) (group-test:index $socket $handle $profile $dir $file))

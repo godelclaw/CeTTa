@@ -57,6 +57,10 @@
    (let $rid (space:request-id)
      (space:call $socket (request $rid describe $uuid $id) 5000)))
 
+(= (space:read-version $socket (space $uuid $id $name $backend $kind $rev $count) $limit $lease)
+   (let $rid (space:request-id)
+     (space:call $socket (request $rid read-version $uuid $id $limit $lease) 5000)))
+
 ; Explicit grants stay reference-only: supplying one for an observation never
 ; installs it as the account's ambient/default grant.
 (= (space:describe-authorized $socket (space $uuid $id $name $backend $kind $rev $count) $grant)

@@ -373,14 +373,33 @@ order of the IDs' canonical binary encodings. Tests compare reference and f64
 distances on their inputs at absolute or relative tolerance 1e-12. Tolerance
 does not merge nearby distances into a tie. A squared distance too large for f64 yields a failure.
 
-A caller can pass its own MeTTa function in the selector position. It receives
-`(query k eligibleRows)` from one captured revision. Each row has the form
-`(Memory id revision profile vector document metadata)`. The function can use
-additional features, return a different result shape, or apply a different
-tie rule. The supplied query can be any value for that function. The snapshot
-row and lease allowances are explicit. Exceeding an allowance yields a refusal.
-This path materializes the rows and the built-in selectors sort the eligible
-results. It is an exact scan, with no index-speed claim.
+Both built-in selectors use one native index of the raw binary64 rows. A
+compact copy of each direction supplies a certified dot-product interval.
+Squared L2 also uses the original row and query lengths. The scan tests
+eligibility before reading a row's compact codes. It rescans the original
+coordinates wherever the bound can reach the current kth distance, including
+an exact tie. A bounded heap retains at most k results. Unsupported screening
+widths, floating environments, or unsafe squared-distance magnitudes take the
+exact path. The original rows and stored profile remain authoritative.
+
+For a custom score pass `(RankBy scorer)`. The store calls
+`(scorer query row)` once per eligible row, reads a finite numeric distance,
+and uses the same native bounded heap and canonical-ID tie order. Its result has
+the same shape as the two built-in methods. A function that needs joint access
+to all eligible records can still be passed directly as a selector. It receives
+`(query k eligibleRows)` and chooses its own result shape and tie policy.
+Each row has the form `(Memory id revision profile vector document metadata)`.
+
+The durable API captures a cursor on one revision and builds the index in
+pages. Subsequent queries reuse that prepared revision. A revision change
+builds a new projection. The snapshot row and lease allowances are explicit
+and still apply. Use `(Measured method)` to return
+`(RecallAnswer hits (RecallStats examined eligible reranked codeBytes
+certificateBytes exactVectorBytes heapPeak))`. The byte counts account for
+vector and certificate payloads, excluding metadata, temporary buffers and
+transport. For row scorers, `reranked` counts scorer invocations. Use
+`(Reference memory:nearest-l2)` or `(Reference memory:nearest-cosine)` to
+compare against the exhaustive reference on the same captured rows.
 
 A resident collection worker accepts `(MemoryRecall profile query k filter selector)`
 and `MemoryRecallMany` with a list of queries. To admit zero vectors at ingestion,
