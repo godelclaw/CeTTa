@@ -14462,6 +14462,10 @@ static bool import_rooted_library_reference(
     ctx->petta_trusted_library_import_depth--;
     return imported;
 }
+Atom *cetta_library_truth(Arena *arena, bool value) {
+    return eval_current_language_id() == CETTA_LANGUAGE_PETTA
+        ? petta_semantics_boolean_value(arena, value) : atom_bool(arena, value);
+}
 
 void cetta_library_import_observe_begin(CettaLibraryContext *context, CettaImportFailureScope *scope) {
     scope->previous = context->import_failure_scope;

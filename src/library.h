@@ -388,6 +388,10 @@ const CettaLoadedModule *cetta_library_loaded_module_at(const CettaLibraryContex
 
 /* Whether NAME is one of CeTTa's registered libraries, native or built in. */
 bool cetta_library_registered(const char *name);
+
+/* A truth value within a value a native answers, as the running language
+ * writes it: PeTTa's true and false, a grounded boolean elsewhere. */
+Atom *cetta_library_truth(Arena *arena, bool value);
 /* CeTTa's own library file NAME, lib/NAME.metta under the library root, for
  * the lanes that read lib/; false for a NAME that is no plain name or no
  * such file. */
