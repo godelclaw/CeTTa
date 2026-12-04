@@ -26,7 +26,7 @@
               ($headers (llm:v1:headers-value $items))) (llm:v1:checked $headers))
      (((llm:v1:failure $code) (llm:v1:error $code))
       ((Error $source $reason) (llm:v1:error invalid-header-data))
-      ($headers (llm:v1:ok $headers)))))
+      ($checked (llm:v1:ok $checked)))))
 
 (: llm:v1:submit (-> Atom Atom %Undefined% %Undefined% Atom %Undefined% Number Number %Undefined%))
 (= (llm:v1:submit $epoch $correlation $protocol $base $headers $request $timeout $cap)
