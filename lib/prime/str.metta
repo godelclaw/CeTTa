@@ -155,6 +155,22 @@
    (function
      (chain (eval (__cetta_lib_str python-upper $text)) $result (return $result)){$result}))
 
+; CPython 3.12's repr of a text: quoted, with characters that str.isprintable
+; refuses escaped. The text is read as str:python-codepoints reads it.
+(= (str:python-repr $text)
+   (function
+     (chain (eval (__cetta_lib_str python-repr $text)) $result (return $result)){$result}))
+
+; Percent-encoding (RFC 3986): a text's UTF-8 bytes but the unreserved characters
+; and those of SAFE as %XX; and back, with U+FFFD for what is not UTF-8.  See
+; (library uri).
+(= (str:percent-encode $text $safe)
+   (function
+     (chain (eval (__cetta_lib_str percent-encode $text $safe)) $result (return $result)){$result}))
+(= (str:percent-decode $text)
+   (function
+     (chain (eval (__cetta_lib_str percent-decode $text)) $result (return $result)){$result}))
+
 ; The codepoints of a text as a list value of one-codepoint strings, so that
 ; [$c | $rest] matches over its characters.
 (= (str:codepoints $text)

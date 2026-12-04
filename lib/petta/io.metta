@@ -46,3 +46,5 @@
 (= (io:try-status $id) (case (catch (io:status $id)) (((io:progress $handle $phase $age $bytes $quiet) (io:progress $handle $phase $age $bytes $quiet)) ((proc:running $pid $age $out $err) (proc:running $pid $age $out $err)) ((proc:finished $pid $state $code $out $err) (proc:finished $pid $state $code $out $err)) ((timer:status $phase $age) (timer:status $phase $age)) ((Error $source $reason) (io:no-progress)) ($other (io:no-progress)))))
 (: io:try-wait (-> Number Number %Undefined%))
 (= (io:try-wait $id $milliseconds) (case (catch (io:wait $id $milliseconds)) (((io:idle) (io:idle)) ((io:event $received $outcome) (io:event $received $outcome)) ((Error $source $reason) (io:failed)) ($other (io:failed)))))
+(: io:sleep (-> Number %Undefined%))
+(= (io:sleep $milliseconds) (case (io:submit (timer:after $milliseconds)) (((io:pending $id) (case (io:wait $id (+ $milliseconds 60000)) (((io:event $received $rung) ()) ($late $late)))) ($refused $refused))))

@@ -5726,6 +5726,15 @@ static Atom *cetta_library_dispatch_system(CettaLibraryContext *ctx,
                 if (!strcmp(entry->name, name)) return atom_int(a, entry->value);
             return atom_unit(a);
         }
+        /* errno.errorcode: of two names with one value, the later. */
+        if (!strcmp(operation, "errno-name") && nargs == 2) {
+            if (args[1]->kind != ATOM_GROUNDED || args[1]->ground.gkind != GV_INT)
+                return library_signature_error(a, head, args, nargs, "expected an errno value");
+            const char *name = NULL;
+            for (const CettaErrnoName *entry = cetta_errno_names; entry->name; entry++)
+                if (entry->value == args[1]->ground.ival) name = entry->name;
+            return name ? atom_string(a, name) : atom_unit(a);
+        }
         /* os.path.expanduser as CPython 3.12's posixpath has it; see
          * src/expand_user.c. MemoryError is reported, as CPython raises it. */
         if (!strcmp(operation, "expanduser") && nargs == 2) {

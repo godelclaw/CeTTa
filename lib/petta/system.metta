@@ -17,6 +17,7 @@
 (= (system:signal-probe $pid) (__cetta_lib_system_host signal-probe $pid))
 (= (system:platform) (__cetta_lib_system_host platform))
 (= (system:errno-value $name) (__cetta_lib_system_host errno-value $name))
+(= (system:errno-name $value) (__cetta_lib_system_host errno-name $value))
 (= (system:expanduser $path) (__cetta_lib_system_host expanduser $path))
 (= (system:getcwd) (__cetta_lib_system_host getcwd))
 (= (system:tmp-max) (__cetta_lib_system_host tmp-max))

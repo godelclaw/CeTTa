@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""str:python-casefold and str:python-upper against CPython 3.12's str.casefold
-and str.upper, run with Python 3.12: every code point, lone surrogates
+"""str:python-casefold, str:python-upper and str:python-repr against CPython 3.12's
+str.casefold, str.upper and repr, run with Python 3.12: every code point, lone surrogates
 included, and generated texts in each dialect, compared byte for byte; then
 malformed UTF-8 and a non-text are refused.
 
@@ -14,10 +14,10 @@ import unicodedata
 from pathlib import Path
 
 VERSION = "15.0.0"
-METHODS = {"str:python-casefold": str.casefold, "str:python-upper": str.upper}
+METHODS = {"str:python-casefold": str.casefold, "str:python-upper": str.upper, "str:python-repr": repr}
 IMPORTS = "!(import! &self (library str))\n!(import! &self (library fs))\n"
 TEXTS = ["", "ß", "ẞ", "ſlack", "ﬁle", "ﬃ", "ΣΑΣ", "ςΣσ", "İstanbul", "ıi", "ǅ", "Kelvin", "ΐ", "ẗ", "ŉ", "ᾳ",
-         "OpenAI", "ascii-123_XYZ!", "\ud800ß\udfff"]
+         "OpenAI", "ascii-123_XYZ!", "\ud800ß\udfff", "it's", 'say "it\'s"\\ \x7f\x85\xa0\u2028\U000e0001']
 POOL = [0x00DF, 0x017F, 0xFB01, 0xFB03, 0x03A3, 0x03C2, 0x03C3, 0x0130, 0x0131, 0x0049, 0x01C5, 0x212A, 0x1E9E, 0x0390,
         0x03B0, 0x1E97, 0x1F88, 0x1FB3, 0x00B5, 0x0345, 0x0307, 0x0149, 0x0041, 0x0061, 0x0020, 0x0031, 0x10400,
         0x10428, 0xD800, 0xDFFF, 0xE0001]

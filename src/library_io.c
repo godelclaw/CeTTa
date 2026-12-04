@@ -1596,7 +1596,9 @@ static bool io_http_start(CettaIoRuntime *runtime, CettaIoRequest *request,
     for (CettaIoHeader *h = request->headers; h; h = h->next) {
         size_t n = strlen(h->key) + strlen(h->value) + 3;
         headers[i] = cetta_malloc(n);
-        snprintf(headers[i++], n, "%s: %s", h->key, h->value);
+        /* libcurl sends an empty value only as "Name;": "Name:" takes the header out. */
+        if (*h->value) snprintf(headers[i++], n, "%s: %s", h->key, h->value);
+        else snprintf(headers[i++], n, "%s;", h->key);
     }
     /* A saved body must not hold a credential the request sends. */
     const char *guards[16];

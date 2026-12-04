@@ -195,8 +195,8 @@
     {
       "source": "io.metta",
       "output": "io.metta",
-      "source_sha256": "4ab7206eb41deb76ec076deb6d3196fc38263a47a7df95e70c02479226c2d2b6",
-      "output_sha256": "b2ec5a00fffea776fe3ffe09c06ebdac76c2f88022c70def669a3475c50605be",
+      "source_sha256": "978b993a7271d31ab6adb061f66bb25814f5dcf0084f96e9c4777c0f5894eebb",
+      "output_sha256": "3e3112a4963554a56919b7fe7407ab798f4270f9a72fa7f7230f9b85b07dd709",
       "authored": true
     },
     {
@@ -501,10 +501,10 @@
     {
       "source": "path.metta",
       "output": "path.metta",
-      "source_sha256": "590d82f44d7374a7e43ab4171958dcf753432142644e2bfb8ed85dfec60e404f",
-      "output_sha256": "48880607cc5efc1297bc353754bcc9fca1613d97934609e6f57faac7619bcb06",
-      "edits": 8,
-      "code_diagnostics": 6
+      "source_sha256": "75666e60af9241680442c1b3817d6cfe2b9c18cf9d6db5825cd4ed172d665f72",
+      "output_sha256": "62b0d2ac846ec865ecc5036164236a6ed271b9c83a1d1a7c9a2bfa9e196cc915",
+      "edits": 9,
+      "code_diagnostics": 7
     },
     {
       "source": "pf.metta",
@@ -613,18 +613,18 @@
     {
       "source": "str.metta",
       "output": "str.metta",
-      "source_sha256": "ab2915907a67f2471c85935f2d98ad76febf8b5ad0a690d2090ac547daa1d1ad",
-      "output_sha256": "89507876d2181e2f8124a1e850afd50107e3c9b9c57b65a4d88e097301c12a3e",
-      "edits": 71,
+      "source_sha256": "0f7fb4e8e4c308cea0ffe3766baca9273ee5ee05000de5b5139e30e42d815ea1",
+      "output_sha256": "2a0dc08c81b182896ee9a687ce036e1ea6fe67304de9acaf920e22c652d2e134",
+      "edits": 74,
       "code_diagnostics": 0,
       "dialect_replacements": 4
     },
     {
       "source": "system.metta",
       "output": "system.metta",
-      "source_sha256": "6357cb33cf1290963204043f4594bca26ab56075e741dfaba448a8a0d0341c3b",
-      "output_sha256": "dc6c360f1432a343a86d59408067e27b7da43210a2ba65552fd0da107db0a0a0",
-      "edits": 33,
+      "source_sha256": "49fe1b1d2909962d6e5f472ecc28c9f63c20dc9c14c934a06bdd7f773a071047",
+      "output_sha256": "72a9795f8ec9b26a94187b766c96465fe60dab8f3bb35e24bccdbceedabb7882",
+      "edits": 34,
       "code_diagnostics": 0
     },
     {
@@ -656,6 +656,14 @@
       "source_sha256": "f5dc6640fa9589990b7674eb2b29b7042ece47f3eb3bc4a2cc4619b51b73f1b2",
       "output_sha256": "8eda05a5a6b44164e5a5da8ef1fd8267c679898a29c90ebfa9979c403655cc53",
       "edits": 22,
+      "code_diagnostics": 0
+    },
+    {
+      "source": "uri.metta",
+      "output": "uri.metta",
+      "source_sha256": "22a23131ce32e98e6ef89393a3d145875a4ec2b223042300064250590fa1b138",
+      "output_sha256": "bb74c54b943cd7fed748eb7643666d175f408a982627deff1d09a2e7b3b7ebc8",
+      "edits": 11,
       "code_diagnostics": 0
     }
   ],

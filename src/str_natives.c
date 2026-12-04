@@ -446,6 +446,124 @@ static Atom *str_from_python_codepoints(Arena *a, Atom *const *args, CettaStrRef
     return str_from_buffer(a, &out);
 }
 
+/* str.isprintable() of a code point: no category C* and no Z* but the space. */
+static bool str_python_printable(uint32_t code) {
+    if (code < 0x7fu) return code >= 0x20u;
+    char major = cetta_unicode_category15_names[cetta_unicode_category15_values[str_category_run(code)]][0];
+    return major != 'C' && major != 'Z';
+}
+
+/* CPython 3.12's repr() of a text over Unicode 15.0.0: in single quotes unless
+ * it holds one and no double quote; the quote and the backslash escaped, tab,
+ * newline and carriage return as \t \n \r, and every other character that is not
+ * printable as \xhh, \uhhhh or \Uhhhhhhhh. The text is read as
+ * str_python_codepoints reads it. */
+static Atom *str_python_repr(Arena *a, Atom *const *args, CettaStrRefusal *r) {
+    const char *text;
+    size_t len;
+    if (!str_text(args[0], &text, &len))
+        return str_expects(r, "expected text argument");
+    char quote = len && memchr(text, '\'', len) && !memchr(text, '"', len) ? '"' : '\'';
+    CettaByteBuffer out;
+    cetta_byte_buffer_init(&out);
+    str_append(&out, &quote, 1u);
+    size_t kept = 0u;
+    for (size_t at = 0u; at < len;) {
+        uint32_t code, width;
+        if (!cetta_utf8_decode_surrogatepass((const uint8_t *)text, len, at, &code, &width)) {
+            cetta_byte_buffer_free(&out);
+            return str_refuses(r, "StrMalformedUtf8V1", at);
+        }
+        char escape[12];
+        int size = 0;
+        if (code == (uint32_t)quote || code == '\\') size = snprintf(escape, sizeof(escape), "\\%c", (char)code);
+        else if (code == '\t') size = snprintf(escape, sizeof(escape), "\\t");
+        else if (code == '\n') size = snprintf(escape, sizeof(escape), "\\n");
+        else if (code == '\r') size = snprintf(escape, sizeof(escape), "\\r");
+        else if (str_python_printable(code)) size = 0;
+        else if (code <= 0xffu) size = snprintf(escape, sizeof(escape), "\\x%02x", (unsigned)code);
+        else if (code <= 0xffffu) size = snprintf(escape, sizeof(escape), "\\u%04x", (unsigned)code);
+        else size = snprintf(escape, sizeof(escape), "\\U%08x", (unsigned)code);
+        if (size > 0) {
+            str_append(&out, text + kept, at - kept);
+            str_append(&out, escape, (size_t)size);
+            kept = at + width;
+        }
+        at += width;
+    }
+    str_append(&out, text + kept, len - kept);
+    str_append(&out, &quote, 1u);
+    return str_from_buffer(a, &out);
+}
+
+/* Percent-encoding (RFC 3986, section 2.1) as urllib.parse.quote has it: the
+ * UTF-8 bytes of the text, each but the unreserved characters and the ASCII ones
+ * of SAFE as %XX. */
+static Atom *str_percent_encode(Arena *a, Atom *const *args, CettaStrRefusal *r) {
+    const char *text, *safe;
+    size_t len, safe_len;
+    if (!str_text(args[0], &text, &len) || !str_text(args[1], &safe, &safe_len))
+        return str_expects(r, "expected text and the characters to keep");
+    bool keep[256] = {false};
+    for (int c = 0; c < 128; c++)
+        keep[c] = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  c == '-' || c == '.' || c == '_' || c == '~';
+    for (size_t k = 0u; k < safe_len; k++)
+        if (!((unsigned char)safe[k] & 0x80u)) keep[(unsigned char)safe[k]] = true;
+    for (size_t at = 0u; at < len;) {
+        uint32_t code, width;
+        if (!cetta_utf8_decode_one((const uint8_t *)text, len, at, &code, &width))
+            return str_refuses(r, "StrMalformedUtf8V1", at);
+        at += width;
+    }
+    CettaByteBuffer out;
+    cetta_byte_buffer_init(&out);
+    for (size_t at = 0u; at < len; at++) {
+        unsigned char byte = (unsigned char)text[at];
+        char escape[4] = {'%', "0123456789ABCDEF"[byte >> 4], "0123456789ABCDEF"[byte & 15u], 0};
+        if (keep[byte]) str_append(&out, text + at, 1u);
+        else str_append(&out, escape, 3u);
+    }
+    return str_from_buffer(a, &out);
+}
+
+static int str_hex_digit(char c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+         : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* urllib.parse.unquote: each %XX its byte, any other % kept, and U+FFFD for each
+ * maximal subpart that is not UTF-8. */
+static Atom *str_percent_decode(Arena *a, Atom *const *args, CettaStrRefusal *r) {
+    const char *text;
+    size_t len;
+    if (!str_text(args[0], &text, &len))
+        return str_expects(r, "expected text argument");
+    CettaByteBuffer bytes, out;
+    cetta_byte_buffer_init(&bytes);
+    cetta_byte_buffer_init(&out);
+    for (size_t at = 0u; at < len; at++) {
+        int high = text[at] == '%' && at + 2u < len ? str_hex_digit(text[at + 1u]) : -1;
+        int low = high >= 0 ? str_hex_digit(text[at + 2u]) : -1;
+        char byte = low >= 0 ? (char)(high * 16 + low) : text[at];
+        str_append(&bytes, &byte, 1u);
+        if (low >= 0) at += 2u;
+    }
+    const uint8_t *raw = (const uint8_t *)bytes.bytes;
+    for (size_t at = 0u; at < bytes.len;) {
+        uint32_t code, width;
+        if (cetta_utf8_decode_one(raw, bytes.len, at, &code, &width)) {
+            str_append(&out, bytes.bytes + at, width);
+            at += width;
+        } else {
+            str_append(&out, "\xef\xbf\xbd", 3u);
+            at += cetta_utf8_maximal_subpart(raw, bytes.len, at);
+        }
+    }
+    cetta_byte_buffer_free(&bytes);
+    return str_from_buffer(a, &out);
+}
+
 static bool lower15_has(const uint32_t *starts, size_t count, uint32_t code) {
     size_t low = 0u, high = count;
     while (low < high) {
@@ -2047,6 +2165,9 @@ static const CettaStrNative str_natives[] = {
     {"python-lower", 1u, 0u, str_python_lower, CETTA_STR_RESULT_ATOM},
     {"python-casefold", 1u, 0u, str_python_casefold, CETTA_STR_RESULT_ATOM},
     {"python-upper", 1u, 0u, str_python_upper, CETTA_STR_RESULT_ATOM},
+    {"python-repr", 1u, 0u, str_python_repr, CETTA_STR_RESULT_ATOM},
+    {"percent-encode", 2u, 0u, str_percent_encode, CETTA_STR_RESULT_ATOM},
+    {"percent-decode", 1u, 0u, str_percent_decode, CETTA_STR_RESULT_ATOM},
     {"codepoints", 1u, 0u, str_codepoints, CETTA_STR_RESULT_STRUCTURE},
     {"from-codepoints", 1u, 1u << 0, str_from_codepoints, CETTA_STR_RESULT_ATOM},
     {"is-all-in", 2u, 0u, str_all_in, CETTA_STR_RESULT_ATOM},

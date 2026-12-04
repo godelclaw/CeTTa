@@ -367,3 +367,13 @@
       ((io:event $received $outcome) (return (io:event $received $outcome)))
       ((Error $source $reason) (return (io:failed)))
       ($other (return (io:failed))))){$received $outcome $source $reason $other}))
+
+; () once the milliseconds have passed; other requests go on meanwhile.
+(: io:sleep (-> Number %Undefined%))
+(= (io:sleep $milliseconds)
+   (function (case (io:submit (timer:after $milliseconds))
+     (((io:pending $id)
+       (case (io:wait $id (+ $milliseconds 60000))
+         (((io:event $received $rung) (return ()))
+          ($late (return $late)))))
+      ($refused (return $refused)))){$id $received $rung $late $refused}))

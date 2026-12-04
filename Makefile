@@ -37634,13 +37634,19 @@ test-python-lower-v1: $(BIN) tests/support/check_python_lower_v1.py src/python_l
 	@$(PYTHON_LOWER_TEST_PYTHON) tools/generate_python_lower15.py src/python_lower15.h --check
 	@$(PYTHON_LOWER_TEST_PYTHON) tests/support/check_python_lower_v1.py ./$(BIN)
 
-# str:python-casefold and str:python-upper against CPython 3.12's own
-# str.casefold and str.upper (Unicode 15.0.0).
+# str:python-casefold, str:python-upper and str:python-repr against CPython 3.12's
+# own str.casefold, str.upper and repr (Unicode 15.0.0).
 .PHONY: test-python-case-v1
 SUITE_CORRECTNESS_GATES += test-python-case-v1
 test-python-case-v1: $(BIN) tests/support/check_python_case_v1.py src/python_case15.h tools/generate_python_case15.py
 	@$(PYTHON_LOWER_TEST_PYTHON) tools/generate_python_case15.py src/python_case15.h --check
 	@$(PYTHON_LOWER_TEST_PYTHON) tests/support/check_python_case_v1.py ./$(BIN)
+
+# (library uri) against Python's urllib.parse and the examples of RFC 3986.
+.PHONY: test-uri-v1
+SUITE_CORRECTNESS_GATES += test-uri-v1
+test-uri-v1: $(BIN) lib/uri.metta tests/support/check_uri_v1.py
+	@python3 tests/support/check_uri_v1.py ./$(BIN)
 
 .PHONY: test-expanduser-v1
 SUITE_CORRECTNESS_GATES += test-expanduser-v1

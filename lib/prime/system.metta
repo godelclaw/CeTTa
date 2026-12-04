@@ -70,6 +70,10 @@
 (= (system:errno-value $name)
    (function (chain (eval (__cetta_lib_system_host errno-value $name)) $result
      (return $result)){$result}))
+; errno.errorcode: the name Python's errno module gives a value, or ().
+(= (system:errno-name $value)
+   (function (chain (eval (__cetta_lib_system_host errno-name $value)) $result
+     (return $result)){$result}))
 ; os.path.expanduser: "~" alone or before "/" becomes $HOME when it is set
 ; (even empty), else the account's home from the account database; "~name"
 ; becomes that account's home. An account that cannot be found leaves the path

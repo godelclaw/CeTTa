@@ -803,7 +803,9 @@ static CettaHttpWorkerStatus measure_request(const CettaHttpRequest *r, size_t *
     }
     for (size_t i=0;i<r->header_count;++i) {
         const char *h=r->headers[i];
-        if (!h || strnlen(h,8193)>8192 || !strchr(h,':') || strpbrk(h,"\r\n")) return HTTP_WORKER_INVALID;
+        size_t n=h?strnlen(h,8193):0u;
+        /* "Name: value", or "Name;" for an empty value. */
+        if (!n || n>8192 || (!strchr(h,':') && h[n-1u]!=';') || strpbrk(h,"\r\n")) return HTTP_WORKER_INVALID;
         total+=strlen(h)+1;
     }
     *bytes=total; return HTTP_WORKER_OK;

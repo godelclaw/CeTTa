@@ -7,6 +7,8 @@
      reflection still blocked even after NUL
   3. lib/io: client & accepted-server (ws:ping CONN [PAYLOAD]) -> (ws:ping-sent CONN)
      delivering real RFC 6455 Ping frames (opcode 0x9) and refusing >125 bytes
+  4. lib/io: io:sleep takes the time asked and answers ()
+  5. lib/io: an HTTP header with an empty value is sent
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -565,6 +568,59 @@ def test_ws_ping(binary: Path) -> tuple[int, int]:
     return checks, failures
 
 
+def test_sleep(binary: Path) -> tuple[int, int]:
+    failures = 0
+    for dialect in ("he", "petta", "prime"):
+        imp = "!(import! &self (library io))\n"
+        if dialect == "prime":
+            imp = "(scope:profile lexical-fresh per-call reference)\n" + imp
+        spent = []
+        for wait in (0, 400):
+            start = time.monotonic()
+            out = run_cetta(binary, dialect, imp + "!(io:sleep %d)\n" % wait)
+            spent.append(time.monotonic() - start)
+            answers = parse_lines(dialect, out.stdout)
+            if answers[-1:] != ["()"]:
+                failures += 1
+                print(f"FAIL io:sleep {wait} in {dialect}: {answers} {out.stderr[-300:]}", file=sys.stderr)
+        if spent[1] < 0.4:
+            failures += 1
+            print(f"FAIL io:sleep 400 in {dialect} took {spent[1]:.3f} s", file=sys.stderr)
+    return 9, failures
+
+
+def test_empty_header(binary: Path) -> tuple[int, int]:
+    seen: list[object] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            seen.append((self.headers.get("X-Empty"), self.headers.get("X-Full")))
+            self.send_response(204)
+            self.end_headers()
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    failures = 0
+    try:
+        for dialect in ("he", "petta", "prime"):
+            imp = "!(import! &self (library io))\n"
+            if dialect == "prime":
+                imp = "(scope:profile lexical-fresh per-call reference)\n" + imp
+            seen.clear()
+            request = ('(http:request "GET" "http://127.0.0.1:%d/" ((http:header "X-Empty" "") (http:header "X-Full" "v")) "" 5000 65536)'
+                       % srv.server_address[1])
+            run_cetta(binary, dialect, imp + "!(let (io:pending $id) (io:submit %s) (io:wait $id 5000))\n" % request)
+            if seen != [("", "v")]:
+                failures += 1
+                print(f"FAIL empty header in {dialect}: {seen}", file=sys.stderr)
+    finally:
+        srv.shutdown()
+    return 3, failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("binary", type=Path)
@@ -572,7 +628,7 @@ def main() -> int:
     binary = args.binary.resolve()
     total_c = 0
     total_f = 0
-    for fn in (test_crypto_primitives, test_http_binary, test_ws_ping):
+    for fn in (test_crypto_primitives, test_http_binary, test_ws_ping, test_sleep, test_empty_header):
         c, f = fn(binary)
         total_c += c
         total_f += f
