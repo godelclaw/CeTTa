@@ -20,7 +20,9 @@
 #include "decimal_integer.h"
 #include "float_natives.h"
 #include "str_natives.h"
+#include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,6 +30,34 @@
 #include <stdlib.h>
 #include <string.h>
 #include <yaml.h>
+
+/* libyaml, found when a program first reads YAML: a linked library costs every
+ * process its relocations at start.  Elsewhere than on Linux it is linked. */
+#define YAML_FUNCTIONS(X) X(parser_initialize) X(parser_delete) X(parser_set_input_string) X(parser_parse) X(event_delete)
+static struct {
+#define YAML_FIELD(name) __typeof__(&yaml_##name) name;
+    YAML_FUNCTIONS(YAML_FIELD)
+#undef YAML_FIELD
+    bool ready;
+} g_yaml;
+static pthread_once_t g_yaml_once = PTHREAD_ONCE_INIT;
+
+static void yaml_find(void) {
+#ifdef __linux__
+    void *library = dlopen("libyaml-0.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!library) return;
+#define YAML_LOOKUP(name) if (!(*(void **)&g_yaml.name = dlsym(library, "yaml_" #name))) return;
+#else
+#define YAML_LOOKUP(name) g_yaml.name = yaml_##name;
+#endif
+    YAML_FUNCTIONS(YAML_LOOKUP)
+    g_yaml.ready = true;
+}
+
+static bool yaml_available(void) {
+    pthread_once(&g_yaml_once, yaml_find);
+    return g_yaml.ready;
+}
 
 /* ── lists and tables of node numbers ──────────────────────────────────── */
 
@@ -480,11 +510,11 @@ static bool compose(Document *document, yaml_parser_t *parser) {
     bool done = false, ok = true;
     while (ok && !done) {
         yaml_event_t event;
-        if (!yaml_parser_parse(parser, &event)) {
+        if (!g_yaml.parser_parse(parser, &event)) {
             ok = parser_problem(document, parser);
         } else {
             ok = compose_event(document, &event, &open, &done);
-            yaml_event_delete(&event);
+            g_yaml.event_delete(&event);
         }
     }
     free(open.at);
@@ -1103,18 +1133,19 @@ static bool next_document(Document *document, yaml_parser_t *parser, bool *found
     yaml_event_type_t type;
     do {
         yaml_event_t event;
-        if (!yaml_parser_parse(parser, &event)) return parser_problem(document, parser);
+        if (!g_yaml.parser_parse(parser, &event)) return parser_problem(document, parser);
         type = event.type;
-        yaml_event_delete(&event);
+        g_yaml.event_delete(&event);
     } while (type == YAML_STREAM_START_EVENT);
     *found = type == YAML_DOCUMENT_START_EVENT;
     return true;
 }
 
 static Atom *load(Arena *arena, const char *text, size_t length, bool all) {
+    if (!yaml_available()) return failed(arena, "yaml:unavailable", "libyaml-0.so.2 is not installed");
     yaml_parser_t parser;
-    if (!yaml_parser_initialize(&parser)) return failed(arena, "yaml:capacity", "out of memory");
-    yaml_parser_set_input_string(&parser, (const unsigned char *)text, length);
+    if (!g_yaml.parser_initialize(&parser)) return failed(arena, "yaml:capacity", "out of memory");
+    g_yaml.parser_set_input_string(&parser, (const unsigned char *)text, length);
     Atom **values = NULL, *answer = NULL;
     size_t count = 0u, capacity = 0u;
     for (bool found = true; found && !answer;) {
@@ -1139,7 +1170,7 @@ static Atom *load(Arena *arena, const char *text, size_t length, bool all) {
         answer = atom_expr2(arena, atom_symbol(arena, "YamlDocumentsV1"), atom_expr(arena, values, (CettaExprLen)count));
     if (!answer) answer = count ? values[0] : atom_symbol(arena, "YamlNullV1");
     free(values);
-    yaml_parser_delete(&parser);
+    g_yaml.parser_delete(&parser);
     return answer;
 }
 

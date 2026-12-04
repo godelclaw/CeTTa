@@ -555,7 +555,8 @@ ZLIB_CFLAGS := $(shell pkg-config --cflags zlib 2>/dev/null)
 ZLIB_LDFLAGS := $(shell pkg-config --libs zlib 2>/dev/null || printf '%s' -lz)
 endif
 
-# (library yaml) reads YAML with libyaml (yaml-0.1) when it is present.
+# (library yaml) reads YAML with libyaml (yaml-0.1) when it is present.  On Linux
+# a program finds it on first use, and the link keeps no reference to it.
 ENABLE_YAML ?= auto
 ifneq ($(filter $(ENABLE_YAML),auto 0 1),$(ENABLE_YAML))
 $(error ENABLE_YAML must be auto, 0, or 1)
