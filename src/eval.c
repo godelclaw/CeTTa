@@ -45081,97 +45081,22 @@ static bool petta_try_boolean_relation(
     return true;
 }
 
-static bool petta_try_is_alpha_member(
-    Space *s, Arena *a, Atom *call, PeTTaForm form, int fuel,
-    const Bindings *current_env, OutcomeSet *outcomes) {
-    if (eval_current_language_id() != CETTA_LANGUAGE_PETTA ||
-        form != PETTA_FORM_IS_ALPHA_MEMBER) {
-        return false;
-    }
-
-    Bindings empty;
-    bindings_init(&empty);
-    if (!s || !a || !call || call->kind != ATOM_EXPR ||
-        call->expr.len != 3u) {
-        if (call)
-            outcome_set_add(outcomes, call, &empty);
-        return true;
-    }
-
-    Atom *arguments[2] = {
-        call->expr.elems[1],
-        call->expr.elems[2],
+/* PeTTa evaluates the arguments of a forall generator before it runs, so
+ * superpose ranges over what a call returns. */
+static Atom *petta_forall_generator(Arena *a, Atom *generator) {
+    if (generator->kind != ATOM_EXPR)
+        return atom_expr(a, &generator, 1u);
+    if (generator->expr.len != 2u ||
+        !atom_is_symbol_id(generator->expr.elems[0], g_builtin_syms.superpose) ||
+        generator->expr.elems[1]->kind != ATOM_EXPR ||
+        generator->expr.elems[1]->expr.len == 0u)
+        return generator;
+    Atom *value = atom_var_with_id(a, "$__generator", fresh_var_id());
+    Atom *elements[4] = {
+        atom_symbol_id(a, g_builtin_syms.let), value, generator->expr.elems[1],
+        atom_expr2(a, generator->expr.elems[0], value),
     };
-    Atom *evaluated[2] = {NULL, NULL};
-    Bindings base;
-    bindings_init(&base);
-    if (current_env && !bindings_copy(&base, current_env))
-        return true;
-
-    ResultBindSet tuples;
-    rb_set_init(&tuples);
-    interpret_tuple(
-        s, a, arguments, 2u, 0u, evaluated, &base, NULL, fuel, &tuples,
-        NULL, 0u, NULL, NULL);
-    bindings_free(&base);
-
-    for (CettaCount tuple_index = 0u;
-         tuple_index < tuples.len; tuple_index++) {
-        Atom *tuple =
-            outcome_atom_materialize(a, &tuples.items[tuple_index]);
-        if (!tuple)
-            continue;
-        if (atom_is_error(tuple)) {
-            outcome_set_add_existing(
-                outcomes, &tuples.items[tuple_index]);
-            continue;
-        }
-        if (tuple->kind != ATOM_EXPR || tuple->expr.len != 2u)
-            continue;
-
-        Atom *pattern = tuple->expr.elems[0];
-        Atom *list = tuple->expr.elems[1];
-        bool matched = false;
-        if (list->kind == ATOM_EXPR) {
-            for (CettaExprIndex item_index = 0u;
-                 item_index < list->expr.len; item_index++) {
-                Atom *item = list->expr.elems[item_index];
-                /* PeTTa's source predicate explicitly prevents a free query
-                 * variable from matching a non-variable list item. */
-                if (pattern->kind == ATOM_VAR &&
-                    item->kind != ATOM_VAR) {
-                    continue;
-                }
-                Bindings trial;
-                if (!bindings_clone(
-                        &trial, &tuples.items[tuple_index].env)) {
-                    continue;
-                }
-                Atom *left =
-                    bindings_apply_if_vars(&trial, a, pattern);
-                Atom *right =
-                    bindings_apply_if_vars(&trial, a, item);
-                if (match_atoms(left, right, &trial, a)) {
-                    outcome_set_add(
-                        outcomes,
-                        petta_semantics_boolean_value(a, true),
-                        &trial);
-                    matched = true;
-                    bindings_free(&trial);
-                    break;
-                }
-                bindings_free(&trial);
-            }
-        }
-        if (!matched) {
-            outcome_set_add(
-                outcomes,
-                petta_semantics_boolean_value(a, false),
-                &tuples.items[tuple_index].env);
-        }
-    }
-    outcome_set_free(&tuples);
-    return true;
+    return atom_expr(a, elements, 4u);
 }
 
 static bool petta_try_msort(
@@ -77871,7 +77796,6 @@ static PettaMachineHostMode petta_eval_machine_classify_host(
          petta_semantics_is_native_stdlib_call(
              atom_symbol_current_id(head), expression->expr.len - 1u)) ||
         form == PETTA_FORM_SECOND_FROM_PAIR ||
-        form == PETTA_FORM_IS_ALPHA_MEMBER ||
         form == PETTA_FORM_LAMBDA) {
         return PETTA_MACHINE_HOST_READY_APPLICATION;
     }
@@ -85292,6 +85216,7 @@ static inline __attribute__((always_inline)) bool petta_eval_machine_admits_root
            form == PETTA_FORM_ADD_TRANSLATOR_RULE ||
            form == PETTA_FORM_REMOVE_TRANSLATOR_RULE ||
            form == PETTA_FORM_IS_MEMBER ||
+           form == PETTA_FORM_IS_ALPHA_MEMBER ||
            form == PETTA_FORM_MAP_ATOM ||
            form == PETTA_FORM_MAPLIST ||
            form == PETTA_FORM_FOLDL ||
@@ -101438,11 +101363,6 @@ static __attribute__((noinline)) MettaDispatchResult metta_petta_dispatch(
             return METTA_DISPATCH_HANDLED;
         }
 
-        if (petta_try_is_alpha_member(
-                s, a, (*call), petta_form, fuel, CURRENT_ENV, os)) {
-            return METTA_DISPATCH_HANDLED;
-        }
-
         if (petta_try_alpha_unique(
                 s, a, (*call), petta_form, fuel, CURRENT_ENV, os)) {
             return METTA_DISPATCH_HANDLED;
@@ -101549,11 +101469,7 @@ static __attribute__((noinline)) MettaDispatchResult metta_petta_dispatch(
 
             OutcomeSet generated;
             outcome_set_init(&generated);
-            Atom *generator = expr_arg((*call), 0u);
-            if (generator->kind != ATOM_EXPR) {
-                generator = atom_expr(
-                    a, &generator, 1u);
-            }
+            Atom *generator = petta_forall_generator(a, expr_arg((*call), 0u));
             metta_eval_bind(s, a, generator, fuel, &generated);
 
             if (eval_failure_values() && ai_forward_first_failure(
@@ -108200,11 +108116,6 @@ prime_need_next_strict_argument: ;
             return;
         }
 
-        if (petta_try_is_alpha_member(
-                s, a, atom, petta_form, fuel, CURRENT_ENV, os)) {
-            return;
-        }
-
         if (petta_try_alpha_unique(
                 s, a, atom, petta_form, fuel, CURRENT_ENV, os)) {
             return;
@@ -108311,11 +108222,7 @@ prime_need_next_strict_argument: ;
 
             OutcomeSet generated;
             outcome_set_init(&generated);
-            Atom *generator = expr_arg(atom, 0u);
-            if (generator->kind != ATOM_EXPR) {
-                generator = atom_expr(
-                    a, &generator, 1u);
-            }
+            Atom *generator = petta_forall_generator(a, expr_arg(atom, 0u));
             metta_eval_bind(s, a, generator, fuel, &generated);
 
             if (eval_failure_values() && ai_forward_first_failure(

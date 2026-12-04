@@ -336,6 +336,7 @@ typedef enum {
     PETTA_GOAL_PATTERN_CONTROL_READY,
     PETTA_GOAL_PAIR_SELECT,
     PETTA_GOAL_MEMBER_READY,
+    PETTA_GOAL_ALPHA_MEMBER_READY,
     PETTA_GOAL_IF_SELECT,
     PETTA_GOAL_CASE_SELECT,
     PETTA_GOAL_TEST_COMPARE,
@@ -703,6 +704,7 @@ static void petta_machine_record_goal_class(
     case PETTA_GOAL_MATCH_CONJUNCTION_NEXT:
     case PETTA_GOAL_PAIR_SELECT:
     case PETTA_GOAL_MEMBER_READY:
+    case PETTA_GOAL_ALPHA_MEMBER_READY:
         stats->collection_goal_transitions++;
         return;
     case PETTA_GOAL_BOOLEAN_READY:
@@ -37717,6 +37719,68 @@ static Atom *petta_machine_constant_sum_count(
                      scaled, initial) : NULL;
 }
 
+/* An expression with one element replaced. */
+static Atom *petta_machine_with_element(
+    PettaMachineImpl *machine, Atom *expression, CettaExprIndex position, Atom *element) {
+    Atom **elements = arena_alloc(
+        &machine->heap, sizeof(*elements) * (size_t)expression->expr.len);
+    if (!elements)
+        return NULL;
+    memcpy(elements, expression->expr.elems,
+           sizeof(*elements) * (size_t)expression->expr.len);
+    elements[position] = element;
+    return atom_expr(&machine->heap, elements, expression->expr.len);
+}
+
+/* Whether an argument holds a call.  A list's first element may be one too. */
+static bool petta_machine_argument_calls(
+    PettaMachineImpl *machine, Atom *argument) {
+    return argument->kind == ATOM_EXPR && argument->expr.len > 0u &&
+           (!petta_machine_is_rigid_data(machine, argument) ||
+            petta_machine_argument_calls(machine, argument->expr.elems[0]));
+}
+
+/* PeTTa evaluates the arguments of a foldall generator before the fold, so
+ * superpose ranges over what a call returns, and each answer of an argument has
+ * a fold of its own.  The form with the first argument that holds a call bound
+ * by a let, or NULL when none does or the generator's head is no function: a
+ * special form runs as written. */
+static Atom *petta_machine_generator_arguments(
+    PettaMachineImpl *machine, Atom *expression, const PettaPlanNode *plan) {
+    Atom *generator = expression->expr.elems[2];
+    const PettaPlanNode *generator_plan = petta_plan_child(plan, 2u);
+    if (generator->kind != ATOM_EXPR || generator->expr.len < 2u ||
+        generator->expr.elems[0]->kind != ATOM_SYMBOL)
+        return NULL;
+    SymbolId head = atom_symbol_current_id(generator->expr.elems[0]);
+    if (head == g_builtin_syms.match || head == g_builtin_syms.let ||
+        head == g_builtin_syms.let_star)
+        return NULL;
+    if (head != g_builtin_syms.superpose &&
+        !petta_machine_has_equations(machine, head) &&
+        (!machine->host.classify ||
+         machine->host.classify(machine->host.context, machine->space, generator) !=
+             PETTA_MACHINE_HOST_STRICT_APPLICATION))
+        return NULL;
+    for (CettaExprIndex i = 1u; i < generator->expr.len; i++) {
+        Atom *argument = generator->expr.elems[i];
+        const PettaPlanNode *argument_plan = petta_plan_child(generator_plan, i);
+        if ((argument_plan && argument_plan->role == PETTA_PLAN_VALUE) ||
+            !petta_machine_argument_calls(machine, argument))
+            continue;
+        Atom *value = petta_fresh_variable(machine);
+        Atom *run = value ? petta_machine_with_element(
+                                machine, generator, i, value) : NULL;
+        Atom *form = run ? petta_machine_with_element(
+                               machine, expression, 2u, run) : NULL;
+        Atom *let_form[4] = {
+            atom_symbol_id(&machine->heap, g_builtin_syms.let), value, argument, form,
+        };
+        return form ? atom_expr(&machine->heap, let_form, 4u) : NULL;
+    }
+    return NULL;
+}
+
 /* A foldall generator's answers, each normalized as the fold observes it:
  * `(chain Generator $raw (eval $raw))`. */
 static Atom *petta_machine_foldall_chain(
@@ -39463,15 +39527,17 @@ static bool petta_machine_dispatch_solve(
      * counts without binding anything: `(foldall + (match S P c) i)` is
      * `(+ (* c (size-atom (collapse (match S P c)))) i)`.  The initial value
      * is a literal, so no effect is reordered. */
-    Atom *counted = form == PETTA_FORM_FOLDALL && nargs == 3u
+    Atom *lowered = form == PETTA_FORM_FOLDALL && nargs == 3u
         ? petta_machine_constant_sum_count(machine, expression) : NULL;
-    if (counted) {
-        const PettaPlanNode *counted_plan = machine->host.translate_source
-            ? petta_machine_translate_source(machine, counted)
+    if (!lowered && form == PETTA_FORM_FOLDALL && nargs == 3u)
+        lowered = petta_machine_generator_arguments(machine, expression, plan);
+    if (lowered) {
+        const PettaPlanNode *lowered_plan = machine->host.translate_source
+            ? petta_machine_translate_source(machine, lowered)
             : NULL;
-        if (!counted_plan ||
+        if (!lowered_plan ||
             !petta_push_solve_planned(
-                machine, counted, expected, goal->barrier, counted_plan)) {
+                machine, lowered, expected, goal->barrier, lowered_plan)) {
             *failure = PETTA_MACHINE_STEP_CAPACITY;
             return false;
         }
@@ -40300,11 +40366,13 @@ static bool petta_machine_dispatch_solve(
             expression->expr.elems[2], expected, goal->barrier, failure);
     }
 
-    if (form == PETTA_FORM_IS_MEMBER && nargs == 2u) {
+    if ((form == PETTA_FORM_IS_MEMBER ||
+         form == PETTA_FORM_IS_ALPHA_MEMBER) && nargs == 2u) {
         if (!petta_push_evaluated_expression_planned(
                 machine, expression, expected,
-                PETTA_GOAL_MEMBER_READY, 1u,
-                goal->barrier, plan)) {
+                form == PETTA_FORM_IS_MEMBER
+                    ? PETTA_GOAL_MEMBER_READY : PETTA_GOAL_ALPHA_MEMBER_READY,
+                1u, goal->barrier, plan)) {
             *failure = PETTA_MACHINE_STEP_CAPACITY;
             return false;
         }
@@ -40954,6 +41022,7 @@ static bool petta_goal_runs_dispatched_body(PettaGoalKind kind) {
     case PETTA_GOAL_MATCH_SPACE_READY:
     case PETTA_GOAL_PATTERN_SPACE_READY:
     case PETTA_GOAL_MEMBER_READY:
+    case PETTA_GOAL_ALPHA_MEMBER_READY:
     case PETTA_GOAL_HOST_STRICT_READY:
     case PETTA_GOAL_HOST_READY:
     case PETTA_GOAL_EXTENSION_READY:
@@ -43064,7 +43133,8 @@ static bool petta_machine_dispatch_goal(
     if (goal.kind == PETTA_GOAL_PAIR_SELECT) {
         if (!first || !second || goal.choice_index > 1u)
             return false;
-        if (first->kind == ATOM_VAR) {
+        if (first->kind == ATOM_VAR ||
+            petta_semantics_is_open_cons_value(first)) {
             Atom *other = petta_fresh_variable(machine);
             if (!other)
                 return false;
@@ -43116,6 +43186,51 @@ static bool petta_machine_dispatch_goal(
         return petta_machine_start_member_choice(
             machine, first->expr.elems[1], items, second,
             goal.barrier);
+    }
+
+    if (goal.kind == PETTA_GOAL_ALPHA_MEMBER_READY) {
+        if (!first || first->kind != ATOM_EXPR ||
+            first->expr.len != 3u) {
+            return false;
+        }
+        /* is-alpha-member takes the first member that unifies, and for a
+         * variable the first that is one.  An unbound tail has room for it. */
+        Atom *needle = first->expr.elems[1];
+        Atom *items = petta_machine_list_elements(
+            machine, first->expr.elems[2]);
+        uint64_t prefix_length = 0u;
+        Atom *open_tail = NULL;
+        if (!items)
+            return false;
+        PettaListShape shape = petta_machine_list_shape(
+            machine, items, &prefix_length, &open_tail);
+        items = shape == PETTA_LIST_CLOSED
+            ? petta_machine_materialize_list(machine, items)
+            : petta_machine_list_prefix(
+                  machine, items, prefix_length);
+        if (!items || items->kind != ATOM_EXPR) {
+            *failure = PETTA_MACHINE_STEP_CAPACITY;
+            return false;
+        }
+        for (CettaExprIndex i = 0u; i < items->expr.len; i++) {
+            Atom *item = items->expr.elems[i];
+            if ((needle->kind != ATOM_VAR || item->kind == ATOM_VAR) &&
+                petta_machine_unify(machine, needle, item)) {
+                return petta_machine_boolean(machine, true, second);
+            }
+        }
+        if (shape == PETTA_LIST_OPEN) {
+            Atom *rest = petta_fresh_variable(machine);
+            Atom *cell = rest ? petta_semantics_open_cons_value(
+                                    &machine->heap, needle, rest) : NULL;
+            if (!cell) {
+                *failure = PETTA_MACHINE_STEP_CAPACITY;
+                return false;
+            }
+            if (petta_machine_unify(machine, open_tail, cell))
+                return petta_machine_boolean(machine, true, second);
+        }
+        return petta_machine_boolean(machine, false, second);
     }
 
     if (goal.kind == PETTA_GOAL_TEST_COMPARE) {
