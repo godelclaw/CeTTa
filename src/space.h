@@ -1930,6 +1930,11 @@ bool space_remove_atom_ids_batch(Space *s, const AtomId *atom_ids,
 bool space_remove_occurrence_mask_stable(
     Space *s, const uint8_t *remove_mask, CettaCount mask_len,
     CettaCount *out_removed);
+/* Remove one occurrence of each of ATOMS, as space_remove does, in one such
+ * contraction: the rows that stay keep their order.  GONE[i] tells whether
+ * ATOMS[i] was there.  False, having removed nothing, when a contraction cannot
+ * be applied. */
+bool space_remove_atoms_in_order(Space *s, Atom *const *atoms, size_t count, bool *gone);
 
 /* One prepared primitive store effect.  This is the publication role shared
  * by add/remove adapters and transform's ordered takes/routing, conceptually

@@ -16684,6 +16684,72 @@ bool space_remove_occurrence_mask_stable(
         s, remove_mask, mask_len, out_removed, false);
 }
 
+typedef struct {
+    AtomId id;
+    size_t index;
+} SpaceSoughtAtom;
+
+static int space_sought_compare(const void *left, const void *right) {
+    const SpaceSoughtAtom *a = left, *b = right;
+    if (a->id != b->id) return a->id < b->id ? -1 : 1;
+    return a->index < b->index ? -1 : a->index > b->index;
+}
+
+/* The first entry of SOUGHT (sorted) for ID that GONE does not have yet. */
+static SpaceSoughtAtom *space_sought_find(SpaceSoughtAtom *sought, size_t count, AtomId id, const bool *gone) {
+    size_t low = 0u, high = count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2u;
+        if (sought[middle].id < id) low = middle + 1u;
+        else high = middle;
+    }
+    while (low < count && sought[low].id == id && gone[sought[low].index]) low++;
+    return low < count && sought[low].id == id ? &sought[low] : NULL;
+}
+
+bool space_remove_atoms_in_order(Space *s, Atom *const *atoms, size_t count, bool *gone) {
+    CETTA_SCOPED_SHARED_TRANSITION(removal);
+    if (!s || !s->native.universe || (count && (!atoms || !gone))) return false;
+    if (count) memset(gone, 0, count * sizeof(*gone));
+    CettaCount length = space_length64(s);
+    if (!count || !length) return true;
+    if (length > SIZE_MAX || count > SIZE_MAX / sizeof(SpaceSoughtAtom)) return false;
+    SpaceSoughtAtom *sought = malloc(count * sizeof(*sought));
+    uint8_t *mask = calloc((size_t)length, 1u);
+    size_t known = 0u, found = 0u;
+    for (size_t i = 0u; sought && i < count; i++) {
+        AtomId id = term_universe_lookup_atom_id(s->native.universe, atoms[i]);
+        if (id != CETTA_ATOM_ID_NONE) sought[known++] = (SpaceSoughtAtom){.id = id, .index = i};
+    }
+    if (sought) qsort(sought, known, sizeof(*sought), space_sought_compare);
+    for (CettaIndex row = space_imported_length(s); sought && mask && row < length && found < known; row++) {
+        SpaceSoughtAtom *entry = space_sought_find(sought, known, space_get_atom_id_at64(s, row), gone);
+        if (!entry) continue;
+        gone[entry->index] = true;
+        mask[row] = 1u;
+        found++;
+    }
+    /* A row whose id is another for an equal atom, as one that holds a closure,
+     * is sought as space_remove seeks it. */
+    for (size_t i = 0u; sought && mask && found < count && i < count; i++) {
+        SpaceRemovalSearch search;
+        if (gone[i] || !space_removal_search_init(s, &search) || search.end != length) continue;
+        SpaceRemovalSearchStep step;
+        do step = space_removal_search_step(&search, atoms[i], space_representation_equal, atom_alpha_eq_checked, mask, length);
+        while (step == SPACE_REMOVAL_PROGRESS);
+        if (step != SPACE_REMOVAL_SELECTED) continue;
+        gone[i] = true;
+        mask[search.selected] = 1u;
+        found++;
+    }
+    CettaCount removed = 0u;
+    bool ok = sought && mask && (!found || space_remove_occurrence_mask_stable(s, mask, length, &removed));
+    if (!ok) memset(gone, 0, count * sizeof(*gone));
+    free(mask);
+    free(sought);
+    return ok;
+}
+
 CettaCount space_length64(const Space *s) {
     if (!s)
         return 0;

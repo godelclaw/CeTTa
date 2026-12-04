@@ -27288,6 +27288,17 @@ test-lib-memory-collection-upsert: $(BIN)
 	echo "PASS: an identical upsert keeps its memory row"
 SUITE_CORRECTNESS_GATES += test-lib-memory-collection-upsert
 
+# What PeTTa answers: an import keeps the order of the rows around it.
+.PHONY: test-petta-import-order
+test-petta-import-order: $(BIN)
+	@actual=$$(timeout 60 ./$(BIN) --lang petta --profile extended --quiet tests/petta_import_order/main.metta 2>&1 \
+		| grep -v '^true$$' || true); \
+	if [ "$$actual" != "$$(cat tests/petta_import_order/main.expected)" ]; then \
+		echo "FAIL: an import moves the rows of its space"; printf '%s\n' "$$actual"; exit 1; \
+	fi; \
+	echo "PASS: an import keeps the order of the rows around it"
+SUITE_CORRECTNESS_GATES += test-petta-import-order
+
 test-lib-prolog: $(BIN)
 	@set -e; \
 	he_actual=$$(mktemp runtime/lib-prolog-he.XXXXXX); \
