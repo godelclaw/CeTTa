@@ -26710,6 +26710,9 @@ test-profiles: $(BIN) test-import-as test-import-errors test-bounded-select-thre
 		grounded_numbers:"grounded arithmetic as HE-fixed answers it" \
 		let_kind:"a let pattern fits a meta-typed value by its kind" \
 		argument_order:"either argument order types a call whose parameter waits on a later one" \
+		arrow_index:"a dependent arrow keeps its own variables" \
+		arrow_later:"a dependent arrow waits for a later argument's index" \
+		branch_context:"each typing of the arguments keeps its own context" \
 		symbolic_conversion:"a type with variables converts by the steps that hold for every value of them"; do \
 		fixture=tests/profile_he_dtt_$${case%%:*}; name=$${case#*:}; \
 		result=$$($(CETTA_BIN_INVOKE) --profile he-dtt --lang he "$$fixture.metta" 2>&1); \

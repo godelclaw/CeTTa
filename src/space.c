@@ -21003,7 +21003,34 @@ typedef struct {
                  const Bindings *bindings, Bindings *out);
     void *context;
     CettaTypeInferenceBudget *budget;
+    /* The bindings applied to a type, and whether a type has free variables;
+     * NULL applies them to every variable.  A dependent arrow binds its own
+     * variables, which stay as written. */
+    Atom *(*resolve)(Arena *arena, Atom *type, const Bindings *bindings);
+    bool (*has_free_vars)(Atom *type);
 } HeEqualities;
+
+/* Whether a function type has a dependent position, (: $x T), whose variable
+ * the arrow binds. */
+static bool he_binds_own_vars(Atom *type) {
+    if (!type || type->kind != ATOM_EXPR || type->expr.len < 2u ||
+        !atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow))
+        return false;
+    for (CettaExprIndex i = 1u; i + 1u < type->expr.len; i++) {
+        Atom *domain = type->expr.elems[i];
+        if (domain->kind == ATOM_EXPR && domain->expr.len == 3u &&
+            atom_is_symbol_id(domain->expr.elems[0], g_builtin_syms.colon) &&
+            domain->expr.elems[1]->kind == ATOM_VAR)
+            return true;
+    }
+    return false;
+}
+
+static Atom *he_resolve_type(const HeEqualities *eq, const Bindings *bindings,
+                             Atom *type) {
+    return eq->resolve ? eq->resolve(eq->arena, type, bindings)
+                       : bindings_apply_if_vars(bindings, eq->arena, type);
+}
 
 /* What may still bind a variable of a comparison: the parameters after it and
  * the equalities already waiting, or the other parts of the same type. */
@@ -21099,9 +21126,30 @@ static void he_match_with_pending(const HeEqualities *eq, const HePending *at,
     bool wait = !written && he_later_may_bind(eq, actual, formal, bindings, later);
     if (written || (matched && !wait)) goto as_written;
 
-    Atom *formal_now = bindings_apply_if_vars(bindings, a, formal);
-    Atom *actual_now = bindings_apply_if_vars(bindings, a, actual);
+    Atom *formal_now = he_resolve_type(eq, bindings, formal);
+    Atom *actual_now = he_resolve_type(eq, bindings, actual);
     if (atom_eq(formal_now, actual_now)) goto as_written;
+    /* Only the comparison of whole types opens an arrow's binders.  Split,
+     * the arrow could bind a variable of its own, or let it out into the
+     * call's type.  It waits whole while an argument can supply a free
+     * variable that conversion needs. */
+    if (he_binds_own_vars(formal_now) || he_binds_own_vars(actual_now)) {
+        bool free_vars = eq->has_free_vars
+            ? eq->has_free_vars(formal_now) || eq->has_free_vars(actual_now)
+            : atom_has_vars(formal_now) || atom_has_vars(actual_now);
+        if (!wait || !free_vars ||
+            !(he_open_by_conversion(eq->space, a, formal_now) ||
+              he_open_by_conversion(eq->space, a, actual_now)))
+            goto as_written;
+        HePending *left = arena_alloc(a, sizeof(*left));
+        if (left) {
+            *left = *at;
+            left->next = pending;
+            he_ways_push(out, bindings, left);
+        }
+        if (matched) bindings_free(&met);
+        return;
+    }
     /* A type that is itself a call conversion could reduce is compared as a
      * whole.  Its value can depend on its parts as written, so parts that
      * convert do not make it convert. */

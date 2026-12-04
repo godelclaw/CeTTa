@@ -1603,10 +1603,20 @@ static bool dtt_types_meet(void *context, Atom *actual, Atom *formal,
     return dtt_match_types_conv(context, actual, formal, bindings, out);
 }
 
+static bool dtt_has_free_type_vars(Atom *type) {
+    DttAtoms free_vars = {0};
+    dtt_free_type_vars(type, &free_vars);
+    bool found = free_vars.len != 0u;
+    dtt_atoms_free(&free_vars);
+    return found;
+}
+
 static HeEqualities dtt_equalities(Dtt *d) {
     return (HeEqualities){ .space = d->space, .arena = d->arena, .conversion = true,
                            .meet = dtt_types_meet, .context = d,
-                           .budget = d->budget };
+                           .budget = d->budget,
+                           .resolve = dtt_instantiate_context_type,
+                           .has_free_vars = dtt_has_free_type_vars };
 }
 
 /* The typing a call has once its arguments' types meet its parameters'. */
@@ -1620,7 +1630,9 @@ static void dtt_application_typed(DttCheck *c, const Bindings *b, Atom *heads) {
     Bindings vars;
     dtt_resolved_variable_types(a, b, c->typed, &vars);
     dtt_typings_push_context(c->out,
-                             dtt_apply(a, b, g_dtt_call_signatures ? c->fn_type : c->ret),
+                             g_dtt_call_signatures
+                                 ? dtt_apply(a, b, c->fn_type)
+                                 : dtt_instantiate_context_type(a, c->ret, b),
                              DTT_APPLICATION, NULL, &vars,
                              dtt_project_tuple_heads(a, heads, b));
     bindings_free(&vars);
@@ -1758,8 +1770,8 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
                           .count = c->count - index - 1u, .pending = c->pending };
         HePending at = { .position = (int64_t)index + 1, .formal = expected,
                          .actual = typ->type,
-                         .parameter = dtt_apply(a, &bound, expected),
-                         .argument = dtt_apply(a, &bound, typ->type) };
+                         .parameter = dtt_instantiate_context_type(a, expected, &bound),
+                         .argument = dtt_instantiate_context_type(a, typ->type, &bound) };
         he_match_with_pending(&eq, &at, &bound, c->pending, &later, &ways);
         for (uint32_t w = 0u; w < ways.len; w++) {
             Bindings merged;
