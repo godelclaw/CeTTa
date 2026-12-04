@@ -146,6 +146,12 @@
    (function
      (chain (eval (__cetta_lib_str python-casefold $text)) $result (return $result))))
 
+; CPython 3.12's str.upper: full Unicode 15.0.0 uppercase, one to three code
+; points for each (ß -> SS). The text is read as str:python-casefold reads it.
+(= (str:python-upper $text)
+   (function
+     (chain (eval (__cetta_lib_str python-upper $text)) $result (return $result))))
+
 ; The codepoints of a text as a list value of one-codepoint strings, so that
 ; [$c | $rest] matches over its characters.
 (= (str:codepoints $text)

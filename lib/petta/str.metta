@@ -28,6 +28,7 @@
 (= (str:wrap-codepoints $text $width) (__cetta_lib_str wrap-codepoints $text $width 8))
 (= (str:wrap-codepoints $text $width $tabsize) (__cetta_lib_str wrap-codepoints $text $width $tabsize))
 (= (str:python-casefold $text) (__cetta_lib_str python-casefold $text))
+(= (str:python-upper $text) (__cetta_lib_str python-upper $text))
 (= (str:codepoints $text) (__cetta_lib_str codepoints $text))
 (= (str:from-codepoints $codepoints) (__cetta_lib_str from-codepoints $codepoints))
 (= (str:is-all-in $class $text) (__cetta_lib_str is-all-in $class $text))
