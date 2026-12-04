@@ -46287,7 +46287,7 @@ $(JSON_GSLT_EMBEDDED_C_V1): \
 
 $(EQUATION_PREPARE_V1_TOOL): $(EQUATION_PREPARE_V1_SRC) $(RUNTIME_STATS_SECTIONED_OBJ) native/prepared_bytes_v1.h native/prepared_artifact_v1.h native/deterministic_equation_plan_v1.h native/deterministic_equation_descent_v1.h native/gslt_composition_v1.h src/atom.h src/symbol.h $(BUILD_CONFIG_HEADER) $(BRIDGE_DEPS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ $(EQUATION_PREPARE_V1_SRC) $(RUNTIME_STATS_SECTIONED_OBJ) -Wl,--gc-sections $(LDFLAGS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ $(EQUATION_PREPARE_V1_SRC) $(RUNTIME_STATS_SECTIONED_OBJ) -Wl,--gc-sections $(LDFLAGS) -fno-sanitize=all
 
 $(EQUATION_PREPARED_V1_OUTPUTS) &: $(EQUATION_PREPARE_V1_TOOL) $(LDPP_COMPILER_SOURCE_V1) $(LDPT_COMPILER_SOURCE_V1) $(REGULAR_TOKEN_COMPILER_SOURCE_V1) $(BNFC_LEXICAL_POLICY_SOURCE_V1) $(REGEX_SELECTION_COMPILER_SOURCE_V1) $(REGEX_EXTENDED_COMPILER_SOURCE_V1)
 	@mkdir -p $(EQUATION_PREPARED_V1_DIR)
