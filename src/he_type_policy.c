@@ -1182,7 +1182,7 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
     Arena *arena, Atom *expression, Atom *signature, Atom *expected_result,
     bool dependent, const HeTypeApplicationServices *services,
     HeTypeErrors *errors, HeTypeContracts *contracts, bool quiet,
-    uint64_t *open_failures, const Bindings *initial) {
+    bool *open_failures, const Bindings *initial) {
     HeTypeCall call;
     if (services && services->unfinished_first)
         *services->unfinished_first = false;
@@ -1353,9 +1353,10 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                         APPLY_PENDING_ARGUMENT, false, expected, actual[t]});
             }
             search_context_free(&trial);
-            /* A parameter whose type is still open may be met later. */
-            if (!found && open_failures && i < 64u && atom_has_vars(expected))
-                *open_failures |= (uint64_t)1u << i;
+            /* A parameter with variables may be met once other arguments
+             * bind them, or bind them differently. */
+            if (!found && open_failures && atom_has_vars(view.formal))
+                *open_failures = true;
             /* Outside HE's search, the types fail together. */
             bool saved = kept;
             for (uint32_t t = 0u; saved && !quiet && !depth_first && !found && t < count; t++)
@@ -1436,6 +1437,8 @@ incomplete:
                 atom_expr3(arena, atom_symbol(arena, "BadType"), expected_result, instance)));
         }
         search_context_free(&trial);
+        if (!matched && open_failures && atom_has_vars(call.result_type))
+            *open_failures = true;
         if (!saved) {
             apply_bindings_free(&paths);
             if (!quiet)
@@ -1467,10 +1470,9 @@ incomplete:
 /* Set while a call that did not apply is folded again for its errors. */
 static _Thread_local bool g_he_type_fold_for_errors;
 
-/* A call that does not apply, where an argument failed while its parameter
- * type was still open, is folded again with the signature's variables bound
- * as each of its static typings binds them, whose equalities later arguments
- * decided. */
+/* A call that does not apply, where a type with variables failed, is folded
+ * again with the signature's variables bound as each of its static typings
+ * binds them, whose equalities all the arguments decided. */
 static HeTypeApplicability he_type_call_solved(
     Arena *arena, Atom *expression, Atom *signature, Atom *expected_result,
     bool dependent, const HeTypeApplicationServices *services,
@@ -1506,7 +1508,7 @@ HeTypeApplicability he_type_call_applicable(
         bool reorder = services && services->call_types &&
             !g_he_type_fold_for_errors && errors;
         uint32_t errors_before = errors ? errors->len : 0u;
-        uint64_t open = 0u;
+        bool open = false;
         HeTypeApplicability result = he_type_call_fold(arena, expression, signature,
             expected_result, dependent, services, errors, contracts, false,
             reorder ? &open : NULL, NULL);
@@ -1522,7 +1524,7 @@ HeTypeApplicability he_type_call_applicable(
         }
         return result;
     }
-    uint64_t open = 0u;
+    bool open = false;
     HeTypeApplicability result = he_type_call_fold(
         arena, expression, signature, expected_result, dependent, services,
         errors, contracts, true, &open, NULL);

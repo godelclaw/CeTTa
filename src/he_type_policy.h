@@ -161,10 +161,10 @@ typedef struct {
     /* Optional normal forms for a retry after syntactic refinement fails. */
     bool (*convert)(void *context, Atom **actual, Atom **expected,
                     const Bindings *bindings);
-    /* A call that does not apply, where an argument failed while its
-     * parameter type was still open, is typed by the static checker, whose
-     * equalities later arguments may decide: whether a call is well typed
-     * does not depend on where each argument stands. The function types
+    /* A call that does not apply, where a type with variables failed, is
+     * typed by the static checker, whose equalities all the arguments decide:
+     * whether a call is well typed does not depend on where each argument
+     * stands. The function types
      * `signature` takes in the valid typings of `call`. */
     uint32_t (*call_types)(void *context, Arena *arena, Atom *call,
                            Atom *signature, Atom ***types);

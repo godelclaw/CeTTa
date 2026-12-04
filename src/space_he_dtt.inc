@@ -1579,27 +1579,8 @@ typedef struct {
     const DttAtoms *typed;
     DttTypings *out;
     /* The equalities the arguments so far left for later ones to decide. */
-    const struct DttPending *pending;
+    const HePending *pending;
 } DttCheck;
-
-/* An equality between an argument's type and its parameter's type that
- * conversion cannot decide yet, because a call in them still waits for
- * variables that later arguments may bind. An error names the argument's
- * place and its whole types as they stood when it was checked. */
-typedef struct DttPending {
-    const struct DttPending *next;
-    int64_t position;
-    Atom *formal, *actual;
-    Atom *parameter, *argument;
-} DttPending;
-
-/* Ways an argument's type meets its parameter type: the bindings of each,
- * with the equalities it leaves pending. */
-typedef struct {
-    Bindings *bindings;
-    const DttPending **pending;
-    uint32_t len, cap;
-} DttWays;
 
 /* While set, a valid application typing is the function type its bindings
  * give, for the interpreter's check of the call. */
@@ -1617,124 +1598,21 @@ static bool dtt_context_listed(DttContext *list, uint32_t len, const Bindings *b
     return false;
 }
 
-static bool dtt_ways_push(DttWays *ways, const Bindings *bindings,
-                          const DttPending *pending) {
-    if (ways->len == ways->cap) {
-        uint32_t cap = ways->cap ? ways->cap * 2u : 4u;
-        ways->bindings = cetta_realloc(ways->bindings, sizeof(Bindings) * cap);
-        ways->pending = cetta_realloc((void *)ways->pending, sizeof(*ways->pending) * cap);
-        ways->cap = cap;
-    }
-    bindings_init(&ways->bindings[ways->len]);
-    if (!bindings_copy(&ways->bindings[ways->len], bindings)) return false;
-    ways->pending[ways->len++] = pending;
-    return true;
+static bool dtt_types_meet(void *context, Atom *actual, Atom *formal,
+                           const Bindings *bindings, Bindings *out) {
+    return dtt_match_types_conv(context, actual, formal, bindings, out);
 }
 
-static void dtt_ways_free(DttWays *ways) {
-    for (uint32_t i = 0u; i < ways->len; i++) bindings_free(&ways->bindings[i]);
-    free(ways->bindings);
-    free((void *)ways->pending);
-    *ways = (DttWays){0};
+static HeEqualities dtt_equalities(Dtt *d) {
+    return (HeEqualities){ .space = d->space, .arena = d->arena, .conversion = true,
+                           .meet = dtt_types_meet, .context = d,
+                           .budget = d->budget };
 }
 
-/* The ways `actual` meets `formal` under `bindings`, onto `out`, each with
- * the equalities left pending after `pending`. When the ordinary comparison
- * fails, a call that conversion could still reduce once later arguments bind
- * its variables is left pending, and the other parts of a type constructor
- * are matched as usual, so they bind what they can. `*progress` tells
- * whether anything was matched or bound. */
-static void dtt_match_with_pending(Dtt *d, Atom *actual, Atom *formal,
-                                   const Bindings *bindings, int64_t position,
-                                   Atom *parameter, Atom *argument,
-                                   const DttPending *pending, DttWays *out,
-                                   bool *progress) {
-    Arena *a = d->arena;
-    Bindings m;
-    if (dtt_match_types_conv(d, actual, formal, bindings, &m)) {
-        *progress = true;
-        dtt_ways_push(out, &m, pending);
-        bindings_free(&m);
-        return;
-    }
-    Atom *formal_now = dtt_apply(a, bindings, formal);
-    Atom *actual_now = dtt_apply(a, bindings, actual);
-    if (he_open_call(d->space, a, formal_now) || he_open_call(d->space, a, actual_now)) {
-        DttPending *left = arena_alloc(a, sizeof(*left));
-        if (!left) return;
-        *left = (DttPending){.next = pending, .position = position,
-                             .formal = formal, .actual = actual,
-                             .parameter = parameter, .argument = argument};
-        dtt_ways_push(out, bindings, left);
-        return;
-    }
-    if (formal_now->kind != ATOM_EXPR || actual_now->kind != ATOM_EXPR ||
-        formal_now->expr.len != actual_now->expr.len || formal_now->expr.len == 0u ||
-        !(space_he_open_by_conversion(d->space, a, formal_now) ||
-          space_he_open_by_conversion(d->space, a, actual_now)))
-        return;
-    DttWays ways = {0};
-    dtt_ways_push(&ways, bindings, pending);
-    for (CettaExprIndex i = 0u; i < formal_now->expr.len && ways.len; i++) {
-        DttWays next = {0};
-        for (uint32_t w = 0u; w < ways.len; w++)
-            dtt_match_with_pending(d, actual_now->expr.elems[i], formal_now->expr.elems[i],
-                                   &ways.bindings[w], position, parameter, argument,
-                                   ways.pending[w], &next, progress);
-        dtt_ways_free(&ways);
-        ways = next;
-    }
-    for (uint32_t w = 0u; w < ways.len; w++)
-        dtt_ways_push(out, &ways.bindings[w], ways.pending[w]);
-    dtt_ways_free(&ways);
-}
-
-/* Decides the pending equalities once every argument is matched: each one
- * whose calls the bindings now let conversion compare is decided, and the
- * others are tried again, until none is left or none can be decided. A
- * typing for which one fails or stays open is an error at its argument. */
-static void dtt_solve_pending(DttCheck *c, const DttPending *pending,
-                              const Bindings *b, Atom *heads, uint32_t rounds) {
-    Dtt *d = c->d;
-    Arena *a = d->arena;
-    for (const DttPending *p = pending; p && rounds < 256u; p = p->next) {
-        DttWays ways = {0};
-        bool progress = false;
-        dtt_match_with_pending(d, p->actual, p->formal, b, p->position,
-                               p->parameter, p->argument, NULL, &ways, &progress);
-        if (ways.len == 0u) {
-            dtt_ways_free(&ways);
-            dtt_typings_push(c->out, c->fn_type, DTT_ERROR,
-                             dtt_bad_arg_type(a, c->atom, p->position, p->parameter,
-                                              p->argument), NULL);
-            return;
-        }
-        if (!progress) {
-            dtt_ways_free(&ways);
-            continue;
-        }
-        for (uint32_t w = 0u; w < ways.len; w++) {
-            const DttPending *rest = ways.pending[w];
-            for (const DttPending *q = pending; q; q = q->next) {
-                if (q == p) continue;
-                DttPending *copy = arena_alloc(a, sizeof(*copy));
-                if (!copy) break;
-                *copy = *q;
-                copy->next = rest;
-                rest = copy;
-            }
-            dtt_solve_pending(c, rest, &ways.bindings[w], heads, rounds + 1u);
-        }
-        dtt_ways_free(&ways);
-        return;
-    }
-    if (pending) {
-        dtt_typings_push(c->out, c->fn_type, DTT_ERROR,
-                         dtt_bad_arg_type(a, c->atom, pending->position,
-                                          pending->parameter, pending->argument), NULL);
-        return;
-    }
-    if (!dtt_check_tuple_heads(d, heads, b, NULL)) {
+/* The typing a call has once its arguments' types meet its parameters'. */
+static void dtt_application_typed(DttCheck *c, const Bindings *b, Atom *heads) {
+    Arena *a = c->d->arena;
+    if (!dtt_check_tuple_heads(c->d, heads, b, NULL)) {
         dtt_typings_push(c->out, c->fn_type, DTT_ERROR,
                          dtt_tuple_type_error(a, c->atom), NULL);
         return;
@@ -1746,6 +1624,29 @@ static void dtt_solve_pending(DttCheck *c, const DttPending *pending,
                              DTT_APPLICATION, NULL, &vars,
                              dtt_project_tuple_heads(a, heads, b));
     bindings_free(&vars);
+}
+
+/* The call's typings: those for which every equality its arguments left
+ * pending then holds. Another is an error at its argument. */
+static void dtt_solve_arguments(DttCheck *c, const Bindings *b, Atom *heads) {
+    if (!c->pending) {
+        dtt_application_typed(c, b, heads);
+        return;
+    }
+    Arena *a = c->d->arena;
+    HeEqualities eq = dtt_equalities(c->d);
+    HeWays solved = {0};
+    he_solve_pending(&eq, he_pending_in_order(a, c->pending), b, 0u, &solved);
+    for (uint32_t i = 0u; i < solved.len; i++) {
+        const HePending *failed = solved.pending[i];
+        if (failed)
+            dtt_typings_push(c->out, c->fn_type, DTT_ERROR,
+                             dtt_bad_arg_type(a, c->atom, failed->position,
+                                              failed->parameter, failed->argument), NULL);
+        else
+            dtt_application_typed(c, &solved.bindings[i], heads);
+    }
+    he_ways_free(&solved);
 }
 
 static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
@@ -1804,7 +1705,7 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
     Arena *a = d->arena;
     if (!type_inference_step(d->budget, 1)) return;
     if (index == c->count) {
-        dtt_solve_pending(c, c->pending, b, heads, 0u);
+        dtt_solve_arguments(c, b, heads);
         return;
     }
     Atom *arg = c->args[index];
@@ -1851,12 +1752,15 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
     for (uint32_t i = 0u; i < actual->len; i++) {
         const DttTyping *typ = &actual->items[i];
         if (!dtt_valid(typ)) continue;
-        DttWays ways = {0};
-        bool progress = false;
-        dtt_match_with_pending(d, typ->type, expected, &bound, (int64_t)index + 1,
-                               dtt_apply(a, &bound, expected),
-                               dtt_apply(a, &bound, typ->type), c->pending,
-                               &ways, &progress);
+        HeWays ways = {0};
+        HeEqualities eq = dtt_equalities(d);
+        HeLater later = { .parameters = c->expected + index + 1u,
+                          .count = c->count - index - 1u, .pending = c->pending };
+        HePending at = { .position = (int64_t)index + 1, .formal = expected,
+                         .actual = typ->type,
+                         .parameter = dtt_apply(a, &bound, expected),
+                         .argument = dtt_apply(a, &bound, typ->type) };
+        he_match_with_pending(&eq, &at, &bound, c->pending, &later, &ways);
         for (uint32_t w = 0u; w < ways.len; w++) {
             Bindings merged;
             if (!dtt_merge(d, &ways.bindings[w], &typ->vars, &merged)) continue;
@@ -1864,14 +1768,14 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
             if (!bindings_has_loop(&merged) &&
                 dtt_check_tuple_heads(d, joined, &merged, NULL)) {
                 matched = true;
-                const DttPending *saved = c->pending;
+                const HePending *saved = c->pending;
                 c->pending = ways.pending[w];
                 dtt_check_args(c, index + 1u, &merged, joined);
                 c->pending = saved;
             }
             bindings_free(&merged);
         }
-        dtt_ways_free(&ways);
+        he_ways_free(&ways);
     }
     if (!matched) {
         for (uint32_t i = 0u; i < actual->len; i++) {

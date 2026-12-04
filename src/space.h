@@ -1577,9 +1577,6 @@ void query_results_free(QueryResults *qr);
 /* Find all (= lhs rhs) in space where lhs matches query (bidirectional).
    Returns substituted RHS for each match, plus bindings. */
 void query_equations(Space *s, Atom *query, Arena *a, QueryResults *out);
-/* Whether a parameter type with variables has a part conversion could reduce
- * once they are bound. */
-bool space_he_open_by_conversion(Space *s, Arena *a, Atom *type);
 /* The function types `signature` takes in the valid typings of `call`, as
  * the static checker finds them: in he and extended, and in he-dtt. */
 uint32_t space_he_call_types(Space *s, Arena *a, Atom *call, Atom *signature,

@@ -20941,9 +20941,24 @@ static bool he_open_call(Space *s, Arena *a, Atom *type) {
                                    !(flags & CETTA_SYMBOL_FLAG_BUILTIN_CONSTRUCTOR)))
             return true;
     }
+    /* A part of the call can reduce before an equation matches it: (F (+ 1 1)
+     * $b) can use an equation for (F 2 True) once $b is known. Those parts
+     * are left open here. */
+    Atom *pattern = type;
+    Atom **parts = NULL;
+    for (CettaExprIndex i = 1u; i < type->expr.len; i++) {
+        if (type->expr.elems[i]->kind != ATOM_EXPR) continue;
+        if (!parts) {
+            parts = arena_alloc(a, sizeof(*parts) * type->expr.len);
+            if (!parts) return false;
+            memcpy(parts, type->expr.elems, sizeof(*parts) * type->expr.len);
+        }
+        parts[i] = atom_var_with_id(a, "part", fresh_var_id());
+    }
+    if (parts) pattern = atom_expr(a, parts, type->expr.len);
     QueryResults qr;
     query_results_init(&qr);
-    query_equations(s, type, a, &qr);
+    query_equations(s, pattern, a, &qr);
     bool reducible = qr.len != 0u;
     query_results_free(&qr);
     return reducible;
@@ -20952,42 +20967,67 @@ static bool he_open_call(Space *s, Arena *a, Atom *type) {
 /* Whether a part of a type is a call that conversion could reduce once its
  * variables are bound. Matching alone does not depend on the order of the
  * arguments. */
-bool space_he_open_by_conversion(Space *s, Arena *a, Atom *type) {
+static bool he_open_by_conversion(Space *s, Arena *a, Atom *type) {
     if (he_open_call(s, a, type)) return true;
     if (!type || type->kind != ATOM_EXPR) return false;
     for (CettaExprIndex i = 0u; i < type->expr.len; i++)
-        if (space_he_open_by_conversion(s, a, type->expr.elems[i])) return true;
+        if (he_open_by_conversion(s, a, type->expr.elems[i])) return true;
     return false;
 }
 
-/* An equality between an argument's type and its parameter's type that
- * conversion cannot decide yet, because a call in them still waits for
- * variables that later arguments may bind. */
+/* An equality between an argument's type and its parameter's type that waits
+ * for the other arguments, because they may bind variables of a call in it.
+ * An error names the argument's place and its whole types as they stood when
+ * it was checked. */
 typedef struct HePending {
     const struct HePending *next;
+    int64_t position;
     Atom *formal, *actual;
+    Atom *parameter, *argument;
 } HePending;
 
-/* Ways an argument's type meets its parameter type: the bindings of each,
- * with the equalities it leaves pending. */
+/* Ways types meet: the bindings of each, with the equalities it leaves
+ * pending. Of a solved call, the equality that failed, or NULL. */
 typedef struct {
     Bindings *bindings;
     const HePending **pending;
     uint32_t len, cap;
 } HeWays;
 
+/* How two types are compared, by the checker that asks. */
+typedef struct {
+    Space *space;
+    Arena *arena;
+    bool conversion;         /* types also convert by evaluation */
+    bool (*meet)(void *context, Atom *actual, Atom *formal,
+                 const Bindings *bindings, Bindings *out);
+    void *context;
+    CettaTypeInferenceBudget *budget;
+} HeEqualities;
+
+/* What may still bind a variable of a comparison: the parameters after it and
+ * the equalities already waiting, or the other parts of the same type. */
+typedef struct {
+    Atom **parameters;
+    CettaExprLen count;
+    const HePending *pending;
+    bool parts;
+} HeLater;
+
 static bool he_ways_push(HeWays *ways, const Bindings *bindings,
                          const HePending *pending) {
     if (ways->len == ways->cap) {
         uint32_t cap = ways->cap ? ways->cap * 2u : 4u;
-        Bindings *b = cetta_realloc(ways->bindings, sizeof(Bindings) * cap);
-        ways->bindings = b;
-        const HePending **p = cetta_realloc((void *)ways->pending, sizeof(*p) * cap);
-        ways->pending = p;
+        ways->bindings = cetta_realloc(ways->bindings, sizeof(Bindings) * cap);
+        ways->pending = cetta_realloc((void *)ways->pending,
+                                      sizeof(*ways->pending) * cap);
         ways->cap = cap;
     }
     bindings_init(&ways->bindings[ways->len]);
-    if (!bindings_copy(&ways->bindings[ways->len], bindings)) return false;
+    if (!bindings_copy(&ways->bindings[ways->len], bindings)) {
+        bindings_free(&ways->bindings[ways->len]);
+        return false;
+    }
     ways->pending[ways->len++] = pending;
     return true;
 }
@@ -20999,9 +21039,265 @@ static void he_ways_free(HeWays *ways) {
     *ways = (HeWays){0};
 }
 
+static bool he_type_has_var(Atom *type, VarId var) {
+    if (!type || !atom_has_vars(type)) return false;
+    if (type->kind == ATOM_VAR) return var_id_eq(type->var_id, var);
+    if (type->kind != ATOM_EXPR) return false;
+    for (CettaExprIndex i = 0u; i < type->expr.len; i++)
+        if (he_type_has_var(type->expr.elems[i], var)) return true;
+    return false;
+}
+
+static bool he_types_share_var(Atom *left, Atom *right) {
+    if (!left || !atom_has_vars(left) || !atom_has_vars(right)) return false;
+    if (left->kind == ATOM_VAR) return he_type_has_var(right, left->var_id);
+    if (left->kind != ATOM_EXPR) return false;
+    for (CettaExprIndex i = 0u; i < left->expr.len; i++)
+        if (he_types_share_var(left->expr.elems[i], right)) return true;
+    return false;
+}
+
+static bool he_later_may_bind(const HeEqualities *eq, Atom *actual, Atom *formal,
+                              const Bindings *bindings, const HeLater *later) {
+    if (later->parts) return true;
+    if (later->count == 0u && !later->pending) return false;
+    if (atom_has_vars(actual)) return true;
+    Arena *a = eq->arena;
+    Atom *indices = bindings_apply_if_vars(bindings, a, formal);
+    if (!atom_has_vars(indices)) return false;
+    for (CettaExprIndex i = 0u; i < later->count; i++)
+        if (he_types_share_var(indices, bindings_apply_if_vars(
+                bindings, a, later->parameters[i])))
+            return true;
+    for (const HePending *p = later->pending; p; p = p->next)
+        if (he_types_share_var(indices, bindings_apply_if_vars(bindings, a, p->formal)) ||
+            he_types_share_var(indices, bindings_apply_if_vars(bindings, a, p->actual)))
+            return true;
+    return false;
+}
+
+/* The ways `at->actual` meets `at->formal` under `bindings`, onto `out`, each
+ * with the equalities left pending after `pending`.
+ *
+ * A computed type can have one value at several indices: with (= (F True)
+ * Nat) and (= (F False) Nat), matching (F $b) with (F True) as written would
+ * choose $b too early. So a call that conversion could reduce waits while
+ * something else may bind its variables, and the parts of a type constructor
+ * around it are matched as usual, so they bind what they can. */
+static void he_match_with_pending(const HeEqualities *eq, const HePending *at,
+                                  const Bindings *bindings,
+                                  const HePending *pending,
+                                  const HeLater *later, HeWays *out) {
+    Arena *a = eq->arena;
+    Atom *actual = at->actual, *formal = at->formal;
+    Bindings met;
+    bool matched = eq->meet(eq->context, actual, formal, bindings, &met);
+    bool written = !eq->conversion ||
+        (matched && (actual->kind != ATOM_EXPR || formal->kind != ATOM_EXPR ||
+                     (!atom_has_vars(actual) && !atom_has_vars(formal)) ||
+                     atom_eq(actual, formal)));
+    bool wait = !written && he_later_may_bind(eq, actual, formal, bindings, later);
+    if (written || (matched && !wait)) goto as_written;
+
+    Atom *formal_now = bindings_apply_if_vars(bindings, a, formal);
+    Atom *actual_now = bindings_apply_if_vars(bindings, a, actual);
+    if (atom_eq(formal_now, actual_now)) goto as_written;
+    bool postpone = wait && (he_open_call(eq->space, a, formal_now) ||
+                             he_open_call(eq->space, a, actual_now));
+    if (!postpone) {
+        bool open = false;
+        if (formal_now->kind == ATOM_EXPR && actual_now->kind == ATOM_EXPR &&
+            formal_now->expr.len == actual_now->expr.len)
+            for (CettaExprIndex i = 0u; i < formal_now->expr.len && !open; i++)
+                open = he_open_by_conversion(eq->space, a, formal_now->expr.elems[i]) ||
+                       he_open_by_conversion(eq->space, a, actual_now->expr.elems[i]);
+        if (!open) goto as_written;
+        HeWays ways = {0};
+        he_ways_push(&ways, bindings, pending);
+        for (CettaExprIndex i = 0u; i < formal_now->expr.len && ways.len; i++) {
+            HePending part = *at;
+            part.formal = formal_now->expr.elems[i];
+            part.actual = actual_now->expr.elems[i];
+            HeWays next = {0};
+            for (uint32_t w = 0u; w < ways.len; w++)
+                he_match_with_pending(eq, &part, &ways.bindings[w], ways.pending[w],
+                                      &(HeLater){.parts = true}, &next);
+            he_ways_free(&ways);
+            ways = next;
+        }
+        for (uint32_t w = 0u; w < ways.len; w++)
+            he_ways_push(out, &ways.bindings[w], ways.pending[w]);
+        /* Conversion can give a closed side another shape. The whole types
+         * still meet when their written parts do not. */
+        postpone = ways.len == 0u && matched;
+        he_ways_free(&ways);
+    }
+    if (postpone) {
+        HePending *left = arena_alloc(a, sizeof(*left));
+        if (left) {
+            *left = *at;
+            left->next = pending;
+            he_ways_push(out, bindings, left);
+        }
+    }
+    if (matched) bindings_free(&met);
+    return;
+
+as_written:
+    if (matched) {
+        he_ways_push(out, &met, pending);
+        bindings_free(&met);
+    }
+}
+
+/* `list` without `omit`, in order, followed by `tail`. */
+static const HePending *he_pending_join(Arena *a, const HePending *list,
+                                        const HePending *omit,
+                                        const HePending *tail) {
+    const HePending *first = tail;
+    const HePending **link = &first;
+    for (; list; list = list->next) {
+        if (list == omit) continue;
+        HePending *copy = arena_alloc(a, sizeof(*copy));
+        if (!copy) break;
+        *copy = *list;
+        copy->next = tail;
+        *link = copy;
+        link = &copy->next;
+    }
+    return first;
+}
+
+/* The equalities left by the arguments, newest first, in written order. */
+static const HePending *he_pending_in_order(Arena *a, const HePending *list) {
+    const HePending *first = NULL;
+    for (; list; list = list->next) {
+        HePending *copy = arena_alloc(a, sizeof(*copy));
+        if (!copy) break;
+        *copy = *list;
+        copy->next = first;
+        first = copy;
+    }
+    return first;
+}
+
+static void he_solve_pending(const HeEqualities *eq, const HePending *pending,
+                             const Bindings *bindings, uint32_t rounds,
+                             HeWays *out);
+
+/* Equalities that share variables, solved together. Each one the bindings now
+ * let conversion decide is decided and the others are tried again. When none
+ * can be, the match of each as written is tried as the source of bindings, so
+ * the order of the arguments does not choose one. */
+static void he_solve_group(const HeEqualities *eq, const HePending *group,
+                           const Bindings *bindings, uint32_t rounds,
+                           HeWays *out) {
+    Arena *a = eq->arena;
+    HeLater others = {.parts = group->next != NULL};
+    for (const HePending *p = group; p; p = p->next) {
+        HeWays ways = {0};
+        he_match_with_pending(eq, p, bindings, NULL, &others, &ways);
+        const HePending *left = ways.len == 1u ? ways.pending[0] : NULL;
+        if (left && !left->next && left->formal == p->formal &&
+            left->actual == p->actual) {
+            he_ways_free(&ways);
+            continue;
+        }
+        if (ways.len == 0u) he_ways_push(out, bindings, p);
+        for (uint32_t w = 0u; w < ways.len; w++)
+            he_solve_pending(eq, he_pending_join(a, group, p, ways.pending[w]),
+                             &ways.bindings[w], rounds + 1u, out);
+        he_ways_free(&ways);
+        return;
+    }
+    uint32_t before = out->len;
+    for (const HePending *p = group; p; p = p->next) {
+        Bindings met;
+        if (!eq->meet(eq->context, p->actual, p->formal, bindings, &met)) continue;
+        HeWays solved = {0};
+        he_solve_pending(eq, he_pending_join(a, group, p, NULL), &met, rounds + 1u,
+                         &solved);
+        bindings_free(&met);
+        for (uint32_t i = 0u; i < solved.len; i++) {
+            bool seen = solved.pending[i] != NULL;
+            for (uint32_t j = before; j < out->len && !seen; j++)
+                seen = bindings_eq(&out->bindings[j], &solved.bindings[i]);
+            if (!seen) he_ways_push(out, &solved.bindings[i], NULL);
+        }
+        he_ways_free(&solved);
+    }
+    if (out->len == before) he_ways_push(out, bindings, group);
+}
+
+/* Solves the equalities left once every argument is matched, onto `out`.
+ * Those that share no variable cannot constrain one another, and are solved
+ * one group after another. */
+static void he_solve_pending(const HeEqualities *eq, const HePending *pending,
+                             const Bindings *bindings, uint32_t rounds,
+                             HeWays *out) {
+    Arena *a = eq->arena;
+    if (!pending) {
+        he_ways_push(out, bindings, NULL);
+        return;
+    }
+    if (rounds >= 256u || !type_inference_step(eq->budget, 1)) {
+        he_ways_push(out, bindings, pending);
+        return;
+    }
+    if (!pending->next) {
+        he_solve_group(eq, pending, bindings, rounds, out);
+        return;
+    }
+    uint32_t count = 0u;
+    for (const HePending *p = pending; p; p = p->next) count++;
+    bool *grouped = cetta_malloc(sizeof(*grouped) * count);
+    Atom **types = cetta_malloc(sizeof(*types) * count);
+    uint32_t i = 0u;
+    for (const HePending *p = pending; p; p = p->next, i++) {
+        Atom *both[2] = { bindings_apply_if_vars(bindings, a, p->formal),
+                          bindings_apply_if_vars(bindings, a, p->actual) };
+        types[i] = atom_expr(a, both, 2u);
+        grouped[i] = i == 0u;
+    }
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (uint32_t j = 1u; j < count; j++)
+            for (uint32_t k = 0u; k < count && !grouped[j]; k++)
+                if (grouped[k] && he_types_share_var(types[j], types[k]))
+                    grouped[j] = grew = true;
+    }
+    const HePending *group = NULL, *rest = NULL;
+    const HePending **ends[2] = { &rest, &group };
+    i = 0u;
+    for (const HePending *p = pending; p; p = p->next, i++) {
+        HePending *copy = arena_alloc(a, sizeof(*copy));
+        if (!copy) break;
+        *copy = *p;
+        copy->next = NULL;
+        *ends[grouped[i]] = copy;
+        ends[grouped[i]] = &copy->next;
+    }
+    free(grouped);
+    free(types);
+    if (!rest) {
+        he_solve_group(eq, group, bindings, rounds, out);
+        return;
+    }
+    HeWays solved = {0};
+    he_solve_group(eq, group, bindings, rounds, &solved);
+    for (uint32_t w = 0u; w < solved.len; w++) {
+        if (solved.pending[w])
+            he_ways_push(out, &solved.bindings[w], solved.pending[w]);
+        else
+            he_solve_pending(eq, rest, &solved.bindings[w], rounds, out);
+    }
+    he_ways_free(&solved);
+}
+
 /* The ordinary comparison: matching, then conversion. */
-static bool he_types_meet(HeApplication *app, Atom *given, Atom *formal,
+static bool he_types_meet(void *context, Atom *given, Atom *formal,
                           const Bindings *bindings, Bindings *out) {
+    HeApplication *app = context;
     bindings_init(out);
     if (!bindings_copy(out, bindings)) return false;
     if (match_types(given, formal, out, app->arena)) return true;
@@ -21013,104 +21309,15 @@ static bool he_types_meet(HeApplication *app, Atom *given, Atom *formal,
             return true;
         bindings_free(out);
     }
-    bindings_init(out);
     return false;
 }
 
-/* The ways `given` meets `formal` under `bindings`, onto `out`, each with the
- * equalities left pending after `pending`. When the ordinary comparison
- * fails, a call that conversion could still reduce once later arguments bind
- * its variables is left pending, and the other parts of a type constructor
- * are matched as usual, so they bind what they can. `*progress` tells whether
- * anything was matched or bound. */
-static void he_match_with_pending(HeApplication *app, Atom *given, Atom *formal,
-                                  const Bindings *bindings,
-                                  const HePending *pending, HeWays *out,
-                                  bool *progress) {
-    Bindings met;
-    if (he_types_meet(app, given, formal, bindings, &met)) {
-        *progress = true;
-        he_ways_push(out, &met, pending);
-        bindings_free(&met);
-        return;
-    }
-    bindings_free(&met);
-    if (!space_session_he_type_conversion || !space_session_he_type_conversion())
-        return;
-    Atom *formal_now = bindings_apply_if_vars(bindings, app->arena, formal);
-    Atom *given_now = bindings_apply_if_vars(bindings, app->arena, given);
-    if (he_open_call(app->space, app->arena, formal_now) ||
-        he_open_call(app->space, app->arena, given_now)) {
-        HePending *left = arena_alloc(app->arena, sizeof(*left));
-        if (!left) return;
-        *left = (HePending){.next = pending, .formal = formal, .actual = given};
-        he_ways_push(out, bindings, left);
-        return;
-    }
-    if (formal_now->kind != ATOM_EXPR || given_now->kind != ATOM_EXPR ||
-        formal_now->expr.len != given_now->expr.len || formal_now->expr.len == 0u ||
-        !(space_he_open_by_conversion(app->space, app->arena, formal_now) ||
-          space_he_open_by_conversion(app->space, app->arena, given_now)))
-        return;
-    HeWays ways = {0};
-    he_ways_push(&ways, bindings, pending);
-    for (CettaExprIndex i = 0u; i < formal_now->expr.len && ways.len; i++) {
-        HeWays next = {0};
-        for (uint32_t w = 0u; w < ways.len; w++)
-            he_match_with_pending(app, given_now->expr.elems[i], formal_now->expr.elems[i],
-                                  &ways.bindings[w], ways.pending[w], &next, progress);
-        he_ways_free(&ways);
-        ways = next;
-    }
-    for (uint32_t w = 0u; w < ways.len; w++)
-        he_ways_push(out, &ways.bindings[w], ways.pending[w]);
-    he_ways_free(&ways);
-}
-
-static void he_argument_rejected(HeApplication *app, CettaExprLen index);
-
-/* Decides the pending equalities once every argument is matched: each one
- * whose calls the bindings now let conversion compare is decided, and the
- * others are tried again, until none is left or none can be decided. A
- * typing for which one fails or stays open is an error. */
-static void he_solve_pending(HeApplication *app, const HePending *pending,
-                             const Bindings *bindings, uint32_t rounds) {
-    if (!type_inference_step(app->budget, 1)) return;
-    for (const HePending *p = pending; p && rounds < 256u; p = p->next) {
-        HeWays ways = {0};
-        bool progress = false;
-        he_match_with_pending(app, p->actual, p->formal, bindings, NULL, &ways, &progress);
-        if (ways.len == 0u) {
-            he_ways_free(&ways);
-            he_typings_push(app->out, app->function, true, HE_TYPING_NO_PARENT, app->budget);
-            return;
-        }
-        if (!progress) {
-            he_ways_free(&ways);
-            continue;
-        }
-        for (uint32_t w = 0u; w < ways.len; w++) {
-            /* The rest of the pending equalities after those this way left. */
-            const HePending *rest = ways.pending[w];
-            for (const HePending *q = pending; q; q = q->next) {
-                if (q == p) continue;
-                HePending *copy = arena_alloc(app->arena, sizeof(*copy));
-                if (!copy) break;
-                *copy = (HePending){.next = rest, .formal = q->formal, .actual = q->actual};
-                rest = copy;
-            }
-            he_solve_pending(app, rest, &ways.bindings[w], rounds + 1u);
-        }
-        he_ways_free(&ways);
-        return;
-    }
-    if (pending) {
-        he_typings_push(app->out, app->function, true, HE_TYPING_NO_PARENT, app->budget);
-        return;
-    }
-    Atom *result = normalize_type_expr(app->arena, bindings_apply_if_vars(
-        bindings, app->arena, app->signatures ? app->arrow : app->result));
-    he_typings_push(app->out, result, false, HE_TYPING_NO_PARENT, app->budget);
+static HeEqualities he_application_equalities(HeApplication *app) {
+    return (HeEqualities){
+        .space = app->space, .arena = app->arena,
+        .conversion = space_session_he_type_conversion &&
+                      space_session_he_type_conversion(),
+        .meet = he_types_meet, .context = app, .budget = app->budget };
 }
 
 /* The error typings of an argument that meets its parameter nowhere. */
@@ -21127,13 +21334,34 @@ static void he_argument_rejected(HeApplication *app, CettaExprLen index) {
  * well typed, and how, does not depend on where each argument stands: an
  * equality a later argument may decide waits for it, and is decided once
  * every argument is matched. */
+static void he_application_typed(HeApplication *app, const Bindings *bindings) {
+    Atom *result = normalize_type_expr(app->arena, bindings_apply_if_vars(
+        bindings, app->arena, app->signatures ? app->arrow : app->result));
+    he_typings_push(app->out, result, false, HE_TYPING_NO_PARENT, app->budget);
+}
+
 static void he_check_arguments(HeApplication *app, CettaExprLen index,
                                const Bindings *bindings,
                                const HePending *pending) {
     if (!type_inference_step(app->budget, 1))
         return;
+    if (index == app->count && !pending) {
+        he_application_typed(app, bindings);
+        return;
+    }
+    HeEqualities eq = he_application_equalities(app);
     if (index == app->count) {
-        he_solve_pending(app, pending, bindings, 0u);
+        HeWays solved = {0};
+        he_solve_pending(&eq, he_pending_in_order(app->arena, pending), bindings,
+                         0u, &solved);
+        for (uint32_t i = 0u; i < solved.len; i++) {
+            if (solved.pending[i])
+                he_typings_push(app->out, app->function, true,
+                                HE_TYPING_NO_PARENT, app->budget);
+            else
+                he_application_typed(app, &solved.bindings[i]);
+        }
+        he_ways_free(&solved);
         return;
     }
     HeTypings *actual = &app->arguments[index];
@@ -21157,11 +21385,15 @@ static void he_check_arguments(HeApplication *app, CettaExprLen index,
         return;
     }
     HeWays ways = {0};
-    bool progress = false;
-    for (uint32_t i = 0u; i < actual->len; i++)
+    HeLater later = { .parameters = app->expected + index + 1u,
+                      .count = app->count - index - 1u, .pending = pending };
+    for (uint32_t i = 0u; i < actual->len; i++) {
+        Atom *type = actual->items[i].type;
+        HePending at = { .position = (int64_t)index + 1, .formal = expected,
+                         .actual = type, .parameter = expected, .argument = type };
         if (!actual->items[i].error)
-            he_match_with_pending(app, actual->items[i].type, expected, bindings,
-                                  pending, &ways, &progress);
+            he_match_with_pending(&eq, &at, bindings, pending, &later, &ways);
+    }
     for (uint32_t w = 0u; w < ways.len; w++)
         he_check_arguments(app, index + 1u, &ways.bindings[w], ways.pending[w]);
     if (ways.len == 0u)

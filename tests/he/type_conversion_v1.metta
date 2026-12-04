@@ -79,3 +79,31 @@
 (: both-swapped (-> (Pair (Tag $b) (Fo $a)) (Pair (Tag $a) (Fo $b)) (R2 $a $b)))
 !(get-type (both left right))
 !(get-type (both-swapped right left))
+; A computed type can have one value at several indices: (Fo True) and
+; (Fo False) are both Nat, so the argument of type (Fo True) does not choose
+; $b, and the tag does.
+(: fixed (Fo True))
+(: tagF (Tag False))
+!(get-type (o-first fixed tagF))
+!(get-type (o-last tagF fixed))
+; Without a tag, each argument's own index is a way to type the call.
+(: fixedF (Fo False))
+(: same (-> (Fo $b) (Fo $b) (R $b)))
+!(get-type (same fixed fixedF))
+!(get-type (same fixedF fixed))
+; A part of a type can reduce before an equation matches the type.
+(= (Fn 2 True) Nat)
+(: n-first (-> (Fn (+ 1 1) $b) (Tag $b) Symbol))
+(: n-last (-> (Tag $b) (Fn (+ 1 1) $b) Symbol))
+(: nat Nat)
+!(get-type (n-first nat tagT))
+!(get-type (n-last tagT nat))
+; The parts of one argument's type constrain each other the same way.
+(: Dep (-> Type Bool Type))
+(: Ped (-> Bool Type Type))
+(: dep (Dep (Fo True) False))
+(: ped (Ped False (Fo True)))
+(: d-first (-> (Dep (Fo $b) $b) (R $b)))
+(: d-last (-> (Ped $b (Fo $b)) (R $b)))
+!(get-type (d-first dep))
+!(get-type (d-last ped))
