@@ -824,6 +824,11 @@
       "source": "work.metta",
       "generator": "library_spelling.py",
       "output_sha256": "e2c335e17f95fa903453476a2b66a50aa4c3046c5e6f0fc26ef461f0e6fb17e2"
+    },
+    {
+      "source": "yaml.metta",
+      "generator": "library_spelling.py",
+      "output_sha256": "655435008b8dd98d15c6f1b3ce3448902ae0a8452d31f367c5fb333c06a0835a"
     }
   ]
 }

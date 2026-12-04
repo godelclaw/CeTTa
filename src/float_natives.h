@@ -33,4 +33,9 @@ typedef struct {
 /* The operation lib/float calls `name`, without the float: prefix, or NULL. */
 const CettaFloatNative *cetta_float_native(const char *name);
 
+/* A float's literal read whole, nearest, in the C locale: digits with a point
+ * or an exponent, inf, infinity or nan in any case, with a sign.  False for
+ * any other text. */
+bool cetta_float_text(const char *text, double *out);
+
 #endif

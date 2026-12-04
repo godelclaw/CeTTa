@@ -574,25 +574,23 @@ static Atom *float_format(Arena *a, Atom *const *args, CettaFloatRefusal *r) {
     return atom_string(a, text);
 }
 
-/* A float's literal read whole, nearest, in the C locale: digits with a point
- * or an exponent, inf, infinity or nan in any case, with a sign; any other
- * text refuses. */
+bool cetta_float_text(const char *text, double *out) {
+    if (!*text || strchr(" \t\n\r\f\v", *text) || strpbrk(text, "xXpP("))
+        return false;
+    char *end = NULL;
+    *out = strtod_l(text, &end, float_locale());
+    return end != text && *end == '\0';
+}
+
 static Atom *float_parse(Arena *a, Atom *const *args, CettaFloatRefusal *r) {
     if (!args[0] || args[0]->kind != ATOM_GROUNDED || args[0]->ground.gkind != GV_STRING)
         return float_expects(r, "expected text");
-    const char *text = args[0]->ground.sval;
     size_t len = args[0]->ground.slen;
-    if (len == 0u || memchr(text, '\0', len) || strchr(" \t\n\r\f\v", text[0]))
-        return float_expects(r, "expected a float's literal");
     char *copy = arena_alloc(a, len + 1u);
-    memcpy(copy, text, len);
+    memcpy(copy, args[0]->ground.sval, len);
     copy[len] = '\0';
-    for (size_t k = 0; k < len; k++)
-        if (strchr("xXpP(", copy[k]))
-            return float_expects(r, "expected a float's literal");
-    char *end = NULL;
-    double v = strtod_l(copy, &end, float_locale());
-    if (!end || *end != '\0' || end == copy)
+    double v;
+    if (strlen(copy) != len || !cetta_float_text(copy, &v))
         return float_expects(r, "expected a float's literal");
     return atom_float(a, v);
 }

@@ -555,6 +555,25 @@ ZLIB_CFLAGS := $(shell pkg-config --cflags zlib 2>/dev/null)
 ZLIB_LDFLAGS := $(shell pkg-config --libs zlib 2>/dev/null || printf '%s' -lz)
 endif
 
+# (library yaml) reads YAML with libyaml (yaml-0.1) when it is present.
+ENABLE_YAML ?= auto
+ifneq ($(filter $(ENABLE_YAML),auto 0 1),$(ENABLE_YAML))
+$(error ENABLE_YAML must be auto, 0, or 1)
+endif
+YAML_PKG_AVAILABLE := $(shell pkg-config --exists yaml-0.1 2>/dev/null && printf '%s' 1 || ([ -f /usr/include/yaml.h ] && printf '%s' 1 || printf '%s' 0))
+YAML_ENABLED := 0
+ifeq ($(ENABLE_YAML),auto)
+YAML_ENABLED := $(YAML_PKG_AVAILABLE)
+else ifeq ($(ENABLE_YAML),1)
+YAML_ENABLED := 1
+endif
+YAML_CFLAGS =
+YAML_LDFLAGS =
+ifeq ($(YAML_ENABLED),1)
+YAML_CFLAGS := $(shell pkg-config --cflags yaml-0.1 2>/dev/null)
+YAML_LDFLAGS := $(shell pkg-config --libs yaml-0.1 2>/dev/null || printf '%s' -lyaml)
+endif
+
 PY_CFLAGS =
 PY_LDFLAGS =
 PY_RPATH =
@@ -859,7 +878,7 @@ PROC_FORK_SPAWN_CPPFLAGS =
 ifeq ($(CETTA_PROC_FORK_SPAWN),1)
 PROC_FORK_SPAWN_CPPFLAGS = -DCETTA_PROC_FORK_SPAWN=1
 endif
-CPPFLAGS = -Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) $(PROVENANCE_CPPFLAGS) $(PRIME_RECEIPT_INDEX_CPPFLAGS) $(PRIME_NEED_HEAP_INDEX_CPPFLAGS) $(PRIME_NEED_CLOSURE_CAPTURE_CPPFLAGS) $(PRIME_EVAL_STACK_CPPFLAGS) $(PROC_FORK_SPAWN_CPPFLAGS) -DCETTA_MANAGED_SYMBOLS=$(ENABLE_MANAGED_SYMBOLS) -DCETTA_SYMBOL_READ_COVERAGE=$(ENABLE_SYMBOL_READ_COVERAGE) -include $(BUILD_CONFIG_HEADER)
+CPPFLAGS = -Isrc -I. -Iexperiments/gslt2parse_foundation/native $(BRIDGE_CFLAGS) $(PY_CFLAGS) $(GMP_CFLAGS) $(LIB_PROLOG_CFLAGS) $(HTTP_CFLAGS) $(SIWC_CFLAGS) $(DURABLE_CFLAGS) $(CHROMA_CFLAGS) $(ZLIB_CFLAGS) $(YAML_CFLAGS) $(PROVENANCE_CPPFLAGS) $(PRIME_RECEIPT_INDEX_CPPFLAGS) $(PRIME_NEED_HEAP_INDEX_CPPFLAGS) $(PRIME_NEED_CLOSURE_CAPTURE_CPPFLAGS) $(PRIME_EVAL_STACK_CPPFLAGS) $(PROC_FORK_SPAWN_CPPFLAGS) -DCETTA_MANAGED_SYMBOLS=$(ENABLE_MANAGED_SYMBOLS) -DCETTA_SYMBOL_READ_COVERAGE=$(ENABLE_SYMBOL_READ_COVERAGE) -include $(BUILD_CONFIG_HEADER)
 ifeq ($(CETTA_INTERACTION_COMMIT_CHECKED),1)
 CPPFLAGS += -Dia_commit_run_CHECKED=1
 endif
@@ -891,7 +910,7 @@ DEPFLAGS = -MMD -MP
 # symbol search order when binding at startup, and most lookups of every
 # loaded object end in libc.  Only libm also defines libc symbols, with
 # the same implementations.
-LDFLAGS = -Wl,--as-needed -lc $(BRIDGE_LDFLAGS) -ldl -lm -pthread $(GMP_LDFLAGS) $(LIB_PROLOG_LDFLAGS) $(LIB_PROLOG_RPATH) $(HTTP_LDFLAGS) $(SIWC_LDFLAGS) $(DURABLE_LDFLAGS) $(CHROMA_LDFLAGS) $(PY_LDFLAGS) $(PY_RPATH) $(ZLIB_LDFLAGS)
+LDFLAGS = -Wl,--as-needed -lc $(BRIDGE_LDFLAGS) -ldl -lm -pthread $(GMP_LDFLAGS) $(LIB_PROLOG_LDFLAGS) $(LIB_PROLOG_RPATH) $(HTTP_LDFLAGS) $(SIWC_LDFLAGS) $(DURABLE_LDFLAGS) $(CHROMA_LDFLAGS) $(PY_LDFLAGS) $(PY_RPATH) $(ZLIB_LDFLAGS) $(YAML_LDFLAGS)
 # Where the toolchain packs relative relocations into a bitmap (DT_RELR),
 # the loader reads a few kilobytes at start in place of an entry for every
 # pointer the binary's data holds.
@@ -1182,6 +1201,7 @@ SRC += src/library_crypto.c src/crypto_primitives.c $(SECP256K1_SRC)
 SRC += src/library_toml.c vendor/tomlc17/tomlc17.c
 # lib/tar: POSIX/USTAR/GNU/PAX tar archives with optional RFC 1952 gzip.
 SRC += src/library_tar.c
+SRC += src/library_yaml.c
 SECP256K1_CFLAGS := $(filter-out -Werror,$(CFLAGS)) -Wno-unused-function \
 	-DENABLE_MODULE_EXTRAKEYS=1 -DENABLE_MODULE_SCHNORRSIG=1 -DENABLE_MODULE_ECDH=1
 $(SECP256K1_OBJ): CFLAGS := $(SECP256K1_CFLAGS)
@@ -8447,6 +8467,7 @@ $(BUILD_CONFIG_STAMP): $(BUILD_CONFIG_INPUTS)
 	printf '#define CETTA_BUILD_WITH_DURABLE %s\n' "$(ENABLE_DURABLE)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_CHROMA %s\n' "$(ENABLE_CHROMA)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_ZLIB %s\n' "$(ZLIB_ENABLED)" >> "$$tmp_cfg"; \
+	printf '#define CETTA_BUILD_WITH_YAML %s\n' "$(YAML_ENABLED)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_JSON_GSLT %s\n' "$(ENABLE_JSON_GSLT)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_CURL %s\n' "$(HTTP_PROVIDER_CURL)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_EMSCRIPTEN %s\n' "$(HTTP_PROVIDER_EMSCRIPTEN)" >> "$$tmp_cfg"; \
@@ -8486,6 +8507,7 @@ $(STAGE0_BUILD_CONFIG_STAMP): $(BUILD_CONFIG_INPUTS)
 	printf '#define CETTA_BUILD_WITH_DURABLE %s\n' "$(ENABLE_DURABLE)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_CHROMA %s\n' "$(ENABLE_CHROMA)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_ZLIB %s\n' "$(ZLIB_ENABLED)" >> "$$tmp_cfg"; \
+	printf '#define CETTA_BUILD_WITH_YAML %s\n' "$(YAML_ENABLED)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_WITH_JSON_GSLT %s\n' "$(ENABLE_JSON_GSLT)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_CURL %s\n' "$(HTTP_PROVIDER_CURL)" >> "$$tmp_cfg"; \
 	printf '#define CETTA_BUILD_HTTP_PROVIDER_EMSCRIPTEN %s\n' "$(HTTP_PROVIDER_EMSCRIPTEN)" >> "$$tmp_cfg"; \
@@ -37708,6 +37730,13 @@ test-str-wrap-codepoints-v1: $(BIN)
 	@$(CPYTHON312_ORACLE) tests/support/check_str_wrap_codepoints_v1.py ./$(BIN)
 test-fs-python-parity-v1: $(BIN)
 	@$(CPYTHON312_ORACLE) tests/support/check_fs_python_parity_v1.py ./$(BIN)
+# lib/yaml against PyYAML 6's safe_load: the oracle interpreter needs PyYAML.
+YAML_ORACLE_PYTHON ?= $(CPYTHON312_ORACLE)
+.PHONY: test-yaml-v1
+SUITE_CORRECTNESS_GATES += test-yaml-v1
+test-yaml-v1: $(BIN)
+	@if [ "$(YAML_ENABLED)" = 1 ]; then $(YAML_ORACLE_PYTHON) tests/support/check_yaml_v1.py ./$(BIN); \
+	else echo "test-yaml-v1: this build has no YAML reader (ENABLE_YAML=0)"; fi
 
 .PHONY: test-filesystem-core-v1 test-filesystem-core-body-v1
 test-filesystem-core-v1:
@@ -48395,8 +48424,8 @@ LIBRARY_PETTA_PORTABLE_SOURCES_V1 = langdef lib_bnf lib_lbnf lib_module lib_tptp
 # keeps its PeTTa and Prime spellings as authored sources instead.
 LIBRARY_PETTA_SPELLING_SOURCES_V1 = lib_lbnf lib_module str float \
 	system fs host_io chroma sqlite shell durable \
-	crypto toml tar postings_descriptors tensor_descriptors embedding holkernel mm0kernel
-LIBRARY_PRIME_SPELLING_SOURCES_V1 = crypto toml tar holkernel mm0kernel host_io chroma
+	crypto toml tar yaml postings_descriptors tensor_descriptors embedding holkernel mm0kernel
+LIBRARY_PRIME_SPELLING_SOURCES_V1 = crypto toml tar yaml holkernel mm0kernel host_io chroma
 LIBRARY_PETTA_SPELLING_SOURCES_V1 += lib_tensor
 LIBRARY_PRIME_SPELLING_SOURCES_V1 += lib_tensor
 .PHONY: test-library-spellings-v1
