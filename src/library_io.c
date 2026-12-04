@@ -4608,6 +4608,13 @@ static Atom *io_wait(CettaIoRuntime *runtime, Arena *arena,
     for (;;) {
         char wake[256];
         while (read(runtime->wakeup[0], wake, sizeof(wake)) > 0) {}
+        /* A finished HTTP request is collected by its own ID: the general
+         * pump leaves the others while any completion waits to be read. */
+        for (size_t i = 1; ids && i < ids->expr.len; ++i) {
+            int64_t member;
+            if (io_nonnegative_int_arg(ids->expr.elems[i], &member) && member)
+                io_http_pump(runtime, (uint64_t)member);
+        }
         io_pump(runtime, selected ? selected_id : 0u);
         CettaIoRequest *target = selected && !ids ? io_request_find(runtime, selected_id) : runtime->ready_head;
         if (ids) {

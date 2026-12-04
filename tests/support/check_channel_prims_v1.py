@@ -621,6 +621,38 @@ def test_empty_header(binary: Path) -> tuple[int, int]:
     return 3, failures
 
 
+def test_wait_on_ids(binary: Path) -> tuple[int, int]:
+    """A set's answer is seen while another request's, outside it, waits unread."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            time.sleep(0.3 if self.path == "/later" else 0)
+            self.send_response(204)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    failures = 0
+    get = '(io:submit (http:request "GET" "http://127.0.0.1:%d/%%s" () "" 5000 65536))' % srv.server_address[1]
+    program = ("!(let (io:pending $one) %s (let (io:pending $two) %s (let $first (io:wait-ready $one 5000)\n"
+               "   (case (io:wait-ready (io:ids $two) 5000) (((io:ready ($id)) (== $id $two)) ($other $other))))))\n" % (get % "first", get % "later"))
+    try:
+        for dialect in ("he", "petta", "prime"):
+            imp = "!(import! &self (library io))\n"
+            if dialect == "prime":
+                imp = "(scope:profile lexical-fresh per-call reference)\n" + imp
+            out = run_cetta(binary, dialect, imp + program)
+            answers = parse_lines(dialect, out.stdout)
+            if [a.lower().strip("[]") for a in answers[-1:]] != ["true"]:
+                failures += 1
+                print(f"FAIL waiting on a set of ids in {dialect}: {answers} {out.stderr[-300:]}", file=sys.stderr)
+    finally:
+        srv.shutdown()
+    return 3, failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("binary", type=Path)
@@ -628,7 +660,7 @@ def main() -> int:
     binary = args.binary.resolve()
     total_c = 0
     total_f = 0
-    for fn in (test_crypto_primitives, test_http_binary, test_ws_ping, test_sleep, test_empty_header):
+    for fn in (test_crypto_primitives, test_http_binary, test_ws_ping, test_sleep, test_empty_header, test_wait_on_ids):
         c, f = fn(binary)
         total_c += c
         total_f += f
