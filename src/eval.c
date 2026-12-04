@@ -112870,9 +112870,14 @@ void eval_top_with_registry_petta_plan_outcome(
             plan = expanded_plan;
         }
     }
+    /* A directive is an evaluation root of its own.  A document imported from
+     * inside an expression runs while a machine waits for its host: the
+     * directive is not that machine's leaf, and runs as at the top level. */
+    PettaHostBranchGuard root = petta_host_branch_enter();
     eval_top_with_registry_core(
         s, a, persistent, r, expr, plan,
         &outcome->results, outcome, NULL, NULL, NULL,NULL);
+    petta_host_branch_leave(&root);
 }
 
 void eval_top_with_registry_outcome(

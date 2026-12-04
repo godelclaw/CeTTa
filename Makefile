@@ -27299,6 +27299,17 @@ test-petta-import-order: $(BIN)
 	echo "PASS: an import keeps the order of the rows around it"
 SUITE_CORRECTNESS_GATES += test-petta-import-order
 
+# A file gives the answers PeTTa gives, imported at the top level or inside an expression.
+.PHONY: test-petta-import-inside
+test-petta-import-inside: $(BIN)
+	@for how in direct nested function; do \
+		timeout 60 ./$(BIN) --lang petta --profile extended --quiet tests/petta_import_inside/$$how.metta 2>&1 \
+			| grep -v '^true$$' | diff - tests/petta_import_inside/answers.expected \
+			|| { echo "FAIL: a $$how import answers otherwise"; exit 1; }; \
+	done; \
+	echo "PASS: an import inside an expression runs its file as at the top level"
+SUITE_CORRECTNESS_GATES += test-petta-import-inside
+
 test-lib-prolog: $(BIN)
 	@set -e; \
 	he_actual=$$(mktemp runtime/lib-prolog-he.XXXXXX); \
