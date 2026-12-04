@@ -85,6 +85,8 @@
 (= (fs:fd-getxattr $owner $name) (__cetta_lib_fs_fd_getxattr $owner $name))
 (= (fs:fd-setxattr $owner $name $value) (__cetta_lib_fs_fd_setxattr $owner $name $value))
 (= (fs:fd-removexattr $owner $name) (__cetta_lib_fs_fd_removexattr $owner $name))
+(= (fs:fd-copy-acl $source $target) (__cetta_lib_fs_fd_copy_acl $source $target))
+(= (fs:read-link $path) (__cetta_lib_fs_read_link $path))
 (= (fs:open-stream $owner $mode $buffering $close-fd) (__cetta_lib_fs_open_stream $owner $mode $buffering $close-fd))
 (= (fs:flush $owner) (__cetta_lib_fs_flush $owner))
 (= (fs:tell $owner) (__cetta_lib_fs_tell $owner))

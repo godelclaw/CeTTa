@@ -37686,6 +37686,28 @@ test-http-credential-header-v1: $(BIN) tests/support/check_http_credential_heade
 test-ws-credential-v1: $(BIN) tests/support/check_ws_credential_v1.py
 	@python3 tests/support/check_ws_credential_v1.py ./$(BIN)
 
+# The native libraries' differential suites: each runs its cases on HE, PeTTa
+# and Prime and, where Python defines the behaviour, compares with CPython.
+NATIVE_LIBRARY_SUITES_V1 = channel-prims crypto-md5-stream crypto-sha256-stream env-overlay \
+	fixed-buf-and-bitwise fs-codec-and-mkdir fs-fd-at-acl fs-glob-modes fs-glob fs-remove-tree \
+	fs-stream http-credential-url io-tcp-connect-host io-tcp-direct \
+	io-websocket-headers tar-and-resolve ws-keepalive-binary
+NATIVE_LIBRARY_SUITE_GATES_V1 = $(patsubst %,test-%-v1,$(NATIVE_LIBRARY_SUITES_V1))
+# Suites whose behaviour CPython 3.12 defines (textwrap, and realpath and
+# Path.resolve on symbolic-link cycles, which 3.13 changed) need that oracle.
+CPYTHON312_ORACLE ?= $(shell command -v python3.12 2>/dev/null || echo python3)
+.PHONY: $(NATIVE_LIBRARY_SUITE_GATES_V1) test-native-chroma-v1 test-str-wrap-codepoints-v1 test-fs-python-parity-v1
+SUITE_CORRECTNESS_GATES += $(NATIVE_LIBRARY_SUITE_GATES_V1) test-native-chroma-v1 test-str-wrap-codepoints-v1 \
+	test-fs-python-parity-v1
+$(NATIVE_LIBRARY_SUITE_GATES_V1): test-%-v1: $(BIN)
+	@python3 tests/support/check_$(subst -,_,$*)_v1.py ./$(BIN)
+test-native-chroma-v1: $(BIN)
+	@python3 tests/support/check_native_chroma_v1.py --cetta ./$(BIN) $(if $(filter 1,$(ENABLE_CHROMA)),,--expect-disabled)
+test-str-wrap-codepoints-v1: $(BIN)
+	@$(CPYTHON312_ORACLE) tests/support/check_str_wrap_codepoints_v1.py ./$(BIN)
+test-fs-python-parity-v1: $(BIN)
+	@$(CPYTHON312_ORACLE) tests/support/check_fs_python_parity_v1.py ./$(BIN)
+
 .PHONY: test-filesystem-core-v1 test-filesystem-core-body-v1
 test-filesystem-core-v1:
 	+$(MAKE) BUILD=core ENABLE_PYTHON=0 ENABLE_LIB_PROLOG=0 ENABLE_HTTP=0 ENABLE_GMP=0 \

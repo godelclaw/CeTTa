@@ -17,6 +17,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <copyfile.h>
+#define CETTA_FS_HAS_FCOPYFILE 1
+#endif
+
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/landlock.h>)
 #include <linux/landlock.h>
@@ -1105,6 +1110,50 @@ static void resolve_pop_parent(char *base) {
     }
 }
 
+/* A cycle met without strict resolution stops the walk: the path is kept as
+ * the revisited link with what remains of every pending component list
+ * appended, as posixpath.realpath(strict=False) returns it. */
+#define RESOLVE_CYCLE_KEPT (-1)
+
+static int resolve_append_rest(char **base_io, const char *rest) {
+    if (!*rest) return 0;
+    char *joined = resolve_join_comp(*base_io, rest, strlen(rest));
+    if (!joined) return ENOMEM;
+    free(*base_io);
+    *base_io = joined;
+    return 0;
+}
+
+/* posixpath.normpath of an absolute path, which abspath applies to what
+ * realpath returns: empty and "." names dropped, ".." taking back a name. */
+static char *resolve_normalize(const char *path) {
+    size_t len = strlen(path);
+    char *out = malloc(len + 2u);
+    if (!out) return NULL;
+    size_t pos = 0u;
+    out[pos++] = '/';
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen == 1u && p[0] == '.') {
+            /* nothing */
+        } else if (clen == 2u && p[0] == '.' && p[1] == '.') {
+            while (pos > 1u && out[pos - 1u] != '/') pos--;
+            if (pos > 1u) pos--;
+        } else {
+            if (pos > 1u) out[pos++] = '/';
+            memcpy(out + pos, p, clen);
+            pos += clen;
+        }
+        p += clen;
+    }
+    out[pos] = '\0';
+    return out;
+}
+
 static int resolve_walk(char **base_io, const char *rest, bool strict,
                         ResolveSeenTable *seen, unsigned depth, char **fail_path) {
     if (depth > 64u) {
@@ -1166,15 +1215,17 @@ static int resolve_walk(char **base_io, const char *rest, bool strict,
                 p = next_rest;
                 continue;
             }
-            /* Symlink loop detected (matches Path.resolve RuntimeError in both modes) */
-            if (*next_rest) {
-                char *full = resolve_join_comp(candidate, next_rest, strlen(next_rest));
-                free(candidate);
-                *fail_path = full;
-            } else {
+            /* A cycle: strict resolution stats the revisited link, which
+             * fails with ELOOP naming it alone; otherwise the walk keeps the
+             * cycle unresolved and its caller decides. */
+            if (strict) {
                 *fail_path = candidate;
+                return ELOOP;
             }
-            return ELOOP;
+            free(*base_io);
+            *base_io = candidate;
+            int append_err = resolve_append_rest(base_io, next_rest);
+            return append_err ? append_err : RESOLVE_CYCLE_KEPT;
         }
         int rl_err = 0;
         char *target = resolve_readlink(candidate, &rl_err);
@@ -1196,6 +1247,11 @@ static int resolve_walk(char **base_io, const char *rest, bool strict,
         }
         int rc = resolve_walk(base_io, target, strict, seen, depth + 1u, fail_path);
         free(target);
+        if (rc == RESOLVE_CYCLE_KEPT) {
+            free(candidate);
+            int append_err = resolve_append_rest(base_io, next_rest);
+            return append_err ? append_err : RESOLVE_CYCLE_KEPT;
+        }
         if (rc != 0) {
             free(candidate);
             return rc;
@@ -1209,7 +1265,15 @@ static int resolve_walk(char **base_io, const char *rest, bool strict,
     return 0;
 }
 
-static Atom *resolve_path_op(Arena *arena, const char *path, bool strict) {
+/* strict is os.path.realpath(strict=True) and Path.resolve(strict=True): a
+ * missing name or a cycle fails.  non-strict is Path.resolve(strict=False):
+ * missing names are kept, and a cycle kept unresolved fails only when a stat
+ * of the result meets ELOOP.  keep-cycles is os.path.realpath(strict=False):
+ * the cycle stays unresolved in the result. */
+typedef enum { RESOLVE_STRICT, RESOLVE_NON_STRICT, RESOLVE_KEEP_CYCLES } ResolveMode;
+
+static Atom *resolve_path_op(Arena *arena, const char *path, ResolveMode mode) {
+    bool strict = mode == RESOLVE_STRICT;
     char *base = NULL;
     const char *rest = path;
     if (path[0] == '/') {
@@ -1226,6 +1290,21 @@ static Atom *resolve_path_op(Arena *arena, const char *path, bool strict) {
     int rc = resolve_walk(&base, rest, strict, &seen, 0u, &fail_path);
     resolve_seen_free(&seen);
     Atom *result = NULL;
+    if (rc == RESOLVE_CYCLE_KEPT) {
+        char *kept = resolve_normalize(base);
+        if (!kept) {
+            rc = ENOMEM;
+        } else {
+            free(base);
+            base = kept;
+            struct stat st;
+            rc = 0;
+            if (mode == RESOLVE_NON_STRICT && stat(base, &st) < 0 && errno == ELOOP) {
+                rc = ELOOP;
+                fail_path = strdup(base);
+            }
+        }
+    }
     if (rc == 0) {
         result = atom_expr2(arena, atom_symbol(arena, "fs:resolved"), atom_string(arena, base));
     } else if (rc == ELOOP) {
@@ -4113,6 +4192,95 @@ static Atom *fs_set_owner_op(CettaLibraryContext *ctx, Arena *arena,
     return atom_symbol(arena, "fs:owner-set");
 }
 
+/* os.readlink(path): the link's target, the bytes the system holds
+ * (fs:os-decode gives the str Python decodes from them). */
+static Atom *fs_read_link_op(Arena *arena, Atom **args, uint32_t nargs) {
+    const char *path = nargs == 1u ? path_arg(args[0]) : NULL;
+    if (!path)
+        return failed(arena, "fs:invalid-argument", "read-link", "", 0, 0u, true,
+                      "expected (fs:read-link path) with a NUL-free path");
+    int code = 0;
+    char *target = resolve_readlink(path, &code);
+    if (!target) return os_failed(arena, "read-link", path, code, 0u, true);
+    Atom *value = atom_expr2(arena, atom_symbol(arena, "fs:link-target"),
+                             atom_string_n(arena, target, strlen(target)));
+    free(target);
+    return value;
+}
+
+#ifdef CETTA_FS_HAS_XATTR
+/* The whole value of one attribute: 0 with a malloc'd buffer, else errno. */
+static int fs_fgetxattr_all(int fd, const char *name, char **out, size_t *len) {
+    for (unsigned attempt = 0u; attempt < 8u; ++attempt) {
+        ssize_t needed = fgetxattr(fd, name, NULL, 0u);
+        if (needed < 0) return errno;
+        char *buf = malloc(needed ? (size_t)needed : 1u);
+        if (!buf) return ENOMEM;
+        ssize_t got = needed ? fgetxattr(fd, name, buf, (size_t)needed) : 0;
+        if (got < 0) {
+            int code = errno;
+            free(buf);
+            if (code == ERANGE) continue;
+            return code;
+        }
+        *out = buf;
+        *len = (size_t)got;
+        return 0;
+    }
+    return ERANGE;
+}
+#endif
+
+/* The access ACL of one open file given to another.  Linux copies the
+ * system.posix_acl_access and system.nfs4_acl attributes, skipping one the
+ * filesystem does not support and removing from the target one the source
+ * lacks (the target may have inherited it from its directory); macOS uses
+ * fcopyfile(COPYFILE_ACL).  This is how Python code copies an ACL on each. */
+static Atom *fs_fd_copy_acl_op(CettaLibraryContext *ctx, Arena *arena,
+                               Atom **args, uint32_t nargs) {
+    if (nargs != 2u || !args[0] || !args[1])
+        return failed(arena, "fs:invalid-argument", "fd-copy-acl", "", 0, 0u, true,
+                      "expected (fs:fd-copy-acl source-owner target-owner)");
+    FsFdRef source, target;
+    FsFdRefStatus from = fs_resolve_fd_ref(ctx, args[0], true, true, &source);
+    FsFdRefStatus to = fs_resolve_fd_ref(ctx, args[1], true, true, &target);
+    if (from == FS_FD_REF_NONE || to == FS_FD_REF_NONE)
+        return failed(arena, "fs:invalid-handle", "fd-copy-acl", "", 0, 0u, false,
+                      "expected live file, stream, or directory owners");
+    if (from == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "fd-copy-acl", source.path, EBADF, source.observed, false);
+    if (to == FS_FD_REF_CLOSED_FD)
+        return os_failed(arena, "fd-copy-acl", target.path, EBADF, target.observed, false);
+#if defined(CETTA_FS_HAS_FCOPYFILE)
+    if (fcopyfile(source.fd, target.fd, NULL, COPYFILE_ACL) < 0)
+        return os_failed(arena, "fd-copy-acl", target.path, errno, target.observed, target.position_known);
+    return atom_symbol(arena, "fs:acl-copied");
+#elif defined(CETTA_FS_HAS_XATTR)
+    static const char *const names[] = {"system.posix_acl_access", "system.nfs4_acl"};
+    for (size_t i = 0u; i < sizeof(names) / sizeof(names[0]); i++) {
+        char *value = NULL;
+        size_t length = 0u;
+        int code = fs_fgetxattr_all(source.fd, names[i], &value, &length);
+        if (code == ENOTSUP) continue;
+        if (code == ENODATA) {
+            if (fremovexattr(target.fd, names[i]) < 0 && errno != ENODATA)
+                return os_failed(arena, "fd-copy-acl", target.path, errno, target.observed, target.position_known);
+            continue;
+        }
+        if (code)
+            return os_failed(arena, "fd-copy-acl", source.path, code, source.observed, source.position_known);
+        int status = fsetxattr(target.fd, names[i], value, length, 0);
+        code = errno;
+        free(value);
+        if (status < 0)
+            return os_failed(arena, "fd-copy-acl", target.path, code, target.observed, target.position_known);
+    }
+    return atom_symbol(arena, "fs:acl-copied");
+#else
+    return os_failed(arena, "fd-copy-acl", target.path, ENOTSUP, target.observed, target.position_known);
+#endif
+}
+
 static Atom *fs_fd_getxattr_op(CettaLibraryContext *ctx, Arena *arena,
                                Atom **args, uint32_t nargs) {
     if (nargs != 2u || !args[0] || !args[1])
@@ -4281,6 +4449,8 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         bool tell_op = atom_is_symbol(head, "__cetta_lib_fs_tell");
         bool open_temp_file_op = atom_is_symbol(head, "__cetta_lib_fs_open_temp_file");
         bool fd_number_op = atom_is_symbol(head, "__cetta_lib_fs_fd_number");
+        bool read_link_op = atom_is_symbol(head, "__cetta_lib_fs_read_link");
+        bool fd_copy_acl_op = atom_is_symbol(head, "__cetta_lib_fs_fd_copy_acl");
         if (!abi && !apply && !glob_op && !os_encode_op && !os_decode_op &&
             !make_dir_op && !stream_info_op && !open_dir_at_op && !make_dir_at_op &&
             !open_at_op && !fd_stat_op && !stat_at_op && !rename_at_op &&
@@ -4288,7 +4458,7 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
             !truncate_op && !set_owner_op &&
             !fd_getxattr_op && !fd_setxattr_op && !fd_removexattr_op &&
             !open_stream_op && !flush_op && !tell_op &&
-            !open_temp_file_op && !fd_number_op) return false;
+            !open_temp_file_op && !fd_number_op && !read_link_op && !fd_copy_acl_op) return false;
         if (eval_native_interrupted()) {
             *out = cetta_call_interrupted();
             return true;
@@ -4317,6 +4487,8 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
             tell_op ? fs_tell_op(ctx, arena, args, nargs) :
             open_temp_file_op ? fs_open_temp_file_op(ctx, arena, args, nargs) :
             fd_number_op ? fs_fd_number_op(ctx, arena, args, nargs) :
+            read_link_op ? fs_read_link_op(arena, args, nargs) :
+            fd_copy_acl_op ? fs_fd_copy_acl_op(ctx, arena, args, nargs) :
             abi && nargs == 1u ? landlock_abi(arena) :
             apply && nargs == 2u ? landlock_apply(arena, args[0], args[1]) :
             os_failed(arena, "landlock-arguments", "", EINVAL, 0, true);
@@ -4374,10 +4546,13 @@ bool cetta_fs_call(CettaLibraryContext *ctx, Arena *arena, Atom *head,
         goto completed;
     }
     if (op == g_builtin_syms.lib_fs_resolve_path) {
-        bool strict = atom_is_symbol(args[1], "strict");
-        bool non_strict = atom_is_symbol(args[1], "non-strict");
-        if (!path || (!strict && !non_strict)) goto argument;
-        value = resolve_path_op(arena, path, strict);
+        ResolveMode mode;
+        if (atom_is_symbol(args[1], "strict")) mode = RESOLVE_STRICT;
+        else if (atom_is_symbol(args[1], "non-strict")) mode = RESOLVE_NON_STRICT;
+        else if (atom_is_symbol(args[1], "keep-cycles")) mode = RESOLVE_KEEP_CYCLES;
+        else goto argument;
+        if (!path) goto argument;
+        value = resolve_path_op(arena, path, mode);
         goto completed;
     }
     if (op == g_builtin_syms.lib_fs_open_write || op == g_builtin_syms.lib_fs_make_directories) {

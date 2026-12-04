@@ -276,9 +276,15 @@
    (function (chain (eval (__cetta_lib_fs_make_directories $path $mode $parents $exist-ok)) $result
      (return $result))))
 
-; Resolve PATH to an absolute path following symbolic links, matching POSIX
-; Path.resolve(strict=...). MODE is strict or non-strict. Returns
-; (fs:resolved CANONICAL) or (fs:failed ...), using fs:loop on symlink cycles.
+; Resolve PATH to an absolute path following symbolic links, as Python 3.12
+; does. MODE strict is os.path.realpath(strict=True) and
+; Path.resolve(strict=True): a missing name fails, and a symbolic-link cycle
+; fails with fs:loop naming the revisited link. non-strict is
+; Path.resolve(strict=False): missing names are kept, and a cycle, kept
+; unresolved, fails with fs:loop when a stat of the result meets ELOOP.
+; keep-cycles is os.path.realpath(strict=False): the cycle stays unresolved,
+; the rest of the path appended and normalized. Returns (fs:resolved
+; CANONICAL) or (fs:failed ...).
 (: __cetta_lib_fs_resolve_path (-> Atom Atom Atom))
 (: fs:resolve-path (-> %Undefined% %Undefined% Atom))
 (= (fs:resolve-path $path $mode)
@@ -505,6 +511,7 @@
 (: __cetta_lib_fs_fd_getxattr (-> Atom Atom Atom))
 (: __cetta_lib_fs_fd_setxattr (-> Atom Atom Atom Atom))
 (: __cetta_lib_fs_fd_removexattr (-> Atom Atom Atom))
+(: __cetta_lib_fs_fd_copy_acl (-> Atom Atom Atom))
 (: fs:open-directory-at (-> %Undefined% %Undefined% %Undefined% Atom))
 (: fs:make-directory-at (-> %Undefined% %Undefined% %Undefined% Atom))
 (: fs:open-at (-> %Undefined% %Undefined% %Undefined% %Undefined% %Undefined% Atom))
@@ -517,6 +524,7 @@
 (: fs:fd-getxattr (-> %Undefined% %Undefined% Atom))
 (: fs:fd-setxattr (-> %Undefined% %Undefined% %Undefined% Atom))
 (: fs:fd-removexattr (-> %Undefined% %Undefined% Atom))
+(: fs:fd-copy-acl (-> %Undefined% %Undefined% Atom))
 (= (fs:open-directory-at $owner $name $flags)
    (function (chain (eval (__cetta_lib_fs_open_directory_at $owner $name $flags)) $result (return $result))))
 (= (fs:make-directory-at $owner $name $mode)
@@ -541,6 +549,20 @@
    (function (chain (eval (__cetta_lib_fs_fd_setxattr $owner $name $value)) $result (return $result))))
 (= (fs:fd-removexattr $owner $name)
    (function (chain (eval (__cetta_lib_fs_fd_removexattr $owner $name)) $result (return $result))))
+; (fs:fd-copy-acl SOURCE TARGET) gives TARGET the access ACL of SOURCE, as
+; Python code copies one: on Linux the system.posix_acl_access and
+; system.nfs4_acl attributes, one the filesystem does not support skipped and
+; one SOURCE lacks removed from TARGET; on macOS fcopyfile(COPYFILE_ACL).
+; Returns fs:acl-copied or (fs:failed ...).
+(= (fs:fd-copy-acl $source $target)
+   (function (chain (eval (__cetta_lib_fs_fd_copy_acl $source $target)) $result (return $result))))
+
+; os.readlink: (fs:link-target BYTES), the target as the system holds it
+; (fs:os-decode gives the str Python decodes from it), or (fs:failed ...).
+(: __cetta_lib_fs_read_link (-> Atom Atom))
+(: fs:read-link (-> %Undefined% Atom))
+(= (fs:read-link $path)
+   (function (chain (eval (__cetta_lib_fs_read_link $path)) $result (return $result))))
 
 ; Buffered and unbuffered file streams over owned or borrowed descriptors, plus
 ; anonymous unlinked temporary files and read-only descriptor number identity.

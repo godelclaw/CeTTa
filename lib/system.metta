@@ -1,5 +1,6 @@
 (: system:monotonic-ns (-> Number))
 (: system:cwd (-> String))
+(: system:platform (-> String))
 (: system:runtime-root (-> String))
 
 ; time.time(): the wall clock's nanoseconds converted as CPython converts them.
@@ -56,6 +57,10 @@
 ; EPERM included. 0 and negative IDs address process groups, as kill(2) has it.
 (= (system:signal-probe $pid)
    (function (chain (eval (__cetta_lib_system_host signal-probe $pid)) $result
+     (return $result))))
+; sys.platform: "linux", "darwin", "win32", else the system's name lowercased.
+(= (system:platform)
+   (function (chain (eval (__cetta_lib_system_host platform)) $result
      (return $result))))
 ; getattr(errno, name) for the names Python's errno module knows: the
 ; platform's value, or () where the platform has no such errno.

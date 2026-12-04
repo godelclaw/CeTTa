@@ -19734,6 +19734,7 @@ static bool hyperpose_external_unsafe_head(Atom *head) {
            symbol_name_equals(head, "fs:read-text") ||
            symbol_name_equals(head, "fs:read-lines") ||
            symbol_name_equals(head, "fs:exists") ||
+           symbol_name_equals(head, "fs:read-link") ||
            symbol_name_equals(head, "fs:canonical-path") ||
            symbol_name_equals(head, "fs:try-canonical-path") ||
            symbol_name_equals(head, "fs:try-canonical-from-file") ||

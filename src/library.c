@@ -61,6 +61,9 @@
 #include "utf8.h"
 #include <math.h>
 #include <ctype.h>
+#if !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
+#include <sys/utsname.h>
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -5695,6 +5698,24 @@ static Atom *cetta_library_dispatch_system(CettaLibraryContext *ctx,
             return atom_int(a, 10000);
 #endif
         }
+        /* sys.platform as CPython names the platform it was built for:
+         * "linux", "darwin", "win32", else the system's lowercased name. */
+        if (!strcmp(operation, "platform") && nargs == 1) {
+#if defined(__linux__)
+            return atom_string(a, "linux");
+#elif defined(__APPLE__)
+            return atom_string(a, "darwin");
+#elif defined(_WIN32)
+            return atom_string(a, "win32");
+#else
+            struct utsname system_name;
+            if (uname(&system_name) < 0)
+                return library_signature_error(a, head, args, nargs, "cannot name the platform");
+            for (char *c = system_name.sysname; *c; c++)
+                *c = (char)tolower((unsigned char)*c);
+            return atom_string(a, system_name.sysname);
+#endif
+        }
         if (!strcmp(operation, "errno-value") && nargs == 2) {
             const char *name = library_text_arg(args[1]);
             if (!name) return library_signature_error(a, head, args, nargs, "expected an errno name");
@@ -6614,6 +6635,12 @@ bool cetta_library_native_execution_open(CettaLibraryContext *ctx, Space *space,
 static Atom *fs_exists(Arena *a, Atom *head, Atom **args, uint32_t nargs) {
     const char *path;
     struct stat st;
+    /* os.path.exists and Path.exists: a text the system cannot name (one
+     * holding NUL) names nothing that exists. */
+    if (nargs == 1 && args[0] && args[0]->kind == ATOM_GROUNDED &&
+        args[0]->ground.gkind == GV_STRING &&
+        memchr(args[0]->ground.sval, '\0', args[0]->ground.slen))
+        return atom_false(a);
     if (nargs != 1 || !(path = library_text_arg(args[0]))) {
         return library_signature_error(a, head, args, nargs, "expected filename");
     }
