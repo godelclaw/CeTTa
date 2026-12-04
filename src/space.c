@@ -21102,8 +21102,12 @@ static void he_match_with_pending(const HeEqualities *eq, const HePending *at,
     Atom *formal_now = bindings_apply_if_vars(bindings, a, formal);
     Atom *actual_now = bindings_apply_if_vars(bindings, a, actual);
     if (atom_eq(formal_now, actual_now)) goto as_written;
-    bool postpone = wait && (he_open_call(eq->space, a, formal_now) ||
-                             he_open_call(eq->space, a, actual_now));
+    /* A type that is itself a call conversion could reduce is compared as a
+     * whole.  Its value can depend on its parts as written, so parts that
+     * convert do not make it convert. */
+    bool postpone = he_open_call(eq->space, a, formal_now) ||
+                    he_open_call(eq->space, a, actual_now);
+    if (postpone && !wait) goto as_written;
     if (!postpone) {
         bool open = false;
         if (formal_now->kind == ATOM_EXPR && actual_now->kind == ATOM_EXPR &&
