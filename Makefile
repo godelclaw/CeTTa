@@ -39,6 +39,9 @@ endif
 export CESTA CESTA_SRC_DIR CESTA_NATIVE_CC CESTA_BUILD CETTA_LTO
 CESTA_READ_WARNINGS ?= 0
 export CESTA_READ_WARNINGS
+# Warnings stop a development build. An installed build passes an empty
+# CETTA_WERROR, so that a compiler newer or older than ours can still build.
+CETTA_WERROR ?= -Werror
 ifeq ($(CESTA_BUILD),1)
 CC = $(CURDIR)/tools/cesta_cc.sh
 else
@@ -903,7 +906,7 @@ OPTIMIZE_CFLAGS += -fprofile-use -fprofile-partial-training -fprofile-correction
 else ifneq ($(CETTA_PGO),)
 $(error CETTA_PGO is generate or use)
 endif
-CFLAGS = -O3 -Wall -Werror -std=c11 -pthread $(OPTIMIZE_CFLAGS)
+CFLAGS = -O3 -Wall $(CETTA_WERROR) -std=c11 -pthread $(OPTIMIZE_CFLAGS)
 DEPFLAGS = -MMD -MP
 # Libraries a binary does not use are not recorded as its dependencies, with
 # either compiler (some distributions' gcc passes this by default).

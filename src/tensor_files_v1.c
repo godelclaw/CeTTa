@@ -1327,7 +1327,7 @@ static bool string_span(const CettaDenseTensorV1 *offsets, const CettaDenseTenso
 bool cetta_tensor_string_at(const CettaDenseTensorV1 *offsets, const CettaDenseTensorV1 *bytes, size_t index,
     const char **text, size_t *length, CettaTensorFileError *e) {
     if (!column_shape(offsets, bytes, e)) return false;
-    const unsigned char *span;
+    const unsigned char *span = NULL;
     if (!string_span(offsets, bytes, index, &span, length, e)) return false;
     *text = (const char *)span;
     if (!utf8_valid(span, *length)) return fail(e, "invalid-string", "string %zu is not UTF-8", index);
@@ -1383,8 +1383,8 @@ bool cetta_tensor_string_index(const CettaDenseTensorV1 *offsets, const CettaDen
         if (!cetta_tensor_string_at(offsets, bytes, i, &text, &length, e)) { free(slots); return false; }
         size_t at = (size_t)string_hash((const unsigned char *)text, length) & mask;
         for (; slots[at] >= 0; at = (at + 1u) & mask) {
-            const unsigned char *other;
-            size_t size;
+            const unsigned char *other = NULL;
+            size_t size = 0;
             size_t row = (size_t)slots[at];
             if (string_span(offsets, bytes, row, &other, &size, e) && size == length && !memcmp(other, text, length)) {
                 free(slots);
@@ -1438,8 +1438,8 @@ bool cetta_tensor_string_mask(const CettaDenseTensorV1 *offsets, const CettaDens
     unsigned char *mask = malloc(n ? n : 1u);
     if (!mask) return fail(e, "out-of-memory", "mask of %zu strings", n);
     for (size_t i = 0; i < n; ++i) {
-        const unsigned char *text;
-        size_t size;
+        const unsigned char *text = NULL;
+        size_t size = 0;
         if (!string_span(offsets, bytes, i, &text, &size, e)) { free(mask); return false; }
         mask[i] = size == length && !memcmp(text, value, length);
     }

@@ -97931,7 +97931,7 @@ prepared_pure_closed_answers_try(
                 plan.call_mode, PREPARED_PURE_PROGRAM_ANSWERS, true,
                 plan.total_structural_equality, PREPARED_PURE_COMPILE_INQUIRY))
             return CETTA_PREPARED_PURE_ANSWERS_DECLINED;
-        CettaCallOutcome entry;
+        CettaCallOutcome entry = {0};
         if (!prepared_pure_answers_entry_call(
                 space, destination, call, fuel, program_cache, &entry))
             return CETTA_PREPARED_PURE_ANSWERS_DECLINED;

@@ -558,8 +558,11 @@ static void *client_worker(void *argument) {
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(easy, CURLOPT_CONNECT_ONLY, 2L);
     /* Connect-only mode would queue an automatic pong until the next send;
-     * pongs are sent here instead, between whole frames. */
+     * pongs are sent here instead, between whole frames. An older curl cannot
+     * turn it off: its pong goes out after ours, which the protocol allows. */
+#ifdef CURLWS_NOAUTOPONG
     curl_easy_setopt(easy, CURLOPT_WS_OPTIONS, (long)CURLWS_NOAUTOPONG);
+#endif
     curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, (long)c->connect_timeout_ms);
     curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, (long)c->connect_timeout_ms);
