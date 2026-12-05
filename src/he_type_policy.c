@@ -1235,10 +1235,15 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                 goto incomplete;
             HeTypeArgumentCheck check = he_type_argument_check(expected);
             /* HE reads an argument's form only for a metatype the function
-             * type names: a variable set to one compares as a type. */
+             * type names: a variable set to one compares as a type, with
+             * the interpreter's matching, in which a value of type Atom fits
+             * it.  A bare metatype needs no conversion of a profile's own. */
+            bool metatype_variable = false;
             if (check == HE_TYPE_ARGUMENT_METATYPE && view.formal->kind == ATOM_VAR &&
-                services->infer_after_metatype_mismatch)
+                services->infer_after_metatype_mismatch) {
                 check = HE_TYPE_ARGUMENT_INFER;
+                metatype_variable = true;
+            }
             if (check == HE_TYPE_ARGUMENT_ANY ||
                 (services->takes_source &&
                  services->takes_source(services->context, expected))) {
@@ -1334,7 +1339,9 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                     continue;
                 }
                 ChoicePoint point = search_context_save(&trial);
-                bool matched = apply_refine(services, actual[t], expected, search_context_builder(&trial), arena);
+                bool matched = metatype_variable
+                    ? he_type_refine_builder(actual[t], expected, search_context_builder(&trial), arena)
+                    : apply_refine(services, actual[t], expected, search_context_builder(&trial), arena);
                 if (!matched && services->equivalent) {
                     /* Undo the failed attempt's partial substitution. */
                     search_context_rollback(&trial, point);

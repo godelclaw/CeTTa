@@ -37036,11 +37036,12 @@ test-he-type-conversion: $(BIN) tests/he/type_conversion_v1.metta tests/he/type_
 	echo 'PASS: he and extended compare types up to bounded, pure conversion of their closed parts'
 
 .PHONY: test-he-type-variable-arguments
-test-he-type-variable-arguments: $(BIN) tests/he/type_variable_arguments_v1.metta tests/he/type_variable_arguments_v1.expected
+test-he-type-variable-arguments: $(BIN) tests/he/type_variable_arguments_v1.metta tests/he/type_variable_arguments_v1.expected tests/he/type_variable_arguments_v1.he-compat.expected tests/he/type_variable_arguments_v1.he-dtt.expected
 	@set -euo pipefail; \
-	for profile in he extended he-compat; do \
+	for profile in he extended he-compat he-dtt; do \
 		expected=tests/he/type_variable_arguments_v1.expected; \
 		if [ $$profile = he-compat ]; then expected=tests/he/type_variable_arguments_v1.he-compat.expected; fi; \
+		if [ $$profile = he-dtt ]; then expected=tests/he/type_variable_arguments_v1.he-dtt.expected; fi; \
 		for canonical in 0 1; do \
 			CETTA_HE_CANONICAL_EXECUTION=$$canonical \
 				$(CETTA_BIN_INVOKE) --lang he --profile $$profile tests/he/type_variable_arguments_v1.metta \

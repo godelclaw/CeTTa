@@ -29215,6 +29215,15 @@ static Atom *function_domain_type(Bindings *env, Arena *a, Atom *domain, Atom **
     return bindings_apply_if_vars(env, a, body);
 }
 
+/* Whether a type variable which stands for a metatype leaves its arguments to
+ * be evaluated: HE, except he-compat (Rust HE main) and he-dtt (HE PR #1148,
+ * which does not have the rule yet). */
+static bool he_type_variable_evaluates_metatype_arguments(void) {
+    return eval_current_language_id() == CETTA_LANGUAGE_HE &&
+        !active_profile_uses_rust_he_compat_semantics() &&
+        !eval_he_dtt_active();
+}
+
 /* Applicability refines the formal demand without substituting the binder
  * declaration itself. Substituting the whole domain would turn (: $p Fact)
  * into (: fact Fact), losing the telescope slot before argument execution. */
@@ -29224,14 +29233,31 @@ static Atom *function_domain_refine(const Bindings *env, Arena *a, Atom *domain)
     /* A metatype holds an argument as written only where the function type
      * names it.  A type variable stands for one when an argument's own type
      * is a metatype, as Expression in (== (cdr-atom ...) (cons-atom ...)):
-     * its arguments are evaluated like any others.  Rust HE holds them. */
+     * its arguments are evaluated like any others (HE PR #1159).  Rust HE
+     * main holds them, and so does he-dtt until the dependent types it
+     * follows (HE PR #1148) take the rule. */
     if (view.formal->kind == ATOM_VAR && atom_is_meta_type(formal) &&
-        eval_current_language_id() == CETTA_LANGUAGE_HE &&
-        !active_profile_uses_rust_he_compat_semantics())
+        he_type_variable_evaluates_metatype_arguments())
         formal = atom_undefined_type(a);
     return view.binder
         ? atom_expr3(a, domain->expr.elems[0], view.binder, formal)
         : formal;
+}
+
+/* The type an argument is evaluated against, under the bindings in force
+ * when it is evaluated.  A domain which was still a type variable when the
+ * call was checked can be bound to a metatype by then, while the operator or
+ * an earlier argument was evaluated: like one bound before, it does not hold
+ * the argument.  A concrete type learned in the same way is still checked. */
+static Atom *function_argument_type(Bindings *env, Arena *a, Atom *domain) {
+    Atom *binder = NULL;
+    Atom *body = domain;
+    split_dependent_domain(domain, &binder, &body);
+    Atom *type = bindings_apply_if_vars(env, a, body);
+    if (body->kind == ATOM_VAR && atom_is_meta_type(type) &&
+        he_type_variable_evaluates_metatype_arguments())
+        return atom_undefined_type(a);
+    return type;
 }
 
 static __attribute__((unused)) bool
@@ -43715,8 +43741,8 @@ static InterpretFunctionArgsAction interpret_function_args_frame_step(
         frame->orig_arg = orig_args[frame->idx];
         Atom *domain = instantiate_symbol_domains(
             a, arg_types, prefix, frame->idx, arg_types[frame->idx]);
-        frame->arg_type = function_domain_type(
-            (Bindings *)frame->env, a, domain, NULL);
+        frame->arg_type = function_argument_type(
+            (Bindings *)frame->env, a, domain);
         Atom *bound_arg = bindings_apply_if_vars(
             frame->env, a, frame->orig_arg);
         bool normalize_observation =

@@ -23,3 +23,17 @@
 (: held (-> Expression Bool))
 (= (held $x) (== (quote $x) (quote (cdr-atom (1 2)))))
 !(held (cdr-atom (1 2)))
+
+; The variable can also be bound while an earlier argument is evaluated, here
+; to the type Expression of the first argument's value.  The later argument is
+; evaluated all the same, and a concrete type learned so is still checked.
+(: value Expression)
+(= (late-a) value)
+(= (late-b) value)
+(: see (-> $t $t %Undefined%))
+(= (see $a $b) (quote (seen $a $b)))
+!(see (late-a) (late-b))
+!(see (late-b) (late-a))
+(= (late-number) 1)
+(= (late-string) "s")
+!(see (late-number) (late-string))
