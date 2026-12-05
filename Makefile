@@ -29984,6 +29984,19 @@ test-petta-search-machine: $(PETTA_SEARCH_MACHINE_TEST_BIN) $(BIN) test-search-c
 			<(printf '%s\n' "$$oracle_result") | head -40; \
 		exit 1; \
 	fi; \
+	expected=$$(cat tests/petta/search_machine_count_binder_read_later.expected); \
+	for fusion in 1 0; do \
+		result=$$(CETTA_PETTA_SEARCH_MACHINE=1 \
+			CETTA_PETTA_LET_COUNT_FUSION=$$fusion \
+			$(CETTA_BIN_INVOKE) --profile extended --lang petta \
+			tests/petta/search_machine_count_binder_read_later.metta 2>&1); \
+		if [ "$$result" != "$$expected" ]; then \
+			echo "FAIL: PeTTa let binder read after its let lost its list (fusion $$fusion)"; \
+			diff <(printf '%s\n' "$$expected") \
+				<(printf '%s\n' "$$result") | head -40; \
+			exit 1; \
+		fi; \
+	done; \
 	result=$$(CETTA_PETTA_SEARCH_MACHINE=1 ./$(BIN) --lang petta \
 		tests/petta/search_machine_activation_count_observer.metta 2>&1); \
 	expected=$$(cat \

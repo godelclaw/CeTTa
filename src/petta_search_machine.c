@@ -29931,6 +29931,66 @@ static bool petta_machine_variable_visible(
     return false;
 }
 
+/* Whether one of GOAL's fields mentions VARIABLE.  A field its activation
+ * sources is its clause's syntax, read in the activation's frame. */
+static bool petta_goal_reads_variable(
+    const PettaGoal *goal, VarId variable) {
+    Atom *const fields[4] = {
+        goal->first, goal->second, goal->third, goal->fourth,
+    };
+    static const uint8_t sourced[4] = {
+        PETTA_ACTIVATION_SOURCE_FIRST, PETTA_ACTIVATION_SOURCE_SECOND,
+        PETTA_ACTIVATION_SOURCE_THIRD, PETTA_ACTIVATION_SOURCE_FOURTH,
+    };
+    for (size_t index = 0u; index < 4u; index++) {
+        if (!fields[index])
+            continue;
+        BindingValue value =
+            (goal->activation_source_fields & sourced[index]) != 0u
+                ? binding_value_from_context(
+                      fields[index], goal->activation_epoch)
+                : binding_value_from_atom(fields[index]);
+        if (cetta_observation_value_contains_var(value, variable))
+            return true;
+    }
+    return false;
+}
+
+/* The variable a let in GOAL binds: one its activation sources is a variable
+ * of the clause, which the activation's frame qualifies. */
+static VarId petta_goal_binder_variable(
+    const PettaGoal *goal, VarId variable) {
+    return goal && (goal->activation_source_fields &
+                    PETTA_ACTIVATION_SOURCE_FIRST) != 0u &&
+                   !cetta_frame_identity_is_none(goal->activation_epoch)
+        ? var_epoch_id(variable, goal->activation_epoch) : variable;
+}
+
+/* Whether anything but the let binding VARIABLE may still read it in this
+ * branch: the caller, through the query or an export; the machine's answer,
+ * through its answer variable; the let's DESTINATION; or one of the
+ * CONTINUATION_LEN goals beneath the let, which run after it.  A compiled
+ * body that returns a let's binder makes the binder its call's result, read
+ * by whatever consumes the call, though the query mentions it nowhere. */
+static bool petta_machine_variable_read_elsewhere(
+    const PettaMachineImpl *machine, VarId variable,
+    const Atom *destination, size_t continuation_len) {
+    if (petta_machine_variable_visible(machine, variable) ||
+        (machine->answer_variable &&
+         machine->answer_variable->kind == ATOM_VAR &&
+         var_id_eq(machine->answer_variable->var_id, variable)) ||
+        (destination &&
+         cetta_observation_atom_contains_var(destination, variable)))
+        return true;
+    if (continuation_len > machine->goal_len)
+        continuation_len = machine->goal_len;
+    for (size_t index = 0u; index < continuation_len; index++) {
+        if (petta_goal_reads_variable(&machine->goals[index], variable))
+            return true;
+    }
+    return false;
+}
+
 /* A collection plan gives one list; its physical wrapper may be normalized. */
 static bool petta_machine_collapse_producer(
     PettaMachineImpl *machine, Atom *producer, const PettaPlanNode *plan) {
@@ -29950,16 +30010,19 @@ static bool petta_machine_collapse_producer(
 /* Whether a let may bind VARIABLE to a counted collection in place of its
  * list.  Each of its USES counts the list; with none, the producer must be
  * a collapse, made for its effects alone.  Nothing else may read it: not
- * the query and not a binding. */
+ * the caller, the answer, the let's destination or continuation
+ * (petta_machine_variable_read_elsewhere), and not a binding. */
 static bool petta_count_binding_admitted(
     PettaMachineImpl *machine, VarId variable, Atom *producer,
-    const PettaPlanNode *producer_plan, uint64_t uses, bool may_contain_cardinality) {
+    const PettaPlanNode *producer_plan, uint64_t uses, bool may_contain_cardinality,
+    const Atom *destination, size_t continuation_len) {
     if (machine->host.failure_values)
         return false; /* The count-only carrier has no failure occurrences. */
     if (uses == 0u ? !petta_machine_collapse_producer(machine, producer, producer_plan)
                    : !may_contain_cardinality)
         return false;
-    return !petta_machine_variable_visible(machine, variable) &&
+    return !petta_machine_variable_read_elsewhere(
+               machine, variable, destination, continuation_len) &&
         cetta_observation_environment_var_is_private(
             search_context_bindings(&machine->search), variable);
 }
@@ -29968,7 +30031,8 @@ static bool petta_let_binding_count_only(
     PettaMachineImpl *machine, Atom *bindings,
     const PettaPlanNode *bindings_plan,
     CettaExprIndex binding_index, Atom *body,
-    const PettaPlanNode *body_plan) {
+    const PettaPlanNode *body_plan, const PettaGoal *goal,
+    const Atom *destination, size_t continuation_len) {
     if (!petta_machine_let_count_fusion_enabled() ||
         !machine || !bindings ||
         bindings->kind != ATOM_EXPR ||
@@ -30019,14 +30083,17 @@ static bool petta_let_binding_count_only(
                body, variable, petta_count_consumer_head,
                petta_count_use_children_executable,
                machine, &uses) &&
-           petta_count_binding_admitted(machine, variable,
+           petta_count_binding_admitted(machine,
+                                        petta_goal_binder_variable(goal, variable),
                                         binding->expr.elems[1], producer_plan, uses,
-                                        may_contain_cardinality);
+                                        may_contain_cardinality, destination,
+                                        continuation_len);
 }
 
 static bool petta_direct_let_binding_count_only(
     PettaMachineImpl *machine, Atom *binder, Atom *producer,
-    Atom *body, const PettaPlanNode *producer_plan, const PettaPlanNode *body_plan) {
+    Atom *body, const PettaPlanNode *producer_plan, const PettaPlanNode *body_plan,
+    const PettaGoal *goal, const Atom *destination, size_t continuation_len) {
     if (!petta_machine_let_count_fusion_enabled() || !machine || !binder ||
         !producer || !body || binder->kind != ATOM_VAR ||
         var_id_is_none(binder->var_id))
@@ -30044,8 +30111,11 @@ static bool petta_direct_let_binding_count_only(
                body, binder->var_id, petta_count_consumer_head,
                petta_count_use_children_executable,
                machine, &uses) &&
-           petta_count_binding_admitted(machine, binder->var_id, producer,
-                                        producer_plan, uses, may_contain_cardinality);
+           petta_count_binding_admitted(machine,
+                                        petta_goal_binder_variable(goal, binder->var_id),
+                                        producer, producer_plan, uses,
+                                        may_contain_cardinality, destination,
+                                        continuation_len);
 }
 
 
@@ -31675,6 +31745,7 @@ static bool petta_push_activation_let_star(
         return false;
     }
     *applicable_out = true;
+    size_t continuation_len = machine->goal_len;
     if (!petta_push_solve_activation_planned(
             machine, goal->first->expr.elems[body_source_child],
             goal->second, goal->barrier, body_plan,
@@ -31720,7 +31791,8 @@ static bool petta_push_activation_let_star(
                 pattern_source, pattern_plan);
         bool count_only = petta_let_binding_count_only(
             machine, bindings, bindings_plan, source_index,
-            goal->first->expr.elems[body_source_child], body_plan);
+            goal->first->expr.elems[body_source_child], body_plan,
+            goal, goal->second, continuation_len);
         bool pushed = pattern && (count_only
             ? petta_push_counted_collection_activation_planned(
                   machine, binding->expr.elems[producer_child], pattern,
@@ -37218,7 +37290,8 @@ activation_tail_segment:;
                 petta_direct_let_binding_count_only(
                     machine, source->expr.elems[1],
                     source->expr.elems[2], source->expr.elems[3],
-                    producer_plan, body_plan)) {
+                    producer_plan, body_plan, goal, goal->second,
+                    machine->goal_len)) {
                 Bindings *frame_bindings = NULL;
                 BindingsActivationView *frame = NULL;
                 Atom *binder = NULL;
@@ -40033,7 +40106,8 @@ static bool petta_machine_dispatch_solve(
         (!petta_plan_child(plan, 3u) || petta_plan_child(plan, 3u)->role != PETTA_PLAN_VALUE)) {
         Atom *binder = expression->expr.elems[1];
         CettaCallOutcome appended = cetta_call_failure();
-        if (!petta_machine_variable_visible(machine, binder->var_id) &&
+        if (!petta_machine_variable_read_elsewhere(
+                machine, binder->var_id, expected, machine->goal_len) &&
             machine->host.append_private_collection(
                 machine->host.context, machine->space, &machine->heap,
                 binder, expression->expr.elems[2], expression->expr.elems[3],
@@ -40054,7 +40128,8 @@ static bool petta_machine_dispatch_solve(
             machine, expression->expr.elems[1],
             expression->expr.elems[2],
             expression->expr.elems[3],
-            petta_plan_child(plan, 2u), petta_plan_child(plan, 3u))) {
+            petta_plan_child(plan, 2u), petta_plan_child(plan, 3u),
+            NULL, expected, machine->goal_len)) {
         if (!petta_push_solve_planned(
                 machine, expression->expr.elems[3], expected,
                 goal->barrier, petta_plan_child(plan, 3u)) ||
@@ -40160,6 +40235,7 @@ static bool petta_machine_dispatch_solve(
         if (!bindings || bindings->kind != ATOM_EXPR)
             return petta_machine_unify_resolved(
                 machine, expression, expected);
+        size_t continuation_len = machine->goal_len;
         if (!petta_push_solve_planned(
                 machine, expression->expr.elems[body_child],
                 expected, goal->barrier,
@@ -40184,7 +40260,8 @@ static bool petta_machine_dispatch_solve(
                 petta_let_binding_count_only(
                     machine, bindings, bindings_plan,
                     index - 1u,
-                    expression->expr.elems[body_child], body_plan);
+                    expression->expr.elems[body_child], body_plan,
+                    NULL, expected, continuation_len);
             /* The reference reads let* as nested lets, whose patterns are
              * expressions: one that computes, such as (cons $h $t), is
              * evaluated first and then meets the value. */
