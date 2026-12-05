@@ -95030,19 +95030,106 @@ static bool prime_need_call_register_row(PrimeNeedForceProduction *source,Atom *
     atom_deep_copy_session_free(copy_session);
     prime_eval_stack_support_buffer_free(&scan);outcome_preview_seen_free(&seen);return ready;
 }
+/* The value of TERM, a closed scalar term whose operations the program does
+ * not define, computed exactly as the grounded operations compute it; a cell
+ * of ENVIRONMENT counts by its value or, still pending, by its program. */
+static bool prime_need_program_scalar(Space *space, const Bindings *environment,
+                                      Atom *term, unsigned depth,
+                                      CettaPlainScalar *value) {
+    if (!term || depth == 0u) return false;
+    uint64_t thunk = 0u;
+    if (prime_need_ref_belongs_to(term, bindings_need_view(environment), &thunk)) {
+        PrimeNeedCellView view;
+        if (!prime_need_snapshot_lookup(bindings_need_view(environment), thunk, &view))
+            return false;
+        if (view.cache_state == PRIME_NEED_CACHE_VALUE)
+            return grounded_plain_scalar_from_atom(view.cached, value);
+        return view.cache_state == PRIME_NEED_CACHE_EMPTY &&
+            prime_need_program_scalar(space, environment, view.origin, depth - 1u, value);
+    }
+    if (grounded_plain_scalar_from_atom(term, value)) return true;
+    if (term->kind != ATOM_EXPR || term->expr.len < 2u || term->expr.len > 4u)
+        return false;
+    Atom *head = term->expr.elems[0];
+    uint32_t nargs = (uint32_t)(term->expr.len - 1u);
+    if (head->kind != ATOM_SYMBOL ||
+        !grounded_is_plain_scalar_tree_operator(head, nargs) ||
+        eval_space_has_equations(space, atom_symbol_current_id(head)))
+        return false;
+    CettaPlainScalar arguments[3];
+    for (uint32_t i = 0u; i < nargs; i++)
+        if (!prime_need_program_scalar(space, environment, term->expr.elems[i + 1u],
+                                       depth - 1u, &arguments[i]))
+            return false;
+    return grounded_try_plain_scalar_operation(head, arguments, nargs, value);
+}
+
+/* Whether evaluating TERM, the program of a pending argument cell, gives one
+ * value and does nothing else.  Every equation of the call then reads that
+ * one value, so its equations need no source hub to keep their readings
+ * apart: they share the cell as they share a ready argument, and it is
+ * computed once.  The test is conservative.  It admits a value or a
+ * variable; a cell of ENVIRONMENT holding its value, or pending with such a
+ * program; an authored lambda, whose body is not evaluated; a closed scalar
+ * operation the program does not define; and a typed pair or a constructor
+ * application whose fields are such terms.  DEPTH bounds the walk. */
+static bool prime_need_program_single_valued(Space *space, Arena *arena,
+                                             const Bindings *environment,
+                                             Atom *term, unsigned depth) {
+    if (!term || depth == 0u) return false;
+    uint64_t thunk = 0u;
+    if (prime_need_ref_belongs_to(term, bindings_need_view(environment), &thunk)) {
+        PrimeNeedCellView view;
+        if (!prime_need_snapshot_lookup(bindings_need_view(environment), thunk, &view))
+            return false;
+        if (view.cache_state == PRIME_NEED_CACHE_VALUE) return true;
+        return view.cache_state == PRIME_NEED_CACHE_EMPTY &&
+            prime_need_program_single_valued(space, arena, environment,
+                                             view.origin, depth - 1u);
+    }
+    if (atom_eval_is_immediate_value(term, -1)) return true;
+    if (term->kind != ATOM_EXPR || term->expr.len == 0u ||
+        term->expr.elems[0]->kind != ATOM_SYMBOL)
+        return false;
+    if (prime_runtime_authored_lambda(space, arena, term)) return true;
+    Atom *head = term->expr.elems[0];
+    CettaExprLen arity = term->expr.len - 1u;
+    SymbolId id = atom_symbol_current_id(head);
+    if (grounded_is_plain_scalar_tree_operator(head, (uint32_t)arity)) {
+        CettaPlainScalar value;
+        return arity <= 3u &&
+            prime_need_program_scalar(space, environment, term, depth, &value);
+    }
+    bool data = (id == g_builtin_syms.colon && arity == 2u &&
+                 !eval_space_has_equations(space, id)) ||
+        atom_constructor_head_kind(space, arena, term) == EVAL_HEAD_CONSTRUCTOR;
+    if (!data) return false;
+    for (CettaExprLen i = 1u; i <= arity; i++)
+        if (!prime_need_program_single_valued(space, arena, environment,
+                                              term->expr.elems[i], depth - 1u))
+            return false;
+    return true;
+}
+
 static CettaMatchCompletion prime_need_call_sources_prepare(Space *space,Arena *arena,
     Atom **elements,size_t count,uint64_t source,Bindings *environment,bool *installed) {
-    (void)space;*installed=false;
-    bool pending=false;
-    for(size_t i=0u;i<count && !pending;i++) {
+    *installed=false;
+    bool pending=false,single=true;
+    for(size_t i=0u;i<count;i++) {
         uint64_t thunk=0u;PrimeNeedCellView view;
         if(prime_need_ref_belongs_to(elements[i],bindings_need_view(environment),&thunk)) {
             if(!prime_need_snapshot_lookup(bindings_need_view(environment),thunk,&view))
                 return CETTA_MATCH_INCOMPLETE;
-            pending=view.cache_state==PRIME_NEED_CACHE_EMPTY;
+            if(view.cache_state!=PRIME_NEED_CACHE_EMPTY) continue;
+            pending=true;
+            single=single && prime_need_program_single_valued(space,arena,environment,view.origin,16u);
+            if(!single) break;
         }
     }
-    if(!pending) return CETTA_MATCH_MATCHED;
+    /* A call whose pending arguments each give one value, and do nothing
+     * else, reads them as it reads ready ones: every equation reads the same
+     * value, so their readings need no hub to keep them apart. */
+    if(!pending || single) return CETTA_MATCH_MATCHED;
     PrimeEvalStackDriver *driver=g_prime_eval_stack_driver;
     PrimeNativeControl *control=driver ? driver->control : NULL;
     if(control && control->owned_arena && !control->owned_top_episode) {
