@@ -6937,6 +6937,16 @@ static int prime_symbol_id_order(const void *left, const void *right) {
     return l < r ? -1 : (l > r ? 1 : 0);
 }
 
+/* Whether the shared standard library declares `head` (recorded for Prime
+ * when the library is loaded). */
+static bool prime_standard_library_declares(SymbolId head) {
+    return g_prime_he_signature_heads && head != SYMBOL_ID_NONE &&
+        bsearch(&head, g_prime_he_signature_heads,
+                g_prime_he_signature_head_count,
+                sizeof(*g_prime_he_signature_heads),
+                prime_symbol_id_order) != NULL;
+}
+
 void eval_prime_set_he_signature_heads(const SymbolId *heads, size_t count) {
     free(g_prime_he_signature_heads);
     g_prime_he_signature_heads = NULL;
@@ -29977,11 +29987,18 @@ static uint32_t filter_well_formed_profiled_types(Space *s, Arena *a,
 static bool profile_declared_type_visible_for_atom(Atom *atom, Atom *ty) {
     /* HE's library is prepared for its profile before user code is loaded.
        Builtin availability does not restrict user declarations, nor the
-       Undefined type of ordinary data using an extension's spelling. */
+       Undefined type of ordinary data using an extension's spelling.  In
+       Prime the shared library's declared heads are recorded, so a builtin
+       the profile excludes hides only a declaration the library makes; a
+       program or library that declares the name for itself keeps it (the
+       interaction library's transform is not the transform library's). */
     if (active_language_id() != CETTA_LANGUAGE_HE &&
         atom && atom->kind == ATOM_SYMBOL) {
         const char *syntax = atom_name_cstr(atom);
-        if (syntax && !active_builtin_allowed(syntax)) {
+        if (syntax && !active_builtin_allowed(syntax) &&
+            !(active_language_id() == CETTA_LANGUAGE_PRIME &&
+              g_prime_he_signature_heads &&
+              !prime_standard_library_declares(atom_symbol_current_id(atom)))) {
             return false;
         }
     }
