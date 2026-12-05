@@ -51042,10 +51042,14 @@ static bool prime_need_try_equation_call_core(
         prime_need_equation_plans_free(plans, plan_count);
         return false;
     }
-    /* Only Atom and (Data T) hold; every other range runs its result. */
+    /* Atom and (Data T) hold, and Proc controls nothing (prime_result_type),
+     * so a held parameter returned there stays as the call received it;
+     * every other range runs its result. */
     bool result_runs = result_contracts.len > 0u;
     for (uint32_t ri = 0u; result_runs && ri < result_contracts.len; ri++)
-        if (prime_type_is_data(result_contracts.items[ri]))
+        if (prime_type_is_data(result_contracts.items[ri]) ||
+            atom_is_symbol_id(result_contracts.items[ri],
+                              g_builtin_syms.prime_proc))
             result_runs = false;
     for (size_t pi = 0u; any_held && pi < plan_count; pi++) {
         Atom *equation = prime_held_equation_for_call(
