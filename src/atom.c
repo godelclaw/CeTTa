@@ -5946,6 +5946,19 @@ Atom *atom_prime_held_payload(Atom *atom) {
     return atom_prime_held_is(atom) ? atom->expr.elems[1] : atom;
 }
 
+/* A body keeps a pattern's parts held by holding their variables, so the
+ * value substituted for one can be held already, or be a cell.  The image
+ * follows atom_prime_held_wrap: one hold around syntax, none around a cell. */
+Atom *atom_prime_held_canonical(Atom *atom) {
+    if (!atom_prime_held_is(atom)) return atom;
+    Atom *payload = atom->expr.elems[1];
+    while (atom_prime_held_is(payload)) {
+        atom = payload;
+        payload = atom->expr.elems[1];
+    }
+    return atom_prime_need_capability_value(payload) ? payload : atom;
+}
+
 /* A process-wide monotone hint, shared by worker-local arenas. The arenas'
  * own handoff protocol still governs publication and lifetime of each atom. */
 static _Atomic bool g_atom_prime_held_made = false;

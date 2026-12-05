@@ -13748,9 +13748,10 @@ static bool prime_code_holds_binder(const Atom *term, uint32_t nesting) {
 /* `term` as an index reads it (BindingsStructureHooks.code_selection): code
  * that holds a binder is a fresh variable, since its binders' spellings
  * decide nothing (stage 5, item 2); candidates are then matched binder by
- * binder. */
+ * binder.  A held part is the syntax it holds, as the matchers read it. */
 static Atom *prime_code_selection_rec(Arena *arena, Atom *term,
                                       uint32_t nesting) {
+    term = atom_prime_held_payload(term);
     if (!term || term->kind != ATOM_EXPR) return term;
     if (nesting > PRIME_ELAB_NESTING_LIMIT) return NULL;
     if (prime_code_like(term))

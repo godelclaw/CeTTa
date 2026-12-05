@@ -6540,6 +6540,8 @@ ascend:
         atom_expr_assembly_free(top->assembly);top->assembly = NULL;
         if (changed)
             walk->result = bindings_retain_rebuilt_role(fold->a, top->atom, walk->result);
+        if (changed && atom_prime_held_made() && atom_prime_held_is(top->atom))
+            walk->result = atom_prime_held_canonical(walk->result);
         if (walk->result && changed && hooks && hooks->formed_node &&
             len > 0u && elems[0]->kind == ATOM_VAR &&
             walk->result->expr.elems[0] && walk->result->expr.elems[0]->kind == ATOM_SYMBOL)
@@ -12500,6 +12502,21 @@ typedef struct {
     Atom *right_rest;
 } AtomPairFrame;
 
+/* A hold is not syntax: Prime holds a part that a body must not run, so a
+ * held value meets a pattern as the syntax it holds.  Reads a pair that did
+ * not match through its holds; false when neither side is held.  A side that
+ * is compiled pattern syntax (`right_fixed`) is read as it is. */
+static inline bool match_pair_read_through_hold(Atom **left, Atom **right,
+                                                bool right_fixed) {
+    if (!atom_prime_held_made()) return false;
+    bool left_held = atom_prime_held_is(*left);
+    bool right_held = !right_fixed && atom_prime_held_is(*right);
+    if (!left_held && !right_held) return false;
+    if (left_held) *left = atom_prime_held_payload(*left);
+    if (right_held) *right = atom_prime_held_payload(*right);
+    return true;
+}
+
 static CettaMatchCompletion atom_pair_walk(Atom *left, Atom *right, Bindings *bindings,
                             BindingsBuilder *builder, Arena *arena, bool alpha,
                             const AlphaFrameScope *scope, bool resolve_spaces) {
@@ -12521,15 +12538,15 @@ static CettaMatchCompletion atom_pair_walk(Atom *left, Atom *right, Bindings *bi
         }
         if (alpha && (left->kind == ATOM_VAR || right->kind == ATOM_VAR)) {
             if (left->kind != ATOM_VAR || right->kind != ATOM_VAR)
-                goto mismatch;
+                goto pair_mismatch;
             if (scope) {
                 bool local_left = alpha_frame_local(left->var_id, scope->left_epochs, scope->left_count);
                 bool local_right = alpha_frame_local(right->var_id, scope->right_epochs, scope->right_count);
                 if (local_left != local_right)
-                    goto mismatch;
+                    goto pair_mismatch;
                 if (!local_left) {
                     if (!var_id_eq(left->var_id, right->var_id))
-                        goto mismatch;
+                        goto pair_mismatch;
                     goto advance_pair;
                 }
             }
@@ -12537,7 +12554,7 @@ static CettaMatchCompletion atom_pair_walk(Atom *left, Atom *right, Bindings *bi
             VarId mapped_left = alpha_lookup_right(&pairs, right->var_id);
             if (!var_id_is_none(mapped_right) || !var_id_is_none(mapped_left)) {
                 if (!var_id_eq(mapped_right, right->var_id) || !var_id_eq(mapped_left, left->var_id))
-                    goto mismatch;
+                    goto pair_mismatch;
             } else if (!alpha_add_pair(&pairs, left->var_id, right->var_id)) {
                 goto done;
             }
@@ -12547,25 +12564,25 @@ static CettaMatchCompletion atom_pair_walk(Atom *left, Atom *right, Bindings *bi
                 goto done;
         } else {
             if (left->kind != right->kind)
-                goto mismatch;
+                goto pair_mismatch;
             if (left->kind != ATOM_EXPR) {
                 if (!(alpha ? (resolve_spaces ? atom_eq_with_resolved_spaces(left, right)
                                              : atom_eq(left, right))
                             : simple_match_leaf(left, right)))
-                    goto mismatch;
+                    goto pair_mismatch;
             } else {
                 AtomPairFrame frame = {.left = left, .right = right};
                 if (alpha) {
                     if (atom_authored_len(left) != atom_authored_len(right))
-                        goto mismatch;
+                        goto pair_mismatch;
                     frame.end = atom_authored_len(left);
                 } else {
                     if (!atom_petta_decomposition_compatible(left, right))
-                        goto mismatch;
+                        goto pair_mismatch;
                     MatchListMeeting meet;
                     MatchListOutcome outcome = match_list_meet(arena, left, right, &meet);
                     if (outcome == MATCH_LIST_MISMATCH)
-                        goto mismatch;
+                        goto pair_mismatch;
                     if (outcome == MATCH_LIST_INCOMPLETE)
                         goto done;
                     if (outcome == MATCH_LIST_ELEMENTS) {
@@ -12575,7 +12592,7 @@ static CettaMatchCompletion atom_pair_walk(Atom *left, Atom *right, Bindings *bi
                         frame.right_rest = meet.right_rest;
                     } else {
                         if (atom_authored_len(left) != atom_authored_len(right))
-                            goto mismatch;
+                            goto pair_mismatch;
                         frame.end = atom_authored_len(left);
                     }
                 }
@@ -12627,6 +12644,11 @@ advance_pair:
             completion = CETTA_MATCH_MATCHED;
             break;
         }
+        continue;
+pair_mismatch:
+        if (!alpha && match_pair_read_through_hold(&left, &right, false))
+            continue;
+        goto mismatch;
     }
     goto done;
 mismatch:
@@ -12974,13 +12996,13 @@ retry_pair:
             match_closed_expression_decision_try(
                 left, right, &closed_equal)) {
             if (!closed_equal)
-                goto mismatch;
+                goto pair_mismatch;
             continue;
         }
         if (!undefined_is_wildcard &&
             match_finite_ground_equal_try(left, right, &closed_equal)) {
             if (!closed_equal)
-                goto mismatch;
+                goto pair_mismatch;
             continue;
         }
         if (left->kind == ATOM_VAR) {
@@ -13052,7 +13074,7 @@ retry_pair:
             if (!atom_symbols_equal(left, right)) {
                 if (attempt_resolving_bound)
                     attempt_repeated_var = true;
-                goto mismatch;
+                goto pair_mismatch;
             }
             continue;
         }
@@ -13060,12 +13082,12 @@ retry_pair:
             if (!atom_eq_with_resolved_spaces(left, right)) {
                 if (attempt_resolving_bound)
                     attempt_repeated_var = true;
-                goto mismatch;
+                goto pair_mismatch;
             }
             continue;
         }
         if (!atom_petta_decomposition_compatible(left, right))
-            goto mismatch;
+            goto pair_mismatch;
         MatchListMeeting meet;
         MatchListOutcome list_outcome =
             left->kind == ATOM_EXPR && right->kind == ATOM_EXPR
@@ -13078,7 +13100,7 @@ retry_pair:
              atom_authored_len(left) != atom_authored_len(right))) {
             if (attempt_resolving_bound)
                 attempt_repeated_var = true;
-            goto mismatch;
+            goto pair_mismatch;
         }
         if (!track_path &&
             ++untracked_pairs > MATCH_UNTRACKED_PAIR_LIMIT)
@@ -13139,6 +13161,14 @@ retry_pair:
             dereference_limit = 0u;
             goto retry_pair;
         }
+        continue;
+pair_mismatch:
+        if (match_pair_read_through_hold(&left, &right, false)) {
+            left_value = binding_value_with_skeleton(left_value, left);
+            right_value = binding_value_with_skeleton(right_value, right);
+            goto retry_pair;
+        }
+        goto mismatch;
     }
     decoded_match_worklist_free(&work);
     match_path_free(&path);
@@ -15092,13 +15122,13 @@ retry_pair:
         if (!decision && match_closed_expression_decision_try(
                 left, right, &closed_equal)) {
             if (!closed_equal)
-                goto fail;
+                goto pair_fail;
             continue;
         }
         if (!decision && !right_plan &&
             match_finite_ground_equal_try(left, right, &closed_equal)) {
             if (!closed_equal)
-                goto fail;
+                goto pair_fail;
             continue;
         }
         if (left->kind == ATOM_VAR) {
@@ -15377,7 +15407,7 @@ retry_pair:
             if (!atom_symbols_equal(left, right)) {
                 if (attempt_resolving_bound)
                     attempt_repeated_var = true;
-                goto mismatch;
+                goto pair_mismatch;
             }
             continue;
         }
@@ -15385,17 +15415,17 @@ retry_pair:
             if (!atom_eq_with_resolved_spaces(left, right)) {
                 if (attempt_resolving_bound)
                     attempt_repeated_var = true;
-                goto mismatch;
+                goto pair_mismatch;
             }
             continue;
         }
         if (!atom_petta_decomposition_compatible(left, right))
-            goto mismatch;
+            goto pair_mismatch;
         if (left->kind == ATOM_EXPR && right->kind == ATOM_EXPR &&
             match_expr_is_braces(left) != match_expr_is_braces(right)) {
             if (attempt_resolving_bound)
                 attempt_repeated_var = true;
-            goto fail;
+            goto pair_fail;
         }
         if (left->kind == ATOM_EXPR && right_shape == ATOM_EXPR &&
             (match_expr_is_list(left) || match_expr_is_list(right))) {
@@ -15404,7 +15434,7 @@ retry_pair:
             if (list_outcome == MATCH_LIST_MISMATCH) {
                 if (attempt_resolving_bound)
                     attempt_repeated_var = true;
-                goto mismatch;
+                goto pair_mismatch;
             }
             if (list_outcome != MATCH_LIST_ELEMENTS ||
                 (right_plan &&
@@ -15461,8 +15491,8 @@ retry_pair:
                 attempt_repeated_var = true;
             if (left->kind != ATOM_EXPR || right->kind != ATOM_EXPR ||
                 left->expr.len != right->expr.len)
-                goto mismatch;
-            goto fail;
+                goto pair_mismatch;
+            goto pair_fail;
         }
         if (!track_path &&
             ++untracked_pairs > MATCH_UNTRACKED_PAIR_LIMIT)
@@ -15540,6 +15570,20 @@ retry_pair:
         }
         }
         continue;
+pair_mismatch:
+        if (match_pair_read_through_hold(&left, &right, right_plan != NULL)) {
+            left_value.skeleton = left;
+            right_value.skeleton = right;
+            goto retry_pair;
+        }
+        goto mismatch;
+pair_fail:
+        if (match_pair_read_through_hold(&left, &right, right_plan != NULL)) {
+            left_value.skeleton = left;
+            right_value.skeleton = right;
+            goto retry_pair;
+        }
+        goto fail;
 pause_primitive:
         if (!suspension || !primitive_pending) goto fail;
         {

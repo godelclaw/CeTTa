@@ -1788,6 +1788,7 @@ Atom *atom_internal_tag(Arena *a, CettaInternalTag tag);
    that already has a Data type is passed as it is. */
 bool atom_prime_held_is(const Atom *atom);
 Atom *atom_prime_held_payload(Atom *atom);
+Atom *atom_prime_held_canonical(Atom *atom);
 Atom *atom_prime_held_wrap(Arena *a, Atom *atom);
 /* Whether the process has made a held value yet: until it has, no term can
    contain one, and atom_contains_prime_held need not look. */

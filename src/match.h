@@ -967,8 +967,10 @@ typedef struct {
                        Bindings *bindings, bool *matched);
     /*   code_selection  `term` as an index reads it to select candidates:
      *                   code that holds binders, whose spellings decide
-     *                   nothing, a fresh variable.  `term` itself when it
-     *                   holds none; NULL on failure. */
+     *                   nothing, a fresh variable, and anything else the
+     *                   matchers read through (a Prime hold) read through.
+     *                   `term` itself when nothing changes; NULL on
+     *                   failure. */
     Atom *(*code_selection)(const void *context, Arena *a, Atom *term);
 } BindingsStructureHooks;
 void bindings_structure_hooks_set(const BindingsStructureHooks *hooks);
