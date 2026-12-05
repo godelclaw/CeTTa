@@ -20,6 +20,7 @@
 (: LangPublicationErrorV1 (-> Atom Atom Atom Atom Atom Atom))
 (: LangDefinitionV1 (-> Atom Atom))
 (: LangDefinitionUnadmittedV1 (-> Atom Atom Atom))
+(: SourceSubmissionRejectedV1 (-> Atom Atom))
 (: lang:def (-> %Undefined% %Undefined%))
 (: lang:module (-> %Undefined% %Undefined%))
 
@@ -196,12 +197,14 @@
 ; Commands such as :cancel are recognized only at a fresh prompt.
 ; The document reader validates a complete submission before execution.
 (= (lang:repl) (lang-internal:repl-loop))
-(= (lang-internal:repl-print ()) ())
-(= (lang-internal:repl-print (cons $value $rest))
-   (let $_ (println! $value) (lang-internal:repl-print $rest)))
+(: lang-internal:repl-print (-> Expression %Undefined%))
+(= (lang-internal:repl-print $values)
+   (if (== (size-atom $values) 0) ()
+     (let ($value $rest) (decons-atom $values)
+       (let $_ (println! $value) (lang-internal:repl-print $rest)){$_}){$value $rest}))
 ; The results come unevaluated, so a rejected submission reaches the
 ; Error branch instead of replacing the call.
-(: lang-internal:repl-results (-> Atom %Undefined%))
+(: lang-internal:repl-results (-> Proc %Undefined%))
 (= (lang-internal:repl-results $results)
    (case $results
      (((Error $call $reason) (println! (SourceSubmissionRejectedV1 $reason)))

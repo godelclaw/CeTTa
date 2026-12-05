@@ -48478,6 +48478,11 @@ LIBRARY_PRIME_SPELLING_SOURCES_V1 = crypto toml tar yaml holkernel mm0kernel hos
 LIBRARY_PETTA_SPELLING_SOURCES_V1 += lib_tensor
 LIBRARY_PRIME_SPELLING_SOURCES_V1 += lib_tensor
 .PHONY: test-library-spellings-v1
+.PHONY: test-lang-console
+SUITE_CORRECTNESS_GATES += test-lang-console
+test-lang-console: $(BIN)
+	python3 tests/support/check_lang_console.py --cetta ./$(BIN)
+
 .PHONY: test-list-prefix-search test-tensor-support
 test-list-prefix-search: $(BIN)
 	python3 tests/support/check_prefix_search.py --cetta ./$(BIN)

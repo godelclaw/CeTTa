@@ -209,8 +209,8 @@
     {
       "source": "lang.metta",
       "output": "lang.metta",
-      "source_sha256": "ddd8a71b647b24b52e613f406f9e65b9a35be9fef9a12a871d9b2dff70addda8",
-      "output_sha256": "7afb08a9c3088c481420e781759bba223b5ca2e875b064dce63fc544d54eb528",
+      "source_sha256": "ccd48accb3950f1f372f51ed8c0222d079286419f10bf5fbbc42294be0b1d344",
+      "output_sha256": "5ba29f11edfea9be3d10a18ce0b536dadf564d9d4e2184833a7d8ae60dba3d76",
       "authored": true
     },
     {
@@ -262,8 +262,8 @@
     {
       "source": "lib_module.metta",
       "output": "lib_module.metta",
-      "source_sha256": "42b4c0526e80b84f8d3b00298cbe80541c13f5c219a15ef902bf8aa4a2ea3efd",
-      "output_sha256": "b78da21f4bba82f323cc1062c66c0e7f78ec00a10e3be2bb0a2dcb6e0431fe6a",
+      "source_sha256": "508cf21c3c481ab4e3fb4f1e8e21a626ad461fddcc43f94717b2d207942093e0",
+      "output_sha256": "917048a4781e7fa62b9ca9ed998c384cfacf679a3846717f6145446a4452f868",
       "edits": 23,
       "code_diagnostics": 0
     },
