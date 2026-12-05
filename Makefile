@@ -37032,6 +37032,20 @@ test-he-type-conversion: $(BIN) tests/he/type_conversion_v1.metta tests/he/type_
 	done; \
 	echo 'PASS: he and extended compare types up to bounded, pure conversion of their closed parts'
 
+.PHONY: test-he-type-variable-arguments
+test-he-type-variable-arguments: $(BIN) tests/he/type_variable_arguments_v1.metta tests/he/type_variable_arguments_v1.expected
+	@set -euo pipefail; \
+	for profile in he extended he-compat; do \
+		expected=tests/he/type_variable_arguments_v1.expected; \
+		if [ $$profile = he-compat ]; then expected=tests/he/type_variable_arguments_v1.he-compat.expected; fi; \
+		for canonical in 0 1; do \
+			CETTA_HE_CANONICAL_EXECUTION=$$canonical \
+				$(CETTA_BIN_INVOKE) --lang he --profile $$profile tests/he/type_variable_arguments_v1.metta \
+				| diff -u $$expected -; \
+		done; \
+	done; \
+	echo 'PASS: an argument of a type variable is evaluated when the variable stands for a metatype'
+
 .PHONY: test-he-library-faults
 test-he-library-faults: $(BIN) tests/he/library_faults_v1.metta tests/he/library_faults_v1.expected
 	@set -euo pipefail; \
@@ -37053,7 +37067,7 @@ test-he-function-minimal: $(BIN) tests/he/function_minimal_v1.metta tests/he/fun
 	done; \
 	echo 'PASS: HE function runs its body as minimal MeTTa'
 
-test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards test-he-outcome-list-contracts test-he-nik-typed-applicability-pruning test-eval-in-space-profiles test-he-guarded-equation-plan test-he-type-conversion test-he-function-minimal test-he-library-faults
+test-he-contract-suite: $(BIN) test-he-type-policy test-he-compat-catalog-guards test-he-outcome-list-contracts test-he-nik-typed-applicability-pruning test-eval-in-space-profiles test-he-guarded-equation-plan test-he-type-conversion test-he-type-variable-arguments test-he-function-minimal test-he-library-faults
 	@pass=0; fail=0; \
 	files=($(HE_CONTRACT_GENERATED_DIR)/*.metta); \
 	if [ ! -e "$${files[0]}" ]; then \

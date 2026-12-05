@@ -29221,6 +29221,14 @@ static Atom *function_domain_type(Bindings *env, Arena *a, Atom *domain, Atom **
 static Atom *function_domain_refine(const Bindings *env, Arena *a, Atom *domain) {
     HeTypeDomain view = he_type_domain(domain, eval_dependent_telescope_enabled());
     Atom *formal = bindings_apply_if_vars(env, a, view.formal);
+    /* A metatype holds an argument as written only where the function type
+     * names it.  A type variable stands for one when an argument's own type
+     * is a metatype, as Expression in (== (cdr-atom ...) (cons-atom ...)):
+     * its arguments are evaluated like any others.  Rust HE holds them. */
+    if (view.formal->kind == ATOM_VAR && atom_is_meta_type(formal) &&
+        eval_current_language_id() == CETTA_LANGUAGE_HE &&
+        !active_profile_uses_rust_he_compat_semantics())
+        formal = atom_undefined_type(a);
     return view.binder
         ? atom_expr3(a, domain->expr.elems[0], view.binder, formal)
         : formal;

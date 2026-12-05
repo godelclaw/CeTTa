@@ -1234,6 +1234,11 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                 !services->normalize(services->context, expected, &expected))
                 goto incomplete;
             HeTypeArgumentCheck check = he_type_argument_check(expected);
+            /* HE reads an argument's form only for a metatype the function
+             * type names: a variable set to one compares as a type. */
+            if (check == HE_TYPE_ARGUMENT_METATYPE && view.formal->kind == ATOM_VAR &&
+                services->infer_after_metatype_mismatch)
+                check = HE_TYPE_ARGUMENT_INFER;
             if (check == HE_TYPE_ARGUMENT_ANY ||
                 (services->takes_source &&
                  services->takes_source(services->context, expected))) {
