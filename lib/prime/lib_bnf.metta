@@ -104,14 +104,18 @@
    (case $authority
      (((BNF:ReadFault $stage $detail) (BNF:ReadFault $stage $detail))
       ($value
-        (bnf:load-parser
-          (bnf:denote (bnf:validate (bnf:read-text $source) $value)))))))
+        (let $read (bnf:read-text $source)
+          (let $validated (bnf:validate $read $value)
+            (let $denoted (bnf:denote $validated)
+              (bnf:load-parser $denoted)){$denoted}){$validated}){$read}))))
 (= (bnf:parser-from-file-with-authority $path $authority)
    (case $authority
      (((BNF:ReadFault $stage $detail) (BNF:ReadFault $stage $detail))
       ($value
-        (bnf:load-parser
-          (bnf:denote (bnf:validate (bnf:read-file $path) $value)))))))
+        (let $read (bnf:read-file $path)
+          (let $validated (bnf:validate $read $value)
+            (let $denoted (bnf:denote $validated)
+              (bnf:load-parser $denoted)){$denoted}){$validated}){$read}))))
 
 ; Structured input is validated afresh. It makes no claim to be the exact
 ; parse of a source digest, so callers may construct or edit grammar data
@@ -120,8 +124,9 @@
    (case $authority
      (((BNF:ReadFault $stage $detail) (BNF:ReadFault $stage $detail))
       ($value
-        (bnf:load-parser
-          (bnf:denote (bnf:validate-document $document $value)))))))
+        (let $validated (bnf:validate-document $document $value)
+          (let $denoted (bnf:denote $validated)
+            (bnf:load-parser $denoted)){$denoted}){$validated}))))
 
 (= (bnf:admit-grammar-document $value)
    (let $language
