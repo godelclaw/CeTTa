@@ -29935,6 +29935,10 @@ static bool petta_machine_variable_visible(
  * sources is its clause's syntax, read in the activation's frame. */
 static bool petta_goal_reads_variable(
     const PettaGoal *goal, VarId variable) {
+    /* A cursor's resume passes back every cell its host goal mentions, and
+     * reads again only those it names in its second field. */
+    if (goal->kind == PETTA_GOAL_OPEN_RESUME && goal->second)
+        return cetta_observation_atom_contains_var(goal->second, variable);
     Atom *const fields[4] = {
         goal->first, goal->second, goal->third, goal->fourth,
     };
@@ -34739,9 +34743,19 @@ static bool petta_machine_open_host(PettaMachineImpl *machine,
             machine->goals[right] = held;
         }
         Atom *tuple = atom_expr(&machine->heap, (Atom **)vars, count);
-        if (!tuple || !petta_goal_push(machine, &(PettaGoal){
+        /* The variables the cursor reads again once they come back; the
+         * others are the goal's own (petta_goal_reads_variable). */
+        Atom **read_again = arena_alloc(
+            &machine->heap, sizeof(*read_again) * (count ? count : 1u));
+        uint32_t read_count = 0u;
+        for (uint32_t index = 0u; read_again && index < count; index++)
+            if (cetta_open_equation_cursor_host_var_live(open->cursor, index))
+                read_again[read_count++] = vars[index];
+        Atom *live = read_again
+            ? atom_expr(&machine->heap, read_again, read_count) : NULL;
+        if (!tuple || !live || !petta_goal_push(machine, &(PettaGoal){
                 .kind = PETTA_GOAL_OPEN_RESUME, .barrier = barrier,
-                .first = tuple, .open_host = {
+                .first = tuple, .second = live, .open_host = {
                     .holder = (uint32_t)holder,
                     .receiver_count = (uint32_t)receiver_count,
                 },

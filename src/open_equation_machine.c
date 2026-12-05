@@ -7991,6 +7991,10 @@ struct CettaOpenEquationCursor {
     Atom *host_destination;
     Atom **host_vars;
     uint32_t host_var_count, host_var_cap;
+    /* Per host variable: whether the cursor reads its cell again once the
+     * host passes it back (oem_host_mark_live). */
+    bool *host_live;
+    uint32_t host_live_cap;
     const PettaPlanNode *host_plan;
     CettaOpenEquationHostMode host_mode;
     bool host_first;
@@ -11516,6 +11520,74 @@ static bool oem_host_return_stores(CettaOpenEquationCursor *cursor,
     return true;
 }
 
+/* The unbound cells TEMPLATE reads over LOCALS: those of what it would
+ * build, found without building it. */
+static bool oem_template_cells(CettaOpenEquationCursor *cursor,
+                               const CettaOpenEquationProgram *program,
+                               Atom **locals, uint32_t template_index,
+                               uint32_t **cells, uint32_t *len, uint32_t *cap) {
+    const OemTemplate *item = &program->templates[template_index];
+    if (item->kind == OEM_T_LITERAL)
+        return true;
+    if (item->kind == OEM_T_SLOT)
+        return !locals[item->slot] ||
+            oem_unbound_cells(cursor, locals[item->slot], cells, len, cap);
+    for (uint32_t index = 0u; index < item->count; index++)
+        if (!oem_template_cells(cursor, program, locals,
+                                program->template_children[item->first + index],
+                                cells, len, cap))
+            return false;
+    return true;
+}
+
+/* How many continuation frames oem_host_mark_live reads before it counts
+ * every cell as read again. */
+#define OEM_HOST_LIVE_FRAMES 256u
+
+/* Which cells of a HOST step's goal the cursor reads again once the host
+ * passes them back: a cell of the call's query; one its destination holds;
+ * one a frame of its continuation holds, a frame that only returns holding
+ * just what it returns.  Another cell is the goal's own, such as a binder
+ * only its body reads.  Under a cursor frame (a once, a collection) every
+ * cell counts, as in a continuation deeper than the walk reads. */
+static bool oem_host_mark_live(CettaOpenEquationCursor *cursor,
+                               const OemCont *resume, Atom *destination,
+                               const uint32_t *cells, uint32_t count,
+                               uint32_t goal_cells) {
+    bool all = cursor->frame_len != 0u;
+    uint32_t *live = NULL, len = 0u, cap = 0u;
+    bool ok = all || oem_unbound_cells(cursor, destination, &live, &len, &cap);
+    uint32_t frames = 0u;
+    for (const OemCont *frame = resume; ok && !all && frame;
+         frame = frame->parent) {
+        if (++frames > OEM_HOST_LIVE_FRAMES) {
+            all = true;
+            break;
+        }
+        const CettaOpenEquationProgram *program = frame->program;
+        if (frame->pc < program->step_len &&
+            program->steps[frame->pc].kind == OEM_S_RET) {
+            ok = oem_template_cells(cursor, program, frame->locals,
+                                    program->steps[frame->pc].value,
+                                    &live, &len, &cap);
+            continue;
+        }
+        for (uint32_t slot = 0u; ok && slot < frame->local_count; slot++)
+            if (frame->locals[slot])
+                ok = oem_unbound_cells(cursor, frame->locals[slot],
+                                       &live, &len, &cap);
+    }
+    for (uint32_t index = 0u; ok && index < count; index++) {
+        bool found = all || index >= goal_cells ||
+            cells[index] < cursor->query_var_count;
+        for (uint32_t k = 0u; !found && k < len; k++)
+            found = live[k] == cells[index];
+        cursor->host_live[index] = found;
+    }
+    free(live);
+    return ok;
+}
+
 /* A HOST step: the goal and its destination leave the region with one
  * variable per unbound cell they mention (a call variable stands for
  * itself); the frame keeps those cells, and the host passes the variables
@@ -11565,6 +11637,9 @@ static __attribute__((noinline)) OemRun oem_host_with_continuation(
         if (ok && index < goal_cells && cells[index] >= cursor->query_var_count)
             ok = oem_exported_note(cursor, cells[index], cursor->host_vars[index]->var_id);
     }
+    ok = ok && oem_reserve((void **)&cursor->host_live, &cursor->host_live_cap,
+                           count ? count : 1u, sizeof(*cursor->host_live)) &&
+        oem_host_mark_live(cursor, resume, destination, cells, count, goal_cells);
     free(cells);
 #if CETTA_BUILD_WITH_RUNTIME_STATS
     size_t exported_before =
@@ -19782,6 +19857,12 @@ bool cetta_open_equation_cursor_host_first(
     return cursor && cursor->host_goal && cursor->host_first;
 }
 
+bool cetta_open_equation_cursor_host_var_live(
+    const CettaOpenEquationCursor *cursor, uint32_t index) {
+    return !cursor || !cursor->host_goal || !cursor->host_live ||
+        index >= cursor->host_var_count || cursor->host_live[index];
+}
+
 bool cetta_open_equation_cursor_host_terminal(
     const CettaOpenEquationCursor *cursor, Atom ***query_values_out) {
     if (!cursor || !cursor->host_goal || !cursor->host_terminal)
@@ -21319,6 +21400,7 @@ void cetta_open_equation_cursor_close(CettaOpenEquationCursor *cursor) {
     free(cursor->space_row_parts);
     free(cursor->schemas);
     free(cursor->host_vars);
+    free(cursor->host_live);
     free(cursor->pairs);
     free(cursor->walk);
     free(cursor->occurs_seen.buckets);

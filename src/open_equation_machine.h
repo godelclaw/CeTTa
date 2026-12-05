@@ -656,6 +656,11 @@ bool cetta_open_equation_cursor_host_goal(
  * terminal cursor transfer. */
 bool cetta_open_equation_cursor_host_first(
     const CettaOpenEquationCursor *cursor);
+/* Whether the cursor reads the newest host goal's variable INDEX again once
+ * the host passes it back; a variable it does not is the goal's own, such
+ * as a binder only the goal's body reads.  True when unknown. */
+bool cetta_open_equation_cursor_host_var_live(
+    const CettaOpenEquationCursor *cursor, uint32_t index);
 bool cetta_open_equation_cursor_host_return(
     const CettaOpenEquationCursor *cursor, CettaCallOutcome *outcome);
 /* A terminal host goal needs no cursor continuation or alternatives. Its
