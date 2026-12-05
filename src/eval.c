@@ -36592,8 +36592,16 @@ static void prime_need_normalize_observation_children(
             grounded_dispatch_accepts_data_arg(
                 source->expr.elems[0], (uint32_t)(index - 1u));
         if (raw_native_operand) {
-            Atom *child = prime_need_observation_data_argument(
-                a, source->expr.elems[index], active_env);
+            /* A sequence value constructor (range, repeat) stores its operand
+             * as an element of the value it builds, as the built-in
+             * constructor does: a pending cell crosses as itself, computed
+             * once when an element is observed, not as its program. */
+            Atom *operand = source->expr.elems[index];
+            Atom *child = grounded_op_sequence_data_arg(
+                    atom_symbol_current_id(source->expr.elems[0]),
+                    (uint32_t)(index - 1u))
+                ? prime_need_ready_syntax(a, operand, active_env)
+                : prime_need_observation_data_argument(a, operand, active_env);
             if (!child)
                 break;
             children[index++] = child;
