@@ -95130,6 +95130,30 @@ static CettaMatchCompletion prime_need_call_sources_prepare(Space *space,Arena *
      * else, reads them as it reads ready ones: every equation reads the same
      * value, so their readings need no hub to keep them apart. */
     if(!pending || single) return CETTA_MATCH_MATCHED;
+    /* An argument whose computation reaches an operation no shared
+     * production serves (prime_need_call_inputs_new refutes it) cannot be
+     * shared through a hub: each equation would compute it again, its
+     * effects repeated.  A call whose answers are all wanted reads such
+     * arguments in one world, as a call of one equation does, where each is
+     * computed once.  A consumer that asks for a bounded prefix (once, a
+     * limit) keeps the hub's readers, which stream an endless argument that
+     * one world would compute to the end. */
+    bool bounded=g_prime_prefix_demand.root ||
+        (g_eval_observation_demand_present &&
+         (g_eval_observation_demand.completion==CETTA_OBSERVATION_FIRST ||
+          g_eval_observation_demand.completion==CETTA_OBSERVATION_FINITE_PREFIX));
+    for(size_t i=0u;!bounded && i<count;i++) {
+        uint64_t thunk=0u;PrimeNeedCellView view;
+        if(!prime_need_ref_belongs_to(elements[i],bindings_need_view(environment),&thunk))
+            continue;
+        if(!prime_need_snapshot_lookup(bindings_need_view(environment),thunk,&view))
+            return CETTA_MATCH_INCOMPLETE;
+        if(view.cache_state!=PRIME_NEED_CACHE_EMPTY) continue;
+        CettaMatchCompletion scan=CETTA_MATCH_INCOMPLETE;
+        PrimeNeedCallInputs *inputs=prime_need_call_inputs_new(space,&view,thunk,environment,&scan);
+        if(inputs) prime_need_call_inputs_free(inputs);
+        else if(scan==CETTA_MATCH_REFUTED) return CETTA_MATCH_MATCHED;
+    }
     PrimeEvalStackDriver *driver=g_prime_eval_stack_driver;
     PrimeNativeControl *control=driver ? driver->control : NULL;
     if(control && control->owned_arena && !control->owned_top_episode) {
