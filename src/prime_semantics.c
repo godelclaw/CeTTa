@@ -8998,6 +8998,15 @@ static PrimeIterationStep prime_semantics_iteration_step_interpreted(const Prime
         !atom_sequence_view(list, &elements, &element_len) ||
         (fold && !space)) {
         *out = atom_expr(arena, call->expr.elems, call->expr.len - 1u);
+        if (*out && fold) {
+            /* The library takes the starting value as data, so it is computed
+             * first, as the first step of a written list computes it. */
+            Atom *start = atom_var_with_id(arena, "fold-start", fresh_var_id());
+            Atom *library = start ? prime_iter_with(arena, *out, 2u, start) : NULL;
+            Atom *items[4] = {atom_symbol_id(arena, g_builtin_syms.chain),
+                              call->expr.elems[2], start, library};
+            *out = library ? atom_expr(arena, items, 4u) : NULL;
+        }
         return *out ? PRIME_ITERATION_REENTER : PRIME_ITERATION_DECLINE;
     }
     if (element_len == 0u) {
