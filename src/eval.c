@@ -94522,10 +94522,6 @@ static bool prime_need_call_gc_registry_view(PrimeNeedCallGcAudit *audit,
           prime_need_call_gc_optional_atom(audit,view->stale_expected) &&
           prime_need_call_gc_optional_atom(audit,view->stale_actual)));
 }
-static bool prime_need_call_gc_cache(const PreparedPureProgramCache *cache) {
-    return !cache || (!cache->entries && !cache->execution_scratch_ready &&
-        !cache->replay_storage_ready && !cache->replay_len);
-}
 static bool prime_need_call_gc_execution(PrimeNeedCallGcAudit *audit,
         const EvalExecutionContext *execution) {
     return !execution || (prime_need_call_gc_span(audit,execution,sizeof(*execution)) &&
@@ -94534,8 +94530,11 @@ static bool prime_need_call_gc_execution(PrimeNeedCallGcAudit *audit,
         atomic_load_explicit(&execution->lease->references,memory_order_relaxed)>0u &&
         !execution->table_ready && !execution->answers_ready && !execution->variants_ready &&
         !execution->survivor_ready &&
-        (!execution->prepared || prime_need_call_gc_span(audit,execution->prepared,sizeof(*execution->prepared))) &&
-        prime_need_call_gc_cache(execution->prepared));
+        /* A prepared-program cache owns what it keeps: compiled programs and
+         * replay keys deep-copied into storage of its own, never atoms of an
+         * arena a collection moves.  A program running in its scratch is an
+         * opaque frame, which the collector refuses on its own. */
+        (!execution->prepared || prime_need_call_gc_span(audit,execution->prepared,sizeof(*execution->prepared))));
 }
 static bool prime_need_call_gc_no_owner(const void *owner,void (*release)(void *),
         CettaStorageVisitor storage,void *raw) {
@@ -94650,7 +94649,6 @@ static bool prime_need_call_gc_source(PrimeNeedCallGcAudit *audit,
         driver->stream_pending || driver->continuations.top || driver->continuations.depth ||
         driver->prepared_opaque_frames || driver->authority_parent || driver->call_permit_parent ||
         driver->capsule_stack || driver->capsule_frontier ||
-        !prime_need_call_gc_cache(&driver->prepared_pure_cache) ||
         resident->completion!=CETTA_EVAL_COMPLETE || resident->cursor!=resident->outcomes.len ||
         !prime_need_call_gc_execution(audit,source->execution) ||
         source->space!=audit->episode->space || source->library!=audit->episode->library ||
@@ -94841,8 +94839,7 @@ static PrimeNeedCallGcAudit *prime_need_call_gc_prepare(PrimeEvalStackDriver *dr
         !g_eval_execution || episode->space!=g_eval_execution->root_space ||
         g_prime_need_owner!=&episode->arena || g_prime_need_episode_owner!=&episode->arena ||
         g_prime_call_force_production || g_prime_native_parallel_current ||
-        g_prime_need_share_value_ready || g_prime_need_share_claimed ||
-        !prime_need_call_gc_cache(&driver->prepared_pure_cache))
+        g_prime_need_share_value_ready || g_prime_need_share_claimed)
         return NULL;
     PrimeNeedCallGcAudit *audit=calloc(1u,sizeof(*audit));
     if(!audit) return NULL;
