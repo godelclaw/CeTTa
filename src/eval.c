@@ -93271,6 +93271,71 @@ static bool prime_need_call_permit_uniform_candidate(
     return false;
 }
 
+/* How a shared production answers a call it reaches. */
+typedef enum {
+    PRIME_NEED_CALL_UNSERVED,
+    PRIME_NEED_CALL_LOCAL,
+    /* Served while its name belongs to the production's captured source. */
+    PRIME_NEED_CALL_NAMED,
+    PRIME_NEED_CALL_ADMITTED,
+} PrimeNeedCallService;
+static PrimeNeedCallService prime_need_call_service(Space *space,Arena *arena,Atom *call) {
+    SymbolId head=atom_head_symbol_id(call);
+    /* Explicit-space evaluation retains its entered scope in the ordinary
+     * continuation graph. Ambient mutation and other context-changing hosts
+     * still require their own service protocol. */
+    bool context_execution=call->expr.len==3u &&
+        (head==g_builtin_syms.eval || head==g_builtin_syms.evalc ||
+            head==g_builtin_syms.ctx_colon_capture);
+    if(head==g_builtin_syms.metta ||
+        head==g_builtin_syms.call_native || head==g_builtin_syms.bind_bang ||
+        head==g_builtin_syms.pragma_bang || head==g_builtin_syms.import_bang ||
+        head==g_builtin_syms.include || head==g_builtin_syms.register_module_bang ||
+        head==g_builtin_syms.mod_space_bang) return PRIME_NEED_CALL_UNSERVED;
+    if(prime_native_head_requires_resolution(call->expr.elems[0],&g_prime_need_active))
+        return PRIME_NEED_CALL_LOCAL;
+    /* The installed classifier is a read-only native inspection. Authored
+     * replacements still need their own admitted source and service domain. */
+    if(head==g_builtin_syms.get_type && prime_standard_head_unchanged(space,head))
+        return PRIME_NEED_CALL_LOCAL;
+    /* Service placement is separate from authority. Reads are recorded by
+     * the typing owner; any nested type computation crosses the ordinary
+     * authority and service checks again before dispatch. */
+    if(prime_need_typing_read_service(head)) return PRIME_NEED_CALL_LOCAL;
+    /* A data-only service supplies an owned yielding interpretation. Its
+     * immutable operands and current authority are checked by the ordinary
+     * call boundary and retained service on every advance. */
+    if(cetta_library_native_execution_data_only(g_library_context,head)) return PRIME_NEED_CALL_NAMED;
+    /* A function declaration supplies no implementation. An uninterpreted
+     * typed head stays data; it grants no native or foreign operation. */
+    Atom *head_atom=call->expr.elems[0];
+    if(head!=SYMBOL_ID_NONE && !prime_builtin_name_reason(head_atom) &&
+        !(symbol_flags(g_symbols,head) & CETTA_SYMBOL_FLAG_LIBRARY_NATIVE_OP) &&
+        !registry_lookup_atom(head_atom) &&
+        !(g_library_context && g_library_context->foreign_runtime &&
+          cetta_foreign_is_callable_atom(head_atom)) &&
+        !eval_equations_may_match_known_head(space,head) &&
+        eval_atom_has_function_type_profiled(space,arena,head_atom))
+        return PRIME_NEED_CALL_LOCAL;
+    if(prime_native_authored_call_head(space,call)) return PRIME_NEED_CALL_NAMED;
+    return context_execution ||
+        prime_native_owned_region_call_admitted(space,arena,call,true) ||
+        (eval_current_language_id()==CETTA_LANGUAGE_PRIME &&
+            prime_semantics_is_iteration_template(call)) ||
+        /* Opening code is a local elaboration step. Its result still meets
+         * the same source-domain and current-authority checks when run. */
+        cetta_prime_open_code_head(head) ||
+        prime_native_actual_call_allowed(space,arena,call) ||
+        (is_grounded_op(head) && grounded_op_is_type_pure(head)) ||
+        prime_native_world_effect_head(head) || native_weight_form(call) ||
+        prime_need_is_explicit_control_form(call) ||
+        head==g_builtin_syms.once || head==g_builtin_syms.hyperpose ||
+        head==g_builtin_syms.new_state || head==g_builtin_syms.get_state ||
+        head==g_builtin_syms.change_state_bang || head==g_builtin_syms.new_space ||
+        head==g_builtin_syms.match || head==g_builtin_syms.get_atoms
+        ? PRIME_NEED_CALL_ADMITTED : PRIME_NEED_CALL_UNSERVED;
+}
+
 static bool prime_need_call_input_permitted(PrimeNeedForceProduction *source,Space *space,
     PettaMachineOperation operation,const PettaMachineOperationView *view) {
     if(source->input_refused || !view || !view->expression) return operation==PETTA_MACHINE_OPERATION_LOCAL;
@@ -93283,18 +93348,6 @@ static bool prime_need_call_input_permitted(PrimeNeedForceProduction *source,Spa
      * those implementation calls are not new object-language capabilities. */
     if(prime_need_hosted_guest_owns_space(source,space))return true;
     PrimeNeedCallInputs *inputs=source->input_context;
-    SymbolId head=atom_head_symbol_id(call);
-    /* Explicit-space evaluation retains its entered scope in the ordinary
-     * continuation graph. Ambient mutation and other context-changing hosts
-     * still require their own service protocol. */
-    bool context_execution=call->expr.len==3u &&
-        (head==g_builtin_syms.eval || head==g_builtin_syms.evalc ||
-            head==g_builtin_syms.ctx_colon_capture);
-    if(head==g_builtin_syms.metta ||
-        head==g_builtin_syms.call_native || head==g_builtin_syms.bind_bang ||
-        head==g_builtin_syms.pragma_bang || head==g_builtin_syms.import_bang ||
-        head==g_builtin_syms.include || head==g_builtin_syms.register_module_bang ||
-        head==g_builtin_syms.mod_space_bang) return false;
     PrimeEvalStackSupportBuffer scan;prime_eval_stack_support_buffer_init(&scan);
     OutcomePreviewSeen seen;outcome_preview_seen_init(&seen);
     bool ready=prime_eval_stack_support_buffer_push(&scan,call);
@@ -93318,57 +93371,22 @@ static bool prime_need_call_input_permitted(PrimeNeedForceProduction *source,Spa
     }
     prime_eval_stack_support_buffer_free(&scan);outcome_preview_seen_free(&seen);
     if(!ready) return false;
-    if(prime_native_head_requires_resolution(call->expr.elems[0],&g_prime_need_active)) return true;
-    /* The installed classifier is a read-only native inspection. Authored
-     * replacements still need their own admitted source and service domain. */
-    if(head==g_builtin_syms.get_type && prime_standard_head_unchanged(space,head))
-        return true;
-    /* Service placement is separate from authority. Reads are recorded by
-     * the typing owner; any nested type computation crosses the ordinary
-     * authority and service checks again before dispatch. */
-    if (prime_need_typing_read_service(head)) return true;
-    /* A data-only service supplies an owned yielding interpretation. Its
-     * name must still belong to this production's captured source domain;
-     * immutable operands and current authority are checked by the ordinary
-     * call boundary and retained service on every advance. */
-    if(cetta_library_native_execution_data_only(g_library_context,head)) {
-        for(size_t i=0u;i<inputs->name_count;i++)if(inputs->names[i]==head)return true;
+    SymbolId head=atom_head_symbol_id(call);
+    switch(prime_need_call_service(space,&source->storage,call)) {
+    case PRIME_NEED_CALL_UNSERVED:
         return false;
-    }
-    /* A function declaration supplies no implementation. An uninterpreted
-     * typed head stays data; it grants no native or foreign operation. */
-    Atom *head_atom=call->expr.elems[0];
-    if(head!=SYMBOL_ID_NONE && !prime_builtin_name_reason(head_atom) &&
-        !(symbol_flags(g_symbols,head) & CETTA_SYMBOL_FLAG_LIBRARY_NATIVE_OP) &&
-        !registry_lookup_atom(head_atom) &&
-        !(g_library_context && g_library_context->foreign_runtime &&
-          cetta_foreign_is_callable_atom(head_atom)) &&
-        !eval_equations_may_match_known_head(space,head) &&
-        eval_atom_has_function_type_profiled(space,&source->storage,head_atom))
+    case PRIME_NEED_CALL_LOCAL:
         return true;
-    if(prime_native_authored_call_head(space,call)) {
+    case PRIME_NEED_CALL_NAMED:
         for(size_t i=0u;i<inputs->name_count;i++) if(inputs->names[i]==head) return true;
         return false;
+    case PRIME_NEED_CALL_ADMITTED:
+        if(source->world_effects<UINT64_MAX &&
+            prime_need_call_world_effect(space,&source->storage,call,head))
+            source->world_effects++;
+        return true;
     }
-    bool admitted=context_execution ||
-        prime_native_owned_region_call_admitted(space,&source->storage,call,true) ||
-        (eval_current_language_id()==CETTA_LANGUAGE_PRIME &&
-            prime_semantics_is_iteration_template(call)) ||
-        /* Opening code is a local elaboration step. Its result still meets
-         * the same source-domain and current-authority checks when run. */
-        cetta_prime_open_code_head(head) ||
-        prime_native_actual_call_allowed(space,&source->storage,call) ||
-        (is_grounded_op(head) && grounded_op_is_type_pure(head)) ||
-        prime_native_world_effect_head(head) || native_weight_form(call) ||
-        prime_need_is_explicit_control_form(call) ||
-        head==g_builtin_syms.once || head==g_builtin_syms.hyperpose ||
-        head==g_builtin_syms.new_state || head==g_builtin_syms.get_state ||
-        head==g_builtin_syms.change_state_bang || head==g_builtin_syms.new_space ||
-        head==g_builtin_syms.match || head==g_builtin_syms.get_atoms;
-    if(admitted && source->world_effects<UINT64_MAX &&
-        prime_need_call_world_effect(space,&source->storage,call,head))
-        source->world_effects++;
-    return admitted;
+    return false;
 }
 /* The input domain is consulted only where a call is about to run, so every
  * refusal, at the pending CALL or nested inside a dispatched step, is a
@@ -93590,7 +93608,9 @@ static bool prime_need_call_input_add_space(PrimeNeedCallInputs *inputs,
 /* This finite input-domain profile conservatively includes resources in
  * reachable source/code, including alternatives, grade and admission. It
  * never forces a cell, runs a grade, or reads optional history. Unknown native
- * payloads and generated callable heads need an explicit domain contract. */
+ * payloads and generated callable heads need an explicit domain contract, and
+ * an operation that no shared production runs leaves the demand to the
+ * ordinary FORCE. */
 static PrimeNeedCallInputs *prime_need_call_inputs_new(Space *space,
     const PrimeNeedCellView *root,uint64_t root_id,const Bindings *entrance,
     CettaMatchCompletion *status) {
@@ -93725,6 +93745,12 @@ static PrimeNeedCallInputs *prime_need_call_inputs_new(Space *space,
             continue;
         }
         if (atom->kind==ATOM_EXPR) {
+            SymbolId head=atom_head_symbol_id(atom);
+            if (head!=SYMBOL_ID_NONE &&
+                (is_grounded_op(head) || symbol_id_is_builtin_for(head,eval_current_language_id())) &&
+                prime_need_call_service(space,&inputs->storage,atom)==PRIME_NEED_CALL_UNSERVED) {
+                *status=CETTA_MATCH_REFUTED;ready=false;break;
+            }
             for (CettaExprIndex j=0u;ready && j<atom->expr.len;j++)
                 ready=prime_need_call_input_scan_push(
                     &scan,atom->expr.elems[j],provenance);
@@ -94017,7 +94043,9 @@ static bool prime_need_call_context_candidate_prepare(
     point->snapshot=prime_need_force_production_clone_at_cut(source,
         source->input_context,&source->input_context->context,source->source_cell,
         source->fork_parent,true,NULL,NULL);
-    if(!point->snapshot) {free(point);return false;}
+    /* The snapshot only lets a reader in another context continue from here.
+     * Without one, that reader starts a computation of its own. */
+    if(!point->snapshot) {free(point);return true;}
     source->pending_fork=point;
     return true;
 }
