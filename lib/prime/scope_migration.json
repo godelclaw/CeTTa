@@ -502,9 +502,10 @@
       "source": "path.metta",
       "output": "path.metta",
       "source_sha256": "75666e60af9241680442c1b3817d6cfe2b9c18cf9d6db5825cd4ed172d665f72",
-      "output_sha256": "62b0d2ac846ec865ecc5036164236a6ed271b9c83a1d1a7c9a2bfa9e196cc915",
+      "output_sha256": "ea92135b29119a2c61d9041dccc629f2612c751bf9599edf1c682f748ab1a94f",
       "edits": 9,
-      "code_diagnostics": 7
+      "code_diagnostics": 7,
+      "dialect_replacements": 1
     },
     {
       "source": "pf.metta",

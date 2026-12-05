@@ -17,8 +17,9 @@
 ;; parts below would otherwise take it apart without end. The refused call is
 ;; quoted, so that a dialect evaluating Error's arguments does not repeat it.
 (= (path:text? $path)
-   (or (== (get-type $path) String)
-       (== (get-metatype $path) Symbol)))
+   (let $text $path
+     (or (== (get-type $text) String)
+         (== (get-metatype $text) Symbol))){$text})
 
 (= (path:is-absolute $path)
    (if (path:text? $path)
