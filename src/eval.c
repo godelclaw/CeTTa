@@ -86621,6 +86621,9 @@ static bool petta_eval_machine_run_held(
             .program_hash = atom_hash(expression),
         };
     }
+    /* Whether the engine chose the controller itself, rather than the
+     * program naming one. */
+    bool controller_chosen_by_engine = false;
     if (!controller_requested && g_active_search_controller_auto &&
         act_directory) {
         CettaSearchControllerPolicy chosen;
@@ -86631,6 +86634,7 @@ static bool petta_eval_machine_run_held(
             requested_controller = chosen;
             controller_requested = true;
             frontier_automaton_ready = true;
+            controller_chosen_by_engine = true;
         }
     }
     /* With no learned receipt, `auto` derives only the bounded-demand case.
@@ -86651,6 +86655,7 @@ static bool petta_eval_machine_run_held(
         requested_controller = CETTA_SEARCH_CONTROLLER_RATIO;
         controller_requested = true;
         frontier_automaton_ready = true;
+        controller_chosen_by_engine = true;
     }
     /* FIFO and ratio share the frontier driver below. */
     bool frontier_requested = controller_requested &&
@@ -86692,6 +86697,15 @@ static bool petta_eval_machine_run_held(
             &frontier_automaton) &&
         petta_eval_machine_owned_multishot_admits_root(
             space, expression);
+    /* A controller the engine chose is a strategy, not a meaning: when the
+     * root does not admit it, the ordinary schedule answers.  Only one the
+     * program named is refused. */
+    if (frontier_requested && !frontier_admitted &&
+        controller_chosen_by_engine) {
+        requested_controller = CETTA_SEARCH_CONTROLLER_INLINE_DEPTH_FIRST;
+        controller_requested = false;
+        frontier_requested = false;
+    }
     if (frontier_requested && !frontier_admitted) {
         if (petta_eval_machine_stats_enabled()) {
             fprintf(
