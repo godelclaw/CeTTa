@@ -116,25 +116,6 @@ rearranging operation (sort-atom, unique-atom) returns a held expression
 or an unheld expression of held fragments.
 
 
-PK-6  A case does not match a held symbol
------------------------------------------
-
-Reproducer:
-
-    (: walk (-> Atom %Undefined%))
-    (= (walk $rows)
-       (case $rows ((LNil done) ((LCons $x $rest) (walk $rest)) ($other (seen $other)))))
-    !(walk (LCons a LNil))
-
-Observed: (seen LNil) instead of done.  The same list taken apart by the
-patterns of two equations answers done.
-
-Diagnosis: the recursive call passes $rest, a delayed value, to a parameter
-declared Atom, so it arrives held.  A held symbol prints as the symbol, but
-the patterns of a case are matched against its carrier.  Equation patterns
-read the payload (PK-5 lists other observers that do not).
-
-
 PK-7  Restoring answers saved with a parameter fails
 ----------------------------------------------------
 

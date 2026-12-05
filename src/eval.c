@@ -102138,6 +102138,71 @@ typedef enum {
     PRIME_CASE_PATTERN_FAILED,
 } PrimeCasePatternDemand;
 
+/* The cell a value is, if it is one cell the evaluator owes.  A part a case
+ * took from a held value stays held in its body, so a cell can arrive held;
+ * what holds a cell holds the cell itself (atom_prime_held_wrap). */
+static Atom *prime_case_value_cell(Atom *value) {
+    if (!value) return NULL;
+    Atom *inner = atom_prime_held_payload(value);
+    return atom_prime_need_capability_value(inner) ? inner : NULL;
+}
+
+/* A case takes its value apart, so it observes it.  A value that is one cell
+ * the evaluator owes, held or not, as an argument a parameter declared Atom
+ * holds, is read
+ * as the value the cell holds, computed if it is still pending; matching the
+ * cell itself would take a later branch.  OBSERVED receives the values when
+ * any was a cell, and CHANGED says so.  False when allocation fails. */
+static bool prime_case_observe_cells(Space *space, Arena *arena, int fuel,
+                                     OutcomeSet *values, OutcomeSet *observed,
+                                     bool *changed) {
+    *changed = false;
+    for (CettaCount i = 0u; i < values->len && !*changed; i++) {
+        Atom *value = outcome_atom_materialize(arena, &values->items[i]);
+        *changed = prime_case_value_cell(value) != NULL;
+    }
+    if (!*changed) return true;
+    for (CettaCount i = 0u; i < values->len; i++) {
+        Outcome *row = &values->items[i];
+        Atom *value = outcome_atom_materialize(arena, row);
+        if (!value) return false;
+        Atom *cell = prime_case_value_cell(value);
+        if (!cell) {
+            outcome_set_add(observed, value, &row->env);
+            continue;
+        }
+        OutcomeSet forced;
+        outcome_set_init(&forced);
+        g_prime_structural_observation_depth++;
+        prime_need_normalize_observation_in(
+            space, arena, cell, fuel, &row->env, &forced, NULL,
+            PRIME_NEED_OBSERVATION_PENDING_CELLS);
+        g_prime_structural_observation_depth--;
+        for (CettaCount k = 0u; k < forced.len; k++) {
+            Atom *data = outcome_atom_materialize(arena, &forced.items[k]);
+            Bindings world;
+            if (!data ||
+                !bindings_clone_merge(&world, &row->env, &forced.items[k].env)) {
+                outcome_set_free(&forced);
+                return false;
+            }
+            if (!atom_is_error(data)) {
+                Atom *readable = prime_need_observe_data(arena, data, &world);
+                if (!readable) {
+                    bindings_free(&world);
+                    outcome_set_free(&forced);
+                    return false;
+                }
+                data = readable;
+            }
+            outcome_set_add(observed, data, &world);
+            bindings_free(&world);
+        }
+        outcome_set_free(&forced);
+    }
+    return true;
+}
+
 /* A pattern compares the scrutinee with each value it captures from the
  * scope around it.  A captured value can be a cell the evaluator delayed:
  * an argument nobody has demanded yet, or a ready value that a return or
@@ -102628,9 +102693,28 @@ static __attribute__((noinline)) MettaDispatchResult metta_case_dispatch(
                 outcome_set_free(&scrut);
                 CASE_TAIL(next_atom);
             }
+            OutcomeSet observed_scrut;
+            outcome_set_init(&observed_scrut);
+            bool scrut_observed = false;
+            {
+                /* Computing a pending cell re-enters the evaluator while
+                 * these values are not yet the cursor's. */
+                EvalGcExternalOwnerGuard observing = {0};
+                eval_gc_external_owner_guard_enter(&observing);
+                bool ok = prime_case_observe_cells(
+                    s, a, fuel, &scrut, &observed_scrut, &scrut_observed);
+                eval_gc_external_owner_guard_leave(&observing);
+                if (!ok) {
+                    outcome_set_free(&observed_scrut);
+                    outcome_set_free(&scrut);
+                    return METTA_DISPATCH_HANDLED;
+                }
+            }
             __attribute__((cleanup(prime_case_cursor_free)))
             PrimeCaseCursor cases = {0};
-            prime_case_cursor_push(&cases, &scrut, 0u, false);
+            prime_case_cursor_push(&cases, scrut_observed ? &observed_scrut : &scrut,
+                                   0u, false);
+            outcome_set_free(&observed_scrut);
             outcome_set_free(&scrut);
             /* Refinement and branch execution can re-enter the evaluator.
              * The cursor owns all remaining occurrence frontiers, including
