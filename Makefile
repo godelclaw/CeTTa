@@ -1050,7 +1050,7 @@ SRC += src/tensor_files_v1.c
 SRC += src/producer_dependencies.c src/producer_schedule.c
 SRC += src/fallible_alloc.c
 SRC += src/occurrence_log.c src/shared_return_producer.c src/owned_return_image.c
-SRC += src/native_disk_index.c src/native_disk_store.c src/native_disk_space.c src/space_source_overlay.c src/native_disk_query.c src/library_store.c src/library_math.c
+SRC += src/native_disk_index.c src/native_disk_store.c src/native_disk_postings.c src/native_disk_space.c src/space_source_overlay.c src/native_disk_query.c src/library_store.c src/library_math.c
 SRC += src/library_supervise.c $(DURABLE_SRC)
 # Shared opaque authority (lib_seal): runtime objects and the seal library.
 SRC += src/seal.c native/seal_module.c
@@ -51162,6 +51162,11 @@ test-native-store-scopes: $(SPACE_SERVICE_BIN) $(BIN) $(VALUE_WORKER_BIN)
 	python3 tests/support/check_native_store_scopes.py --service $(SPACE_SERVICE_BIN) \
 		--cetta ./$(BIN) --worker $(VALUE_WORKER_BIN) \
 		--lean-project "$(NATIVE_STORE_LEAN_PROJECT)" --output "$(NATIVE_STORE_TRACE_DIR)/scoped"
+
+.PHONY: test-store-lazy-act-postings-v1
+SUITE_CORRECTNESS_GATES += test-store-lazy-act-postings-v1
+test-store-lazy-act-postings-v1: $(BIN) tests/support/check_store_lazy_act_postings_v1.py
+	@python3 tests/support/check_store_lazy_act_postings_v1.py ./$(BIN)
 test-memory-collection: $(SPACE_SERVICE_BIN) $(VALUE_WORKER_BIN)
 	@set -e; for tier in wide f32 int8; do \
 		python3 tests/test_memory_collection.py --server $(SPACE_SERVICE_BIN) --worker $(VALUE_WORKER_BIN) \

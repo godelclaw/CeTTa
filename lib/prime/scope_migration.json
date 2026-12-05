@@ -606,8 +606,8 @@
     {
       "source": "store.metta",
       "output": "store.metta",
-      "source_sha256": "c6266edb095abc3142427d2567384462d339c37f5bf412518d9e8b83d48d58d5",
-      "output_sha256": "cdef2719b54b44b679b8ad1089dfec4a5f05dd93914824f1b4b7cd9fad3fd103",
+      "source_sha256": "6ed59da07586e490d93ef2bf9354a0ee3f7ecaa9fcea3dc19c22168398216cd5",
+      "output_sha256": "8003092d66ed231355f218acefbca4d44794a6f8d59b3464c67ca1d0e2f544c5",
       "authored": true
     },
     {
