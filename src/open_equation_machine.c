@@ -11550,15 +11550,37 @@ static bool oem_template_cells(CettaOpenEquationCursor *cursor,
  * just what it returns.  Another cell is the goal's own, such as a binder
  * only its body reads.  Under a cursor frame (a once, a collection) every
  * cell counts, as in a continuation deeper than the walk reads. */
+/* Whether every cell of the goal that may be its own is among LIVE. */
+static bool oem_host_candidates_live(const CettaOpenEquationCursor *cursor,
+                                     const uint32_t *cells, uint32_t goal_cells,
+                                     const uint32_t *live, uint32_t len) {
+    for (uint32_t index = 0u; index < goal_cells; index++) {
+        if (cells[index] < cursor->query_var_count)
+            continue;
+        bool found = false;
+        for (uint32_t k = 0u; !found && k < len; k++)
+            found = live[k] == cells[index];
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
 static bool oem_host_mark_live(CettaOpenEquationCursor *cursor,
                                const OemCont *resume, Atom *destination,
                                const uint32_t *cells, uint32_t count,
                                uint32_t goal_cells) {
-    bool all = cursor->frame_len != 0u;
+    /* Only a goal cell outside the query can be the goal's own. */
+    bool candidate = false;
+    for (uint32_t index = 0u; !candidate && index < goal_cells; index++)
+        candidate = cells[index] >= cursor->query_var_count;
+    bool all = cursor->frame_len != 0u || !candidate;
     uint32_t *live = NULL, len = 0u, cap = 0u;
     bool ok = all || oem_unbound_cells(cursor, destination, &live, &len, &cap);
     uint32_t frames = 0u;
-    for (const OemCont *frame = resume; ok && !all && frame;
+    for (const OemCont *frame = resume;
+         ok && !all && frame &&
+         !oem_host_candidates_live(cursor, cells, goal_cells, live, len);
          frame = frame->parent) {
         if (++frames > OEM_HOST_LIVE_FRAMES) {
             all = true;
@@ -11637,9 +11659,11 @@ static __attribute__((noinline)) OemRun oem_host_with_continuation(
         if (ok && index < goal_cells && cells[index] >= cursor->query_var_count)
             ok = oem_exported_note(cursor, cells[index], cursor->host_vars[index]->var_id);
     }
-    ok = ok && oem_reserve((void **)&cursor->host_live, &cursor->host_live_cap,
-                           count ? count : 1u, sizeof(*cursor->host_live)) &&
-        oem_host_mark_live(cursor, resume, destination, cells, count, goal_cells);
+    ok = ok && (!count ||
+        (oem_reserve((void **)&cursor->host_live, &cursor->host_live_cap,
+                     count, sizeof(*cursor->host_live)) &&
+         oem_host_mark_live(cursor, resume, destination, cells, count,
+                            goal_cells)));
     free(cells);
 #if CETTA_BUILD_WITH_RUNTIME_STATS
     size_t exported_before =

@@ -34743,17 +34743,27 @@ static bool petta_machine_open_host(PettaMachineImpl *machine,
             machine->goals[right] = held;
         }
         Atom *tuple = atom_expr(&machine->heap, (Atom **)vars, count);
-        /* The variables the cursor reads again once they come back; the
-         * others are the goal's own (petta_goal_reads_variable). */
-        Atom **read_again = arena_alloc(
-            &machine->heap, sizeof(*read_again) * (count ? count : 1u));
+        /* The variables the cursor reads again once they come back, when
+         * some are the goal's own (petta_goal_reads_variable); none
+         * stands for all. */
         uint32_t read_count = 0u;
-        for (uint32_t index = 0u; read_again && index < count; index++)
-            if (cetta_open_equation_cursor_host_var_live(open->cursor, index))
-                read_again[read_count++] = vars[index];
-        Atom *live = read_again
-            ? atom_expr(&machine->heap, read_again, read_count) : NULL;
-        if (!tuple || !live || !petta_goal_push(machine, &(PettaGoal){
+        for (uint32_t index = 0u; index < count; index++)
+            read_count += cetta_open_equation_cursor_host_var_live(
+                open->cursor, index) ? 1u : 0u;
+        Atom *live = NULL;
+        bool live_ok = true;
+        if (read_count < count) {
+            Atom **read_again = arena_alloc(
+                &machine->heap, sizeof(*read_again) * (count ? count : 1u));
+            read_count = 0u;
+            for (uint32_t index = 0u; read_again && index < count; index++)
+                if (cetta_open_equation_cursor_host_var_live(open->cursor, index))
+                    read_again[read_count++] = vars[index];
+            live = read_again
+                ? atom_expr(&machine->heap, read_again, read_count) : NULL;
+            live_ok = live != NULL;
+        }
+        if (!tuple || !live_ok || !petta_goal_push(machine, &(PettaGoal){
                 .kind = PETTA_GOAL_OPEN_RESUME, .barrier = barrier,
                 .first = tuple, .second = live, .open_host = {
                     .holder = (uint32_t)holder,
