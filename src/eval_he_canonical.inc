@@ -2336,13 +2336,18 @@ static bool he_canonical_dispatch_schedule(Space *s, Arena *a, Atom *atom,
 }
 
 static bool he_canonical_project_contract(HeCanonicalFrame *frame,
-    Outcome *head, Outcome *path, Bindings *out) {
+    Outcome *head, Outcome *path, Atom **also, CettaExprLen also_count,
+    Bindings *out) {
     MatchVisibleVarSet visible;
     match_visible_var_set_init(&visible);
     bool visible_complete = collect_match_visible_vars_for_policy(frame->atom, &visible);
     visible_complete = collect_match_visible_vars_for_policy(frame->type, &visible) && visible_complete;
     visible_complete = collect_match_visible_vars_for_policy(
         outcome_atom_materialize(frame->arena, head), &visible) && visible_complete;
+    /* What the arguments' plan names reaches the call's evaluation too. */
+    for (CettaExprIndex i = 0u; i < also_count; i++)
+        visible_complete = collect_match_visible_vars_for_policy(also[i], &visible) &&
+            visible_complete;
     if (eval_failure_values() && !visible_complete) {
         match_visible_var_set_free(&visible);
         return false;
@@ -2804,18 +2809,9 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             frame->head_index++;
             return;
         }
-        Bindings applicable;
-        bindings_init(&applicable);
-        if (!he_canonical_project_contract(frame, head,
-                &frame->work.items[frame->path_index], &applicable)) {
-            bindings_free(&applicable);
-            frame->head_index++;
-            return;
-        }
         CettaExprLen nargs = frame->atom->expr.len - 1u;
         Atom **domains = nargs ? cetta_malloc(sizeof(Atom *) * (size_t)nargs) : NULL;
         if (nargs && !domains) {
-            bindings_free(&applicable);
             eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY); return;
         }
         for (CettaExprIndex i = 0u; i < nargs; i++) {
@@ -2823,15 +2819,27 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                 &frame->work.items[frame->path_index].env, a,
                 frame->live[0]->expr.elems[i + 1u]);
             if (!domains[i]) {
-                free(domains); bindings_free(&applicable);
+                free(domains);
                 eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY); return;
             }
         }
         /* he-dtt: how the check named each dependent binder decides what
-         * each argument's value must do (he_dtt_argument_plan). */
-        if (eval_he_dtt_active() && !frame->live[3])
+         * each argument's value must do (he_dtt_argument_plan); the values
+         * it names stay in the bindings the arguments are evaluated with. */
+        bool planned = eval_he_dtt_active() && !frame->live[3];
+        if (planned)
             he_dtt_argument_plan(a, frame->atom, frame->live[0],
                 &frame->work.items[frame->path_index].env, domains, nargs);
+        Bindings applicable;
+        bindings_init(&applicable);
+        if (!he_canonical_project_contract(frame, head,
+                &frame->work.items[frame->path_index],
+                planned ? domains : NULL, planned ? nargs : 0u, &applicable)) {
+            free(domains);
+            bindings_free(&applicable);
+            frame->head_index++;
+            return;
+        }
         outcome_set_free(&frame->paths);
         outcome_set_init(&frame->paths);
         frame->index = 0u;
