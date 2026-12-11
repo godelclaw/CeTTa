@@ -31543,6 +31543,20 @@ static uint32_t he_dtt_head_types(Space *s, Arena *a, Atom *op,
     space_he_dtt_unfinished_reset();
     uint32_t count = eval_get_atom_types_profiled(s, a, op, types);
     *unfinished_count = space_he_dtt_unfinished(a, unfinished);
+    /* A head whose every typing is an error, such as a declared type whose
+     * binder is out of scope, answers the call with those errors. */
+    if (!count && !*unfinished_count) {
+        Atom **errors = NULL;
+        uint32_t found = space_he_dtt_query_errors(s, a, op, &errors);
+        if (found) {
+            *unfinished = arena_alloc(a, sizeof(Atom *) * found);
+            if (*unfinished) {
+                memcpy(*unfinished, errors, sizeof(Atom *) * found);
+                *unfinished_count = found;
+            }
+        }
+        free(errors);
+    }
     space_he_dtt_set_exact(exact);
     space_he_dtt_value_typing(values);
     if (*unfinished_count) {
@@ -32572,8 +32586,22 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
                                             subject, types);
     application->unfinished_count =
         space_he_dtt_unfinished(application->arena, &application->unfinished);
-    application->only_errors_count = count ? 0u :
-        space_he_dtt_only_errors(application->arena, &application->only_errors);
+    application->only_errors = NULL;
+    application->only_errors_count = 0u;
+    if (!count && !application->unfinished_count) {
+        Atom **errors = NULL;
+        uint32_t found = space_he_dtt_query_errors(application->space,
+            application->arena, subject, &errors);
+        if (found) {
+            application->only_errors = arena_alloc(application->arena,
+                                                   sizeof(Atom *) * found);
+            if (application->only_errors) {
+                memcpy(application->only_errors, errors, sizeof(Atom *) * found);
+                application->only_errors_count = found;
+            }
+        }
+        free(errors);
+    }
     return count;
 }
 

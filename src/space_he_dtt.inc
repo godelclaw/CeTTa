@@ -3621,21 +3621,6 @@ uint32_t space_he_dtt_call_types(Space *s, Arena *a, Atom *call, Atom *signature
     return found;
 }
 
-/* The errors of the last interpreter query whose every typing was an
- * error: a call with such an argument fails with them, as HE's check gives
- * each of the argument's error typings as the call's error. */
-static _Thread_local Atom **g_dtt_only_errors;
-static _Thread_local uint32_t g_dtt_only_errors_len, g_dtt_only_errors_cap;
-
-uint32_t space_he_dtt_only_errors(Arena *a, Atom ***errors) {
-    *errors = NULL;
-    if (!g_dtt_only_errors_len) return 0u;
-    *errors = arena_alloc(a, sizeof(Atom *) * g_dtt_only_errors_len);
-    if (!*errors) return 0u;
-    memcpy(*errors, g_dtt_only_errors, sizeof(Atom *) * g_dtt_only_errors_len);
-    return g_dtt_only_errors_len;
-}
-
 uint32_t space_he_dtt_valid_types(Space *s, Arena *a, Atom *atom,
                                   Atom ***out_types, bool own_rows,
                                   CettaTypeInferenceBudget *budget) {
@@ -3659,19 +3644,6 @@ uint32_t space_he_dtt_valid_types(Space *s, Arena *a, Atom *atom,
         (*out_types)[count++] = typings.items[i].type;
     }
     dtt_record_unfinished(&typings);
-    g_dtt_only_errors_len = 0u;
-    for (uint32_t i = 0u; !count && i < typings.len; i++) {
-        if (dtt_valid(&typings.items[i]) || dtt_is_search_limit(&typings.items[i]))
-            continue;
-        if (g_dtt_only_errors_len == g_dtt_only_errors_cap) {
-            uint32_t cap = g_dtt_only_errors_cap ? g_dtt_only_errors_cap * 2u : 4u;
-            Atom **items = cetta_realloc(g_dtt_only_errors, sizeof(Atom *) * cap);
-            if (!items) break;
-            g_dtt_only_errors = items;
-            g_dtt_only_errors_cap = cap;
-        }
-        g_dtt_only_errors[g_dtt_only_errors_len++] = typings.items[i].error;
-    }
     dtt_typings_free(&typings);
     dtt_query_end();
     g_space_he_dtt_applications = view;

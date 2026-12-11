@@ -577,9 +577,6 @@ bool space_he_dtt_active(void);
 Atom *space_he_dtt_received_argument(Space *s, Arena *a, Atom *argument,
                                      Atom *domain, Atom *binder, Atom **later,
                                      uint32_t later_count, const Bindings *b);
-/* The errors of the last interpreter view of an atom's types
- * (space_he_dtt_valid_types) when every typing was an error. */
-uint32_t space_he_dtt_only_errors(Arena *a, Atom ***errors);
 /* How many unknown values the checker has made: an unknown made since a
  * count was read has an id at least that count. */
 uint64_t space_he_dtt_unknowns_made(void);
