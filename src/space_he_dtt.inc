@@ -95,6 +95,8 @@ static _Thread_local uint32_t g_dtt_queries;
 
 static void dtt_atom_types(Dtt *d, Atom *atom, DttTypings *out,
                            bool undefined_if_empty);
+static void dtt_iter_term_types(Dtt *d, Atom *part, DttTypings *out);
+static void dtt_head_type(Dtt *d, DttTyping *typing);
 static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
                                  const Bindings *bindings, Bindings *out);
 static Atom *dtt_type_normal_form(Dtt *d, Atom *type);
@@ -719,6 +721,9 @@ static bool dtt_has_undefined(Atom *atom) {
  * HE's matcher names it. */
 static bool dtt_match_type_terms(Arena *a, Atom *left, Atom *right,
                                  Bindings *b) {
+    /* A type matches an identical type, even one containing a grounded atom
+     * whose custom matching refuses itself, such as an empty space. */
+    if (left == right || atom_eq(left, right)) return true;
     if (type_match_uses_space_class_bridge(left, right)) return true;
     if (dtt_has_undefined(left) || dtt_has_undefined(right)) {
         left = dtt_replace_undefined(a, left);
@@ -849,34 +854,87 @@ static bool dtt_match_under(Arena *a, Atom *left, Atom *right,
     return true;
 }
 
+/* The rule by which a comparison accepts types without matching them, which
+ * it applies to their normal forms: none beyond Atom's fit, a parameter of
+ * type Atom or %Undefined% (an argument's check), or Atom or %Undefined% on
+ * either side (the interpreter's checks). */
+typedef enum {
+    DTT_ACCEPT_NONE = 0,
+    DTT_ACCEPT_ANY_ARGUMENT,
+    DTT_ACCEPT_WILDCARD,
+} DttAccepts;
+
+static bool dtt_is_wildcard(Atom *type) {
+    return dtt_is_undefined(type) || dtt_is_atom_type(type);
+}
+
+static bool dtt_accepts(DttAccepts rule, Atom *left, Atom *right) {
+    switch (rule) {
+    case DTT_ACCEPT_ANY_ARGUMENT: return dtt_is_wildcard(right);
+    case DTT_ACCEPT_WILDCARD: return dtt_is_wildcard(left) || dtt_is_wildcard(right);
+    default: return false;
+    }
+}
+
+/* A value of type Atom is an atom of unknown type and kind: it fits any
+ * known type, as in the interpreter, but not a narrower meta-type. A type
+ * which is still a variable takes Atom as its value by matching. */
+static bool dtt_atom_fits(Atom *left, Atom *right) {
+    bool left_known = !dtt_is_meta_type(left) && left->kind != ATOM_VAR;
+    bool right_known = !dtt_is_meta_type(right) && right->kind != ATOM_VAR;
+    return (dtt_is_atom_type(left) && right_known) ||
+           (dtt_is_atom_type(right) && left_known);
+}
+
+/* Atom's fit, where it is known: a call which waits for a variable before it
+ * can compute is not known yet. */
+static bool dtt_fits(Dtt *d, Atom *left, Atom *right) {
+    return dtt_atom_fits(left, right) &&
+        !he_open_call(d->space, d->arena, left) &&
+        !he_open_call(d->space, d->arena, right);
+}
+
+static bool dtt_accepted(const Bindings *bindings, Bindings *out) {
+    bindings_init(out);
+    if (!bindings_copy(out, bindings)) { bindings_free(out); return false; }
+    return true;
+}
+
 /* Matches two types up to evaluation: the conversion rule. The bindings
- * reach the types' free variables only. Types which unify match as written;
- * otherwise both are brought to normal form and matched again. While a type
- * is normalized, types compare as written. On success *out holds the
- * bindings extended by the match. */
-static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
-                                 const Bindings *bindings, Bindings *out) {
+ * reach the types' free variables only. Types which unify match as written.
+ * Otherwise an atom of type Atom fits a type which is known: as written when
+ * neither can compute, and otherwise as their normal forms, which the
+ * check's own rule `accepts` then reads, or which are matched again. While
+ * a type is normalized, types are not normalized, so a call which may
+ * compute has no known form there. On success *out holds the bindings
+ * extended by the match. */
+static bool dtt_match_types_rule(Dtt *d, Atom *left, Atom *right,
+                                 const Bindings *bindings, DttAccepts accepts,
+                                 Bindings *out) {
     Arena *a = d->arena;
     left = dtt_instantiate_context_type(a, left, bindings);
     right = dtt_instantiate_context_type(a, right, bindings);
-    /* A value of type Atom is an atom of unknown type and kind: it matches
-     * any type, as in the interpreter, but not a narrower meta-type. */
-    if ((dtt_is_atom_type(left) && !dtt_is_meta_type(right)) ||
-        (dtt_is_atom_type(right) && !dtt_is_meta_type(left))) {
-        bindings_init(out);
-        if (!bindings_copy(out, bindings)) { bindings_free(out); return false; }
-        return true;
-    }
     if (dtt_match_under(a, left, right, bindings, out))
         return true;
     if (g_dtt_converting ||
         (!dtt_is_reducible(left) && !dtt_is_reducible(right)))
-        return false;
+        return dtt_fits(d, left, right) &&
+            !he_may_compute(d->space, a, left) &&
+            !he_may_compute(d->space, a, right) &&
+            dtt_accepted(bindings, out);
     Atom *left_normal = dtt_type_normal_form(d, left);
     Atom *right_normal = dtt_type_normal_form(d, right);
-    if (left_normal == left && right_normal == right)
-        return false;
+    if (atom_eq(left_normal, left) && atom_eq(right_normal, right))
+        return dtt_fits(d, left, right) && dtt_accepted(bindings, out);
+    if (dtt_accepts(accepts, left_normal, right_normal) ||
+        dtt_fits(d, left_normal, right_normal))
+        return dtt_accepted(bindings, out);
     return dtt_match_under(a, left_normal, right_normal, bindings, out);
+}
+
+static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
+                                 const Bindings *bindings, Bindings *out) {
+    return dtt_match_types_rule(d, left, right, bindings, DTT_ACCEPT_NONE, out);
 }
 
 /* A held variable is open: evaluation may not decide anything about it. */
@@ -1173,6 +1231,9 @@ static Atom *dtt_conv_step(DttConversion *c, Atom *atom, Atom **next) {
         return atom;
     }
     Atom *head = atom->expr.elems[0];
+    /* A held variable at the head may stand for a constructor which holds
+     * its arguments, so nothing is known about the expression either. */
+    if (dtt_is_held_symbol(head)) return dtt_conv_unknown(c, atom);
     if (dtt_conv_is_native(head)) return dtt_conv_native(c, atom, next);
     Atom *applied = dtt_conv_arguments(c, atom);
     if (c->failed) return atom;
@@ -1193,14 +1254,35 @@ static Atom *dtt_conv_step(DttConversion *c, Atom *atom, Atom **next) {
     Atom *body = qr.len == 1u
         ? bindings_apply_if_vars(&qr.items[0].bindings, c->d->arena, qr.items[0].result)
         : NULL;
+    if (body || qr.len == 0u) {
+        query_results_free(&qr);
+        if (!body) {
+            c->failed = true;
+            return atom;
+        }
+        *next = body;
+        return NULL;
+    }
+    /* Several equations apply for every value of the unknowns: the call has
+     * a normal form when their results, Empty ones dropped, are all one
+     * atom and none is an error. */
+    Atom *answer = NULL;
+    for (CettaCount i = 0u; i < qr.len && !c->failed; i++) {
+        Atom *branch = bindings_apply_if_vars(&qr.items[i].bindings, c->d->arena,
+                                              qr.items[i].result);
+        Atom *result = branch ? dtt_conv_normal(c, branch) : NULL;
+        if (!result || atom_is_error(result) ||
+            (answer && !atom_is_empty(result) && !atom_eq(result, answer)))
+            c->failed = true;
+        else if (!atom_is_empty(result) && !answer)
+            answer = result;
+    }
     query_results_free(&qr);
-    if (!body) {
-        /* Several equations apply: the type has no one normal form. */
+    if (c->failed || !answer) {
         c->failed = true;
         return atom;
     }
-    *next = body;
-    return NULL;
+    return answer;
 }
 
 static Atom *dtt_conv_normal(DttConversion *c, Atom *atom) {
@@ -1274,14 +1356,75 @@ static Atom *dtt_conv_whole(Dtt *d, Atom *type) {
     return normal;
 }
 
+/* Whether an atom is or has an application without variables, the only
+ * part of a type which he and extended evaluate. */
+static bool dtt_has_closed_application(Atom *atom) {
+    if (!atom || atom->kind != ATOM_EXPR || atom->expr.len == 0u) return false;
+    if (!atom_has_vars(atom)) return true;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (dtt_has_closed_application(atom->expr.elems[i])) return true;
+    return false;
+}
+
+/* Which argument positions of a non-empty expression its head may hold as
+ * written: every one, for a head which is a variable, or an expression or
+ * grounded atom of no known function type, which may stand for a
+ * constructor which holds all of them, and otherwise each one which a
+ * function type of the head, of the expression's arity, gives the type
+ * `Atom` or `Expression`. held[i] is set for each held position i. */
+static void dtt_held_positions(Dtt *d, Atom *expr, bool *held) {
+    CettaExprLen len = expr->expr.len;
+    Atom *head = expr->expr.elems[0];
+    memset(held, 0, sizeof(bool) * len);
+    bool unknown_head = head->kind == ATOM_VAR;
+    if (!unknown_head && !atom_is_symbol_id(head, g_builtin_syms.arrow)) {
+        DttTypings types = {0};
+        dtt_iter_term_types(d, head, &types);
+        bool functions = false;
+        for (uint32_t t = 0u; t < types.len; t++) {
+            DttTyping *typing = &types.items[t];
+            if (!dtt_valid(typing)) continue;
+            dtt_head_type(d, typing);
+            if (!dtt_valid(typing) || !dtt_is_func(typing->type)) continue;
+            functions = true;
+            if (typing->type->expr.len != len + 1u) continue;
+            for (CettaExprIndex i = 1u; i < len; i++) {
+                Atom *domain = NULL;
+                dtt_binder(typing->type->expr.elems[i], &domain);
+                if (dtt_is_atom_type(domain) ||
+                    atom_is_symbol_id(domain, g_builtin_syms.expression))
+                    held[i] = true;
+            }
+        }
+        dtt_typings_free(&types);
+        unknown_head = head->kind != ATOM_SYMBOL && !functions;
+    }
+    if (unknown_head)
+        for (CettaExprIndex i = 1u; i < len; i++) held[i] = true;
+}
+
+/* A type's normal form, part by part where the whole has none: the parts
+ * are reduced as an application of the head receives them, so the head and
+ * each argument which it may hold stay as written. he and extended evaluate
+ * only applications without variables, so only an argument which has one
+ * can change. */
 static Atom *dtt_reduce_parts(Dtt *d, Atom *type) {
     if (!dtt_is_reducible(type)) return type;
     Atom *normal = dtt_conv_whole(d, type);
     if (normal) return normal;
+    bool changes = space_he_dtt_active();
+    for (CettaExprIndex i = 1u; i < type->expr.len && !changes; i++)
+        changes = dtt_has_closed_application(type->expr.elems[i]);
+    if (!changes) return type;
+    bool held_inline[16];
+    bool *held = type->expr.len <= 16u ? held_inline
+        : arena_alloc(d->arena, sizeof(bool) * type->expr.len);
+    if (!held) return type;
+    dtt_held_positions(d, type, held);
     Atom **elems = NULL;
-    for (CettaExprIndex i = 0u; i < type->expr.len; i++) {
+    for (CettaExprIndex i = 1u; i < type->expr.len; i++) {
         Atom *part = type->expr.elems[i];
-        Atom *next = dtt_reduce_parts(d, part);
+        Atom *next = held[i] ? part : dtt_reduce_parts(d, part);
         if (next != part && !elems) {
             elems = arena_alloc(d->arena, sizeof(Atom *) * type->expr.len);
             if (!elems) return type;
@@ -1598,9 +1741,12 @@ static bool dtt_context_listed(DttContext *list, uint32_t len, const Bindings *b
     return false;
 }
 
+/* An argument's type meets its parameter's: a parameter of type Atom or
+ * %Undefined% accepts any argument. */
 static bool dtt_types_meet(void *context, Atom *actual, Atom *formal,
                            const Bindings *bindings, Bindings *out) {
-    return dtt_match_types_conv(context, actual, formal, bindings, out);
+    return dtt_match_types_rule(context, actual, formal, bindings,
+                                DTT_ACCEPT_ANY_ARGUMENT, out);
 }
 
 static bool dtt_has_free_type_vars(Atom *type) {
@@ -1732,12 +1878,29 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
         return;
     }
     /* A meta-type asks for an atom's kind, which a variable has only once it
-     * is bound: it leaves a variable argument unchecked. */
+     * is bound: it leaves a variable argument unchecked, and the variable
+     * keeps the type its other uses give it. A type variable whose value is
+     * a meta-type demands that meta-type as if it were written. An
+     * expression is evaluated for it rather than held, so its own type is
+     * checked instead. */
+    Atom *expected_now = dtt_apply(a, &bound, expected);
+    Atom *held_kind = expected->kind == ATOM_VAR && arg->kind != ATOM_EXPR &&
+        expected_now && dtt_is_meta_type(expected_now) ? expected_now : NULL;
     bool meta_parameter = dtt_is_atom_type(expected) ||
         atom_eq(expected, dtt_meta_type(a, arg)) ||
-        (arg->kind == ATOM_VAR && dtt_is_meta_type(expected));
+        (arg->kind == ATOM_VAR && dtt_is_meta_type(expected)) ||
+        (held_kind && (dtt_is_atom_type(held_kind) ||
+                       atom_eq(held_kind, dtt_meta_type(a, arg))));
+    /* A type variable which has a value stands for it. A value Atom or
+     * %Undefined% takes an argument which has a type without asking
+     * anything of it, but not an ill-typed one, which is evaluated. */
+    bool any_valid = false;
+    for (uint32_t i = 0u; i < actual->len && !any_valid; i++)
+        any_valid = dtt_valid(&actual->items[i]);
+    bool wildcard_value = expected_now && any_valid &&
+        (dtt_is_undefined(expected_now) || dtt_is_atom_type(expected_now));
     bool undefined_or_meta = actual->len == 0u || dtt_is_undefined(expected) ||
-        meta_parameter;
+        meta_parameter || wildcard_value;
     if (!undefined_or_meta) {
         bool all_errors = true;
         for (uint32_t i = 0u; i < actual->len && all_errors; i++)
@@ -2828,13 +2991,15 @@ uint32_t space_he_dtt_query_errors(Space *s, Arena *a, Atom *atom,
     return count;
 }
 
-/* Types matched up to conversion, for the interpreter: *b is extended. */
+/* Types matched up to conversion, for the interpreter: *b is extended. A
+ * type variable which has a value stands for it, and Atom or %Undefined% on
+ * either side accepts the other type. */
 bool space_he_dtt_match_types(Space *s, Arena *a, Atom *left, Atom *right,
                               Bindings *b) {
     dtt_query_begin();
     Dtt d = {.space = s, .arena = a, .budget = NULL};
     Bindings out;
-    bool ok = dtt_match_types_conv(&d, left, right, b, &out);
+    bool ok = dtt_match_types_rule(&d, left, right, b, DTT_ACCEPT_WILDCARD, &out);
     if (ok) {
         bindings_free(b);
         *b = out;

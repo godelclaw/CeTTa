@@ -4204,9 +4204,9 @@ bool space_session_he_type_conversion(void) {
 /* The interpreter steps a type may take to reach its normal form. */
 #define HE_DTT_CONVERSION_FUEL 100000
 
-/* A type's normal form under he-dtt: its unique result, when it has one
- * that is neither Empty nor an error and its evaluation ran no operation
- * conversion stops at. */
+/* A type's normal form: its unique result, when it has one that is neither
+ * Empty nor an error and its evaluation ran no operation conversion stops
+ * at. Under he-dtt, results which are all one atom are its normal form. */
 bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
                                     Atom **normal) {
     *normal = NULL;
@@ -4223,11 +4223,16 @@ bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
     if (borrowed_types) eval_gc_external_owner_leave();
     bool blocked = space_he_dtt_conversion_take_blocked();
     Atom *unique = NULL;
-    bool single = outcome.results.len == 1u;
+    bool single = outcome.results.len == 1u ||
+        (outcome.results.len > 1u && eval_he_dtt_active());
     if (single) {
         Atom *form = outcome.results.items[0];
         if (form && !atom_is_empty(form) && !atom_is_error(form))
             unique = form;
+        for (uint32_t i = 1u; unique && i < outcome.results.len; i++)
+            if (!outcome.results.items[i] ||
+                !atom_eq(outcome.results.items[i], form))
+                unique = NULL;
     }
     bool complete = outcome.completion == CETTA_EVAL_COMPLETE;
     eval_outcome_free(&outcome);
@@ -32767,10 +32772,18 @@ static _Thread_local Space *g_he_dtt_refine_space;
 static bool he_dtt_refine(Atom *actual, Atom *expected, BindingsBuilder *bb,
                           Arena *a) {
     if (!actual || !expected) return false;
+    /* A type variable which has a value stands for it. Atom or %Undefined%
+     * on either side accepts the other type, and a type matches an
+     * identical type. */
+    const Bindings *current = bindings_builder_bindings(bb);
+    actual = bindings_apply_if_vars(current, a, actual);
+    expected = bindings_apply_if_vars(current, a, expected);
+    if (!actual || !expected) return false;
     if (atom_is_symbol_id(actual, g_builtin_syms.undefined_type) ||
         atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
-        (actual->kind == ATOM_SYMBOL && expected->kind == ATOM_SYMBOL &&
-         atom_symbols_equal(actual, expected)))
+        atom_is_symbol_id(actual, g_builtin_syms.atom) ||
+        atom_is_symbol_id(expected, g_builtin_syms.atom) ||
+        atom_eq(actual, expected))
         return true;
     Space *s = g_he_dtt_refine_space;
     if (!s) return false;

@@ -1234,12 +1234,14 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                 !services->normalize(services->context, expected, &expected))
                 goto incomplete;
             HeTypeArgumentCheck check = he_type_argument_check(expected);
-            /* HE reads an argument's form only for a metatype the function
-             * type names: a variable set to one compares as a type, with
+            /* A type variable whose value is a metatype demands it as if
+             * written, except that it holds no expression: an expression is
+             * evaluated for it, so its type compares with the metatype, with
              * the interpreter's matching, in which a value of type Atom fits
              * it.  A bare metatype needs no conversion of a profile's own. */
             bool metatype_variable = false;
             if (check == HE_TYPE_ARGUMENT_METATYPE && view.formal->kind == ATOM_VAR &&
+                argument->kind == ATOM_EXPR &&
                 services->infer_after_metatype_mismatch) {
                 check = HE_TYPE_ARGUMENT_INFER;
                 metatype_variable = true;

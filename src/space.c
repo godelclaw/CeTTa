@@ -20926,11 +20926,10 @@ typedef struct {
     bool signatures;         /* a typing is the arrow its bindings give */
 } HeApplication;
 
-/* Whether a type is a call that conversion could reduce once its variables
- * are bound: of a built-in operation or of a function with equations. */
-static bool he_open_call(Space *s, Arena *a, Atom *type) {
-    if (!type || type->kind != ATOM_EXPR || type->expr.len == 0u ||
-        !atom_has_vars(type))
+/* Whether a type is a call which may compute: of a built-in operation, or of
+ * a function with an equation which may apply to it. */
+static bool he_may_compute(Space *s, Arena *a, Atom *type) {
+    if (!type || type->kind != ATOM_EXPR || type->expr.len == 0u)
         return false;
     Atom *head = type->expr.elems[0];
     if (head->kind == ATOM_SYMBOL && !atom_is_symbol_named(head, "->") &&
@@ -20962,6 +20961,12 @@ static bool he_open_call(Space *s, Arena *a, Atom *type) {
     bool reducible = qr.len != 0u;
     query_results_free(&qr);
     return reducible;
+}
+
+/* Whether a type is a call that conversion could reduce once its variables
+ * are bound: of a built-in operation or of a function with equations. */
+static bool he_open_call(Space *s, Arena *a, Atom *type) {
+    return type && atom_has_vars(type) && he_may_compute(s, a, type);
 }
 
 /* Whether a part of a type is a call that conversion could reduce once its
