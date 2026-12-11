@@ -1487,7 +1487,8 @@ static void dtt_held_positions(Dtt *d, Atom *expr, bool *held) {
     CettaExprLen len = expr->expr.len;
     Atom *head = expr->expr.elems[0];
     memset(held, 0, sizeof(bool) * len);
-    bool unknown_head = head->kind == ATOM_VAR;
+    /* A held type variable is a variable which the check keeps open. */
+    bool unknown_head = head->kind == ATOM_VAR || dtt_is_held_symbol(head);
     if (!unknown_head && !atom_is_symbol_id(head, g_builtin_syms.arrow)) {
         DttTypings types = {0};
         dtt_iter_term_types(d, head, &types);
