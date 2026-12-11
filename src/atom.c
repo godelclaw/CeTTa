@@ -12716,7 +12716,10 @@ bool atom_checkpoint_internal_tag_admitted(int64_t tag) {
     case CETTA_INTERNAL_TAG_PRIME_HELD:
     case CETTA_INTERNAL_TAG_PRIME_BRACES:
     case CETTA_INTERNAL_TAG_PRIME_OWN:
-    case CETTA_INTERNAL_TAG_PRIME_CODE_BINDER:return true;
+    case CETTA_INTERNAL_TAG_PRIME_CODE_BINDER:
+    case CETTA_INTERNAL_TAG_HE_DTT_TAKES:
+    case CETTA_INTERNAL_TAG_HE_DTT_AT_VALUES:
+    case CETTA_INTERNAL_TAG_HE_DTT_RESULT_AT_VALUES:return true;
     default:return false;
     }
 }

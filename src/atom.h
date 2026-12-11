@@ -181,6 +181,16 @@ typedef enum {
      * against quoted code (prime_semantics_code_canonical): binders meet by
      * position, never by spelling.  It exists only during that match. */
     CETTA_INTERNAL_TAG_PRIME_CODE_BINDER = 16,
+    /* he-dtt's plan for a call's arguments, between its check and the
+     * arguments' evaluation (eval.c, he_dtt_argument_plan): a parameter
+     * whose binder takes the value its argument evaluates to, (TAKES named
+     * type); a parameter's type at the values received in place of neutral
+     * terms, (AT_VALUES type); and the last parameter's type wrapped with
+     * the call's result type at the names and at the values,
+     * (RESULT_AT_VALUES at-names at-values type). */
+    CETTA_INTERNAL_TAG_HE_DTT_TAKES = 17,
+    CETTA_INTERNAL_TAG_HE_DTT_AT_VALUES = 18,
+    CETTA_INTERNAL_TAG_HE_DTT_RESULT_AT_VALUES = 19,
 } CettaInternalTag;
 
 static inline bool cetta_internal_tag_is_list(int64_t tag) {

@@ -73,6 +73,9 @@ typedef struct HeCanonicalFrame {
     Atom *atom;
     Atom *type;
     Atom *live[4];
+    /* he-dtt: how many unknown values the checker had made when this call's
+     * typing began, its head's included (space_he_dtt_unknowns_made). */
+    uint64_t dtt_since;
     Bindings env;
     OutcomeSet *target;
     OutcomeSet child;
@@ -2633,6 +2636,7 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
         }
         Atom **unfinished = NULL;
         uint32_t unfinished_count = 0u;
+        frame->dtt_since = space_he_dtt_unknowns_made();
         frame->type_count = eval_he_call_head_types(frame->space, a, op, &frame->types,
                                                     &unfinished, &unfinished_count);
         /* HE-fixed answers a call whose head's type search the bound left
@@ -2701,6 +2705,10 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             applicability_errors_init(&errors);
             ApplicabilityTypes contracts;
             applicability_types_init(&contracts);
+            /* The unknowns made since this call's typing began, its head's
+             * included, are the call's own. */
+            g_he_dtt_call_since = frame->dtt_since;
+            g_he_dtt_call_since_set = true;
             bool ok = (resolved && !curried_rank && frame->type_count == 1u &&
                        he_type_direct_applicable(frame->space, a, frame->atom,
                            fresh, frame->type, &frame->work)) ||
@@ -2708,6 +2716,7 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                     frame->type ? frame->type : atom_undefined_type(a),
                     frame->space, a, frame->fuel, frame->type_count > 1u,
                     &errors, &contracts, &frame->work);
+            g_he_dtt_call_since_set = false;
             applicability_types_free(&contracts);
             if (ok) {
                 frame->selected = true;
@@ -2803,6 +2812,11 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                 eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY); return;
             }
         }
+        /* he-dtt: how the check named each dependent binder decides what
+         * each argument's value must do (he_dtt_argument_plan). */
+        if (eval_he_dtt_active() && !frame->live[3])
+            he_dtt_argument_plan(a, frame->atom, frame->live[0],
+                &frame->work.items[frame->path_index].env, domains, nargs);
         outcome_set_free(&frame->paths);
         outcome_set_init(&frame->paths);
         frame->index = 0u;

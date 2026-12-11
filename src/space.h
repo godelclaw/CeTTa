@@ -571,6 +571,30 @@ bool space_he_convert_types(Space *s, Arena *a, Atom **left, Atom **right,
 /* HE's dependent typing (space_he_dtt.inc). */
 struct CettaTypeInferenceBudget;
 bool space_he_dtt_active(void);
+/* What a dependent position's binder names, for the interpreter's check of
+ * a call: as space_he_dtt.inc's dtt_received_argument, given the later
+ * parameter types and the result type. NULL when no atom can be made. */
+Atom *space_he_dtt_received_argument(Space *s, Arena *a, Atom *argument,
+                                     Atom *domain, Atom *binder, Atom **later,
+                                     uint32_t later_count, const Bindings *b);
+/* How many unknown values the checker has made: an unknown made since a
+ * count was read has an id at least that count. */
+uint64_t space_he_dtt_unknowns_made(void);
+/* The variables a call's check opens its unknowns into, one per unknown. */
+typedef struct {
+    uint64_t *ids;
+    Atom **vars;
+    uint32_t len, cap;
+} SpaceHeDttOpened;
+void space_he_dtt_opened_free(SpaceHeDttOpened *opened);
+/* `atom` with each unknown made since `since` replaced by its variable. */
+Atom *space_he_dtt_open_unknowns(Arena *a, Atom *atom, uint64_t since,
+                                 SpaceHeDttOpened *opened);
+/* The same for every value of `env`; false when it cannot be rewritten. */
+bool space_he_dtt_open_bindings(Arena *a, Bindings *env, uint64_t since,
+                                SpaceHeDttOpened *opened);
+/* Whether a variable is one an unknown was opened into. */
+bool space_he_dtt_opened_var(const SpaceHeDttOpened *opened, const Atom *var);
 uint32_t space_he_dtt_valid_types(Space *s, Arena *a, Atom *atom,
                                   Atom ***out_types, bool own_rows,
                                   struct CettaTypeInferenceBudget *budget);

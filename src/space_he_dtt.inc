@@ -89,6 +89,9 @@ typedef struct {
     VarId var;
     VarId type;
 } DttVarType;
+/* While set, a valid application typing is the function type its bindings
+ * give, for the interpreter's check of the call. */
+static _Thread_local bool g_dtt_call_signatures;
 static _Thread_local DttVarType *g_dtt_var_types;
 static _Thread_local uint32_t g_dtt_var_types_len, g_dtt_var_types_cap;
 static _Thread_local uint32_t g_dtt_queries;
@@ -2154,10 +2157,21 @@ static Atom *dtt_evaluate_argument(Dtt *d, Atom *arg, Atom *demand) {
     if (g_dtt_argument_depth >= DTT_ARGUMENT_DEPTH_LIMIT ||
         !space_session_argument_value)
         return NULL;
+    /* The evaluation checks its own calls as the interpreter does: the
+     * views of the query that asked for it do not reach it. */
+    bool signatures = g_dtt_call_signatures;
+    bool applications = g_space_he_dtt_applications;
+    bool exact = g_dtt_exact;
+    g_dtt_call_signatures = false;
+    g_space_he_dtt_applications = false;
+    g_dtt_exact = false;
     g_dtt_argument_depth++;
     Atom *value = NULL;
     bool found = space_session_argument_value(d->space, d->arena, arg, demand, &value);
     g_dtt_argument_depth--;
+    g_dtt_call_signatures = signatures;
+    g_space_he_dtt_applications = applications;
+    g_dtt_exact = exact;
     return found ? value : NULL;
 }
 
@@ -2266,9 +2280,6 @@ typedef struct {
     const HePending *pending;
 } DttCheck;
 
-/* While set, a valid application typing is the function type its bindings
- * give, for the interpreter's check of the call. */
-static _Thread_local bool g_dtt_call_signatures;
 
 static bool dtt_same_tuple_heads(Atom *left, Atom *right) {
     return left == right || (left && right && atom_eq(left, right));
@@ -3718,6 +3729,106 @@ bool space_he_dtt_match_types(Space *s, Arena *a, Atom *left, Atom *right,
         *b = out;
     }
     dtt_query_end();
+    return ok;
+}
+
+Atom *space_he_dtt_received_argument(Space *s, Arena *a, Atom *argument,
+                                     Atom *domain, Atom *binder, Atom **later,
+                                     uint32_t later_count, const Bindings *b) {
+    dtt_query_begin();
+    Dtt d = {.space = s, .arena = a, .budget = NULL};
+    DttNaming naming;
+    Atom *received = dtt_received_argument(&d, argument, domain, binder, later,
+                                           later_count, b, &naming);
+    dtt_query_end();
+    return received;
+}
+
+uint64_t space_he_dtt_unknowns_made(void) {
+    return g_dtt_unknowns_made;
+}
+
+void space_he_dtt_opened_free(SpaceHeDttOpened *opened) {
+    free(opened->ids);
+    free(opened->vars);
+    *opened = (SpaceHeDttOpened){0};
+}
+
+bool space_he_dtt_opened_var(const SpaceHeDttOpened *opened, const Atom *var) {
+    for (uint32_t i = 0u; opened && var && var->kind == ATOM_VAR && i < opened->len; i++)
+        if (var_id_eq(opened->vars[i]->var_id, var->var_id)) return true;
+    return false;
+}
+
+static bool dtt_holds_unknown_since(const Atom *atom, uint64_t since) {
+    DttReceivedValue *received = dtt_received(atom);
+    if (received) return received->id >= since;
+    if (!atom || atom->kind != ATOM_EXPR) return false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (dtt_holds_unknown_since(atom->expr.elems[i], since)) return true;
+    return false;
+}
+
+/* Opens the unknown values which a call's check made, `since` counting
+ * those made before it, once the check has chosen the call: each becomes a
+ * fresh variable, one for all occurrences of it, which evaluating the call
+ * binds to the value it has. The check held for every value of them, so no
+ * value contradicts it. An unknown made earlier, such as one in a type
+ * which get-type returned and the program demands, stays unknown. */
+Atom *space_he_dtt_open_unknowns(Arena *a, Atom *atom, uint64_t since,
+                                 SpaceHeDttOpened *opened) {
+    if (!atom || !dtt_holds_unknown_since(atom, since)) return atom;
+    DttReceivedValue *received = dtt_received(atom);
+    if (received) {
+        for (uint32_t i = 0u; i < opened->len; i++)
+            if (opened->ids[i] == received->id) return opened->vars[i];
+        if (opened->len == opened->cap) {
+            uint32_t cap = opened->cap ? opened->cap * 2u : 4u;
+            uint64_t *ids = cetta_realloc(opened->ids, sizeof(uint64_t) * cap);
+            if (!ids) return atom;
+            opened->ids = ids;
+            Atom **vars = cetta_realloc(opened->vars, sizeof(Atom *) * cap);
+            if (!vars) return atom;
+            opened->vars = vars;
+            opened->cap = cap;
+        }
+        Atom *var = atom_var_with_id(a, "value", fresh_var_id());
+        opened->ids[opened->len] = received->id;
+        opened->vars[opened->len++] = var;
+        return var;
+    }
+    Atom **elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
+    if (!elems) return atom;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        elems[i] = space_he_dtt_open_unknowns(a, atom->expr.elems[i], since, opened);
+    return atom_expr(a, elems, atom->expr.len);
+}
+
+bool space_he_dtt_open_bindings(Arena *a, Bindings *env, uint64_t since,
+                                SpaceHeDttOpened *opened) {
+    if (g_dtt_unknowns_made == since) return true;
+    BindingsIterator it = {.bindings = env};
+    Binding binding;
+    DttAtoms values = {0};
+    VarId *ids = NULL;
+    uint32_t count = 0u, cap = 0u;
+    while (bindings_iterator_next(&it, &binding)) {
+        Atom *value = bindings_apply_value(env, a, binding.value);
+        if (!value || !dtt_holds_unknown_since(value, since)) continue;
+        if (count == cap) {
+            cap = cap ? cap * 2u : 4u;
+            VarId *grown = cetta_realloc(ids, sizeof(VarId) * cap);
+            if (!grown) { free(ids); dtt_atoms_free(&values); return false; }
+            ids = grown;
+        }
+        ids[count++] = binding.var_id;
+        dtt_atoms_push(&values, space_he_dtt_open_unknowns(a, value, since, opened));
+    }
+    bool ok = true;
+    for (uint32_t i = 0u; i < count && ok; i++)
+        ok = bindings_rewrite_value_id(env, ids[i], binding_value_from_atom(values.items[i]));
+    free(ids);
+    dtt_atoms_free(&values);
     return ok;
 }
 

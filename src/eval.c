@@ -4219,7 +4219,13 @@ bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
     /* Plain HE's caller can have borrowed types and a binding trail. */
     bool borrowed_types = space_session_he_type_conversion();
     if (borrowed_types) eval_gc_external_owner_enter();
+    /* A normal form needs every answer, whatever the run which asked for
+     * the comparison observes. */
+    EvalObservationDemandGuard demand_guard = eval_observation_demand_enter(
+        (CettaObservationDemand){.completion = CETTA_OBSERVATION_COMPLETE_BAG},
+        type);
     metta_eval_outcome(s, a, NULL, type, HE_DTT_CONVERSION_FUEL, &outcome);
+    eval_observation_demand_leave(&demand_guard);
     if (borrowed_types) eval_gc_external_owner_leave();
     bool blocked = space_he_dtt_conversion_take_blocked();
     Atom *unique = NULL;
@@ -4252,7 +4258,13 @@ bool space_session_argument_value(Space *s, Arena *a, Atom *argument,
     EvalOutcome outcome;
     eval_outcome_init(&outcome);
     outcome.completion_consumed = true;
+    /* Whether every answer is one atom needs every answer, whatever the run
+     * which asked for this check observes. */
+    EvalObservationDemandGuard demand_guard = eval_observation_demand_enter(
+        (CettaObservationDemand){.completion = CETTA_OBSERVATION_COMPLETE_BAG},
+        argument);
     metta_eval_outcome(s, a, demand, argument, HE_DTT_CONVERSION_FUEL, &outcome);
+    eval_observation_demand_leave(&demand_guard);
     bool blocked = space_he_dtt_conversion_take_blocked();
     Atom *answer = outcome.results.len ? outcome.results.items[0] : NULL;
     if (answer && (atom_is_empty(answer) || atom_is_error(answer)))
@@ -32500,7 +32512,26 @@ typedef struct {
     bool dtt;
     Atom **unfinished;
     uint32_t unfinished_count;
+    /* he-dtt: the unknowns made since this count are the call's own: an
+     * accepted typing opens them (space_he_dtt_open_unknowns). */
+    uint64_t since;
 } HeTypeEvalApplication;
+
+/* he-dtt: set by a caller which typed the call's head itself, to the count
+ * of unknowns made before it did (HeCanonicalFrame.dtt_since). */
+static _Thread_local uint64_t g_he_dtt_call_since;
+static _Thread_local bool g_he_dtt_call_since_set;
+
+/* he-dtt: what a dependent position's binder names (space_he_dtt.inc). */
+static Atom *he_type_eval_receive(void *context, Arena *arena, Atom *argument,
+                                  Atom *domain, Atom *binder, Atom **later,
+                                  uint32_t later_count, const Bindings *bindings) {
+    HeTypeEvalApplication *application = context;
+    Atom *r = space_he_dtt_received_argument(application->space, arena, argument,
+                                          domain, binder, later, later_count,
+                                          bindings);
+    return r;
+}
 
 /* The static checker's result types of a call under one signature. */
 static uint32_t he_type_eval_call_types(void *context, Arena *arena, Atom *call,
@@ -32781,6 +32812,25 @@ static bool he_type_eval_convert(void *context, Atom **actual, Atom **expected,
 static bool he_type_eval_accepted(void *context, Atom *codomain,
                                  const Bindings *refinement) {
     HeTypeEvalApplication *application = context;
+    if (application->dtt &&
+        space_he_dtt_unknowns_made() != application->since) {
+        /* The unknowns the call's check made become variables, one for all
+         * occurrences of each, which evaluating the call binds. */
+        SpaceHeDttOpened opened = {0};
+        Bindings env;
+        bindings_init(&env);
+        bool ok = bindings_copy(&env, refinement);
+        Atom *open = ok ? space_he_dtt_open_unknowns(application->arena, codomain,
+                                                    application->since, &opened)
+                        : NULL;
+        ok = ok && open && space_he_dtt_open_bindings(application->arena, &env,
+                                                      application->since, &opened);
+        space_he_dtt_opened_free(&opened);
+        if (ok)
+            outcome_set_add(application->accepted, open, &env);
+        bindings_free(&env);
+        return ok && !eval_unwinding();
+    }
     for (CettaCount i = 0u; i < application->accepted->len; i++) {
         Outcome *known = &application->accepted->items[i];
         if (atom_eq(outcome_atom_materialize(application->arena, known), codomain) &&
@@ -32852,6 +32902,9 @@ static bool check_function_applicable(
      * variables untyped. */
     bool dtt = language == CETTA_LANGUAGE_HE && eval_he_dtt_active();
     application.dtt = dtt;
+    application.since = g_he_dtt_call_since_set ? g_he_dtt_call_since
+                                                : space_he_dtt_unknowns_made();
+    g_he_dtt_call_since_set = false;
     bool unfinished_first = false;
     HeTypeApplicationServices services = {
         .context = &application,
@@ -32877,6 +32930,7 @@ static bool check_function_applicable(
         .equivalent = language == CETTA_LANGUAGE_PRIME
             ? prime_type_eval_equivalent : NULL,
         .accepted = accepted ? he_type_eval_accepted : NULL,
+        .receive = dtt ? he_type_eval_receive : NULL,
         .unfinished = dtt ? he_type_eval_unfinished : NULL,
         .unfinished_first = dtt ? &unfinished_first : NULL,
         .first_applicable = language == CETTA_LANGUAGE_HE,
@@ -43682,6 +43736,9 @@ typedef struct {
     /* The argument is held Data syntax whose pending cells are being
      * observed; each observed argument is held again. */
     bool hold_observed_data;
+    /* he-dtt: the parameter's type has values received in place of neutral
+     * terms (he_dtt_argument_plan). */
+    bool dtt_at_values;
 } InterpretFunctionArgsFrame;
 
 static void interpret_function_args_frame_init(
@@ -43781,6 +43838,174 @@ static Atom *prime_need_pattern_pending_cell(Atom *pattern,
                                              const PrimeNeedSnapshot *snapshot,
                                              uint64_t *thunk_id_out);
 
+/* ── he-dtt: the plan for a call's arguments ─────────────────────────────── */
+
+static bool he_dtt_plan_form(const Atom *atom, CettaInternalTag tag,
+                             CettaExprLen len) {
+    return atom && atom->kind == ATOM_EXPR && atom->expr.len == len &&
+        atom_is_internal_tag(atom->expr.elems[0], tag);
+}
+
+/* The domain a plan marker wraps, with what the marker says: the atom the
+ * argument's value becomes or must be, whether the domain has values
+ * received in place of neutral terms, and the call's result type at the
+ * names and at the values. */
+static Atom *he_dtt_plan_unwrap(Atom *domain, Atom **takes, bool *at_values,
+                                Atom **result_names, Atom **result_values) {
+    if (takes) *takes = NULL;
+    if (at_values) *at_values = false;
+    if (result_names) *result_names = NULL;
+    if (result_values) *result_values = NULL;
+    if (he_dtt_plan_form(domain, CETTA_INTERNAL_TAG_HE_DTT_RESULT_AT_VALUES, 4u)) {
+        if (result_names) *result_names = domain->expr.elems[1];
+        if (result_values) *result_values = domain->expr.elems[2];
+        domain = domain->expr.elems[3];
+    }
+    if (he_dtt_plan_form(domain, CETTA_INTERNAL_TAG_HE_DTT_TAKES, 3u)) {
+        if (takes) *takes = domain->expr.elems[1];
+        domain = domain->expr.elems[2];
+    }
+    if (he_dtt_plan_form(domain, CETTA_INTERNAL_TAG_HE_DTT_AT_VALUES, 2u)) {
+        if (at_values) *at_values = true;
+        domain = domain->expr.elems[1];
+    }
+    return domain;
+}
+
+static Atom *he_dtt_plan_wrap(Arena *a, CettaInternalTag tag, Atom *first,
+                              Atom *second, Atom *third) {
+    Atom *items[4] = {atom_internal_tag(a, tag), first, second, third};
+    CettaExprLen len = third ? 4u : second ? 3u : 2u;
+    return items[0] ? atom_expr(a, items, len) : NULL;
+}
+
+static bool he_dtt_mentions_var(const Atom *atom, const Atom *var) {
+    if (!atom) return false;
+    if (atom->kind == ATOM_VAR) return var_id_eq(atom->var_id, var->var_id);
+    if (atom->kind != ATOM_EXPR) return false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (he_dtt_mentions_var(atom->expr.elems[i], var)) return true;
+    return false;
+}
+
+static Atom *he_dtt_replace_vars(Arena *a, Atom *atom, Atom **from, Atom **to,
+                                 uint32_t count) {
+    if (!atom) return atom;
+    if (atom->kind == ATOM_VAR) {
+        for (uint32_t i = 0u; i < count; i++)
+            if (var_id_eq(atom->var_id, from[i]->var_id)) return to[i];
+        return atom;
+    }
+    if (atom->kind != ATOM_EXPR) return atom;
+    Atom **elems = NULL;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
+        Atom *part = atom->expr.elems[i];
+        Atom *next = he_dtt_replace_vars(a, part, from, to, count);
+        if (next != part && !elems) {
+            elems = arena_alloc(a, sizeof(Atom *) * atom->expr.len);
+            if (!elems) return atom;
+            memcpy(elems, atom->expr.elems, sizeof(Atom *) * i);
+        }
+        if (elems) elems[i] = next;
+    }
+    return elems ? atom_expr(a, elems, atom->expr.len) : atom;
+}
+
+/* he-dtt's plan for a call's arguments, as Rust #1148's evaluated_arg_types
+ * makes it. A dependent position's binder was bound to what the function
+ * receives when the call was found applicable (`env`): the plan keeps how
+ * the check named it. An unknown, opened into a variable, which the value
+ * becomes, or a value, which the value must be: (TAKES named type). A
+ * neutral term names the binder for the check only: each later type takes,
+ * in its place, a placeholder which the value becomes, (TAKES placeholder
+ * type), so a later argument is checked at all the values received before
+ * it, (AT_VALUES type), and the result type must convert at the values as
+ * at the terms: the last domain is wrapped (RESULT_AT_VALUES at-names
+ * at-values domain). A name as written leaves nothing to check. */
+static void he_dtt_argument_plan(Arena *a, Atom *call, Atom *signature,
+                                 const Bindings *env, Atom **domains,
+                                 CettaExprLen nargs) {
+    if (!nargs || !is_function_type(signature) ||
+        signature->expr.len != nargs + 2u)
+        return;
+    Atom **binders = arena_alloc(a, sizeof(Atom *) * nargs);
+    Atom **placeholders = arena_alloc(a, sizeof(Atom *) * nargs);
+    if (!binders || !placeholders) return;
+    uint32_t count = 0u;
+    for (CettaExprIndex i = 0u; i < nargs; i++) {
+        Atom *parameter = signature->expr.elems[i + 1u];
+        Atom *binder = NULL, *formal = parameter;
+        split_dependent_domain(parameter, &binder, &formal);
+        Atom *evaluation = domains[i];
+        if (count) {
+            Atom *at_values = he_dtt_replace_vars(a, formal, binders, placeholders, count);
+            if (at_values != formal && !atom_eq(at_values, formal))
+                evaluation = he_dtt_plan_wrap(a, CETTA_INTERNAL_TAG_HE_DTT_AT_VALUES,
+                    function_domain_refine(env, a, at_values), NULL, NULL);
+        }
+        if (!evaluation) return;
+        if (binder && binder->kind == ATOM_VAR &&
+            !atom_is_symbol_id(formal, g_builtin_syms.atom) &&
+            !atom_is_symbol_id(formal, g_builtin_syms.expression)) {
+            Atom *argument = bindings_apply_if_vars(env, a, call->expr.elems[i + 1u]);
+            bool evaluated = (argument->kind == ATOM_EXPR &&
+                              !atom_is_he_evaluated(argument)) ||
+                argument->kind == ATOM_VAR;
+            bool later = false;
+            for (CettaExprIndex j = i + 2u; j < signature->expr.len && !later; j++)
+                later = he_dtt_mentions_var(signature->expr.elems[j], binder);
+            if (evaluated && later) {
+                Atom *received = bindings_apply_if_vars(env, a, binder);
+                Atom *named = received;
+                if (!(received->kind == ATOM_VAR && !atom_eq(received, argument)) &&
+                    atom_has_vars(argument)) {
+                    /* A neutral term: a placeholder takes the value. */
+                    named = atom_var_with_id(a, "received", fresh_var_id());
+                    binders[count] = binder;
+                    placeholders[count++] = named;
+                }
+                evaluation = he_dtt_plan_wrap(a, CETTA_INTERNAL_TAG_HE_DTT_TAKES,
+                                              named, evaluation, NULL);
+                if (!evaluation) return;
+            }
+        }
+        domains[i] = evaluation;
+    }
+    if (!count) return;
+    Atom *result = signature->expr.elems[nargs + 1u];
+    Atom *at_values = he_dtt_replace_vars(a, result, binders, placeholders, count);
+    if (at_values == result || atom_eq(at_values, result)) return;
+    Atom *wrapped = he_dtt_plan_wrap(a, CETTA_INTERNAL_TAG_HE_DTT_RESULT_AT_VALUES,
+        bindings_apply_if_vars(env, a, result),
+        bindings_apply_if_vars(env, a, at_values), domains[nargs - 1u]);
+    if (wrapped) domains[nargs - 1u] = wrapped;
+}
+
+/* he-dtt: the value an argument evaluated to, taken as its plan says: it
+ * becomes the unknown or placeholder named, or must be the value named, the
+ * same atom up to its variables' names. False with *named_out set on a
+ * mismatch. */
+static bool he_dtt_take_value(BindingsBuilder *bb, Arena *a, Atom *domain,
+                              Atom *value, Atom **named_out) {
+    Atom *named = NULL;
+    he_dtt_plan_unwrap(domain, &named, NULL, NULL, NULL);
+    *named_out = NULL;
+    if (!named) return true;
+    named = bindings_apply_if_vars(bindings_builder_bindings(bb), a, named);
+    if (atom_eq(named, value)) return true;
+    if (named->kind == ATOM_VAR) {
+        uint32_t mark = bindings_builder_save(bb);
+        if (bindings_builder_add_var_fresh(bb, named, value) &&
+            !bindings_has_loop(bindings_builder_bindings(bb)))
+            return true;
+        bindings_builder_rollback(bb, mark);
+    } else if (atom_alpha_eq(named, value)) {
+        return true;
+    }
+    *named_out = named;
+    return false;
+}
+
 static InterpretFunctionArgsAction interpret_function_args_frame_step(
     Space *s, Arena *a, Atom **op_io, Atom **orig_args, Atom **arg_types,
     CettaExprLen nargs, Atom **prefix, int fuel, OutcomeSet *os,
@@ -43792,6 +44017,28 @@ static InterpretFunctionArgsAction interpret_function_args_frame_step(
     *child_env = NULL;
 
     if (frame->idx == nargs) {
+        /* he-dtt: the call's type was checked with the neutral terms the
+         * check named binders by; at the values received it must be the
+         * same type. */
+        Atom *at_names = NULL, *at_values = NULL;
+        if (nargs)
+            he_dtt_plan_unwrap(arg_types[nargs - 1u], NULL, NULL, &at_names, &at_values);
+        if (at_names) {
+            at_names = bindings_apply_if_vars(frame->env, a, at_names);
+            at_values = bindings_apply_if_vars(frame->env, a, at_values);
+            if (!atom_eq(at_names, at_values) &&
+                !atom_eq(space_he_dtt_normal_form(s, a, at_names),
+                         space_he_dtt_normal_form(s, a, at_values))) {
+                Atom **call_elems = arena_alloc(a, sizeof(Atom *) * (nargs + 1u));
+                call_elems[0] = *op_io;
+                for (CettaExprIndex i = 0; i < nargs; i++)
+                    call_elems[i + 1u] = orig_args[i];
+                outcome_set_add(os, atom_error(a, atom_expr(a, call_elems, nargs + 1u),
+                    atom_expr3(a, atom_symbol(a, "BadType"), at_names, at_values)),
+                    frame->env);
+                return INTERPRET_FUNCTION_ARGS_POP;
+            }
+        }
         Atom **call_elems = arena_alloc(a, sizeof(Atom *) * (nargs + 1u));
         call_elems[0] = *op_io;
         for (CettaExprIndex i = 0; i < nargs; i++)
@@ -43804,6 +44051,7 @@ static InterpretFunctionArgsAction interpret_function_args_frame_step(
         frame->orig_arg = orig_args[frame->idx];
         Atom *domain = instantiate_symbol_domains(
             a, arg_types, prefix, frame->idx, arg_types[frame->idx]);
+        domain = he_dtt_plan_unwrap(domain, NULL, &frame->dtt_at_values, NULL, NULL);
         frame->arg_type = function_argument_type(
             (Bindings *)frame->env, a, domain);
         Atom *bound_arg = bindings_apply_if_vars(
@@ -43901,14 +44149,24 @@ static InterpretFunctionArgsAction interpret_function_args_frame_step(
 
         outcome_set_init(&frame->arg_os);
         frame->arg_os_initialized = true;
-        if (!hold_observed && owned_continuation && !normalize_observation &&
+        /* he-dtt: the check compared the argument's type with the terms, and
+         * an argument evaluated already is returned as it is, so it is
+         * checked against its type at the values received instead. */
+        if (frame->dtt_at_values && bound_arg->kind == ATOM_EXPR &&
+            atom_is_he_evaluated(bound_arg) && !atom_is_error(bound_arg) &&
+            !atom_is_symbol_id(frame->arg_type, g_builtin_syms.atom) &&
+            !atom_is_symbol_id(frame->arg_type, g_builtin_syms.expression)) {
+            type_cast_outcomes(s, a, bound_arg, frame->arg_type, frame->env,
+                               &frame->arg_os);
+        }
+        else if (!hold_observed && owned_continuation && !normalize_observation &&
             eval_current_language_id() == CETTA_LANGUAGE_HE &&
             he_canonical_argument_schedule(s, a, frame->arg_type,
                 bound_arg, fuel, frame->env, &frame->arg_os)) {
             frame->state = INTERPRET_FUNCTION_ARGS_FRAME_WAIT_EVAL;
             return INTERPRET_FUNCTION_ARGS_WAIT;
         }
-        if (hold_observed) {
+        else if (hold_observed) {
             frame->hold_observed_data = data_parameter;
             prime_need_normalize_observation_in(
                 s, a, bound_arg, fuel, frame->env, &frame->arg_os,
@@ -43983,26 +44241,38 @@ static InterpretFunctionArgsAction interpret_function_args_frame_step(
         }
 
         prefix[frame->idx] = arg_atom;
-        if (frame->active_attempt.used_builder) {
-            if (!bind_domain_binder_builder(
-                    &frame->merged_builder, arg_types[frame->idx],
-                    arg_atom)) {
-                interpret_function_args_frame_finish_child(frame);
-                continue;
-            }
-            *child_env = bindings_builder_bindings(&frame->merged_builder);
-        } else {
+        BindingsBuilder *builder = &frame->merged_builder;
+        if (!frame->active_attempt.used_builder) {
             bindings_builder_init_owned(
                 &frame->child_builder, &frame->active_attempt.owned);
             frame->child_builder_initialized = true;
-            if (!bind_domain_binder_builder(
-                    &frame->child_builder, arg_types[frame->idx],
-                    arg_atom)) {
-                interpret_function_args_frame_finish_child(frame);
-                continue;
-            }
-            *child_env = bindings_builder_bindings(&frame->child_builder);
+            builder = &frame->child_builder;
         }
+        if (!bind_domain_binder_builder(builder, arg_types[frame->idx], arg_atom)) {
+            interpret_function_args_frame_finish_child(frame);
+            continue;
+        }
+        /* he-dtt: the binder takes the value the argument evaluates to before
+         * the later arguments are evaluated: an unknown or a placeholder
+         * becomes it, and a value the check named must be it. Only such a
+         * check can fail, and its error names the call and the argument's
+         * place in it. */
+        Atom *named = NULL;
+        if (!he_dtt_take_value(builder, a, arg_types[frame->idx], arg_atom, &named)) {
+            if (named) {
+                Atom **call_elems = arena_alloc(a, sizeof(Atom *) * (nargs + 1u));
+                call_elems[0] = *op_io;
+                for (CettaExprIndex i = 0; i < nargs; i++)
+                    call_elems[i + 1u] = orig_args[i];
+                Atom *reason = atom_expr(a, (Atom *[]){atom_symbol(a, "BadArgType"),
+                    atom_int(a, (int64_t)frame->idx + 1), named, arg_atom}, 4u);
+                outcome_set_add(os, atom_error(a, atom_expr(a, call_elems, nargs + 1u),
+                                               reason), frame->active_attempt.env);
+            }
+            interpret_function_args_frame_finish_child(frame);
+            continue;
+        }
+        *child_env = bindings_builder_bindings(builder);
         frame->state = INTERPRET_FUNCTION_ARGS_FRAME_AFTER_ITER_CHILD;
         return INTERPRET_FUNCTION_ARGS_PUSH;
     }

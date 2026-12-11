@@ -870,13 +870,31 @@ static HeTypeDomain apply_domain(const HeTypeApplicationServices *services,
 }
 
 /* A name is instantiated in the later domains and in the result; only a
- * variable binder enters the binding store. */
+ * variable binder enters the binding store, bound to what the function
+ * receives (services->receive) or else to the argument as written. A binder
+ * a static typing already bound keeps that value. */
 static bool apply_bind_domain(const HeTypeApplicationServices *services,
-                              BindingsBuilder *builder, Atom *domain,
-                              Atom *argument, bool dependent) {
+                              Arena *arena, BindingsBuilder *builder,
+                              Atom *signature, CettaExprIndex index,
+                              Atom *domain, Atom *argument, bool dependent) {
     HeTypeDomain view = apply_domain(services, domain, dependent);
-    return !view.binder || view.binder->kind != ATOM_VAR ||
-           bindings_builder_add_var_fresh(builder, view.binder, argument);
+    if (!view.binder || view.binder->kind != ATOM_VAR)
+        return true;
+    if (!services->receive)
+        return bindings_builder_add_var_fresh(builder, view.binder, argument);
+    const Bindings *current = bindings_builder_bindings(builder);
+    Atom *bound = bindings_apply_if_vars(current, arena, view.binder);
+    if (bound && !(bound->kind == ATOM_VAR &&
+                   var_id_eq(bound->var_id, view.binder->var_id)))
+        return true;
+    /* The later parameter types and the result type. */
+    Atom **later = signature->expr.elems + index + 2u;
+    uint32_t later_count = (uint32_t)(signature->expr.len - index - 2u);
+    Atom *received = services->receive(services->context, arena, argument,
+                                       view.formal, view.binder, later,
+                                       later_count, current);
+    return received &&
+        bindings_builder_add_var_fresh(builder, view.binder, received);
 }
 
 #define HE_TYPE_TELESCOPE_NAMES 8u
@@ -1249,6 +1267,19 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
             if (check == HE_TYPE_ARGUMENT_ANY ||
                 (services->takes_source &&
                  services->takes_source(services->context, expected))) {
+                if (services->receive) {
+                    /* The binder names what the function receives here too. */
+                    BindingsBuilder candidate;
+                    if (!bindings_builder_init(&candidate, &paths.items[p])) goto incomplete;
+                    bool bound = apply_bind_domain(services, arena, &candidate, signature, i,
+                                                   domain, argument, dependent);
+                    bool saved = !bound ||
+                        (apply_bindings_clone(&next, bindings_builder_bindings(&candidate)) &&
+                         (!depth_first || apply_order_step(&order, p, 0u)));
+                    bindings_builder_free(&candidate);
+                    if (!saved) goto incomplete;
+                    continue;
+                }
                 if (!apply_bindings_move(&next, &paths.items[p]) ||
                     (depth_first && !apply_order_step(&order, p, 0u)))
                     goto incomplete;
@@ -1279,7 +1310,8 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
             if (metatype_fits) {
                 BindingsBuilder candidate;
                 if (!bindings_builder_init(&candidate, &paths.items[p])) goto incomplete;
-                bool matched = apply_bind_domain(services, &candidate, domain, argument, dependent);
+                bool matched = apply_bind_domain(services, arena, &candidate, signature, i,
+                                                 domain, argument, dependent);
                 bool saved = !matched ||
                     (apply_bindings_clone(&next, bindings_builder_bindings(&candidate)) &&
                      (!depth_first || apply_order_step(&order, p, 0u)));
@@ -1351,7 +1383,8 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                     matched = services->equivalent(services->context, actual[t], expected);
                 }
                 matched = matched &&
-                    apply_bind_domain(services, search_context_builder(&trial), domain, argument, dependent);
+                    apply_bind_domain(services, arena, search_context_builder(&trial),
+                                      signature, i, domain, argument, dependent);
                 bool saved = !matched ||
                     (apply_bindings_clone(&next, search_context_bindings(&trial)) &&
                      (!depth_first || apply_order_step(&order, p, t)));

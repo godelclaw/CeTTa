@@ -186,6 +186,13 @@ typedef struct {
     /* Optional observation of an accepted instantiated codomain together
      * with its refinement. It runs before the fold releases its path. */
     bool (*accepted)(void *context, Atom *codomain, const Bindings *refinement);
+    /* Optional: what a dependent position's variable binder names, once the
+     * argument's type has met the position's, given the later parameter
+     * types and the result type; NULL when no atom can be made. Without it a
+     * binder names the argument as written. */
+    Atom *(*receive)(void *context, Arena *arena, Atom *argument, Atom *domain,
+                     Atom *binder, Atom **later, uint32_t later_count,
+                     const Bindings *bindings);
     bool first_applicable;
     /* HE's search is depth first: every argument type that fails reports
      * its error, and the errors come in the order of that search. */
