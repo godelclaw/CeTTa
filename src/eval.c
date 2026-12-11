@@ -7242,6 +7242,9 @@ static bool eval_he_application_well_typed(Space *s, Arena *a, Atom *atom) {
 
 static EvalConstructorHead atom_constructor_head_kind(Space *s, Arena *a,
                                                       Atom *atom);
+static uint32_t eval_he_call_head_types(Space *s, Arena *a, Atom *op,
+                                        Atom ***types, Atom ***unfinished,
+                                        uint32_t *unfinished_count);
 
 static bool atom_has_constructor_head(Space *s, Arena *a, Atom *atom) {
     EvalConstructorHead kind = atom_constructor_head_kind(s, a, atom);
@@ -7318,7 +7321,19 @@ static EvalConstructorHead atom_constructor_head_kind(Space *s, Arena *a,
              atom_symbol_current_id(head), atom->expr.len - 1u)))
         return EVAL_HEAD_NOT_CONSTRUCTOR;
     Atom **head_types = NULL;
-    uint32_t ntypes = eval_get_atom_types_profiled(s, a, head, &head_types);
+    /* he-dtt types a head as a call does: a type which converts to a
+     * function type is one, and a head whose typings are only errors
+     * answers its call with them, so it heads no constructor. */
+    Atom **head_errors = NULL;
+    uint32_t head_error_count = 0u;
+    uint32_t ntypes = eval_current_language_id() == CETTA_LANGUAGE_HE
+        ? eval_he_call_head_types(s, a, head, &head_types, &head_errors,
+                                  &head_error_count)
+        : eval_get_atom_types_profiled(s, a, head, &head_types);
+    if (head_error_count) {
+        free(head_types);
+        return EVAL_HEAD_NOT_CONSTRUCTOR;
+    }
     CettaExprLen arity = atom->expr.len - 1u;
     if (eval_current_language_id() == CETTA_LANGUAGE_HE && ntypes == 1u &&
         is_function_type(head_types[0]) &&
