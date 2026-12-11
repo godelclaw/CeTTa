@@ -31579,9 +31579,26 @@ static uint32_t he_dtt_head_types(Space *s, Arena *a, Atom *op,
         *types = NULL;
         return 0u;
     }
-    for (uint32_t i = 0u; i < count; i++)
-        (*types)[i] = space_he_dtt_head_type(s, a, (*types)[i]);
-    return count;
+    /* A type which converts to an ill-formed function type is that error:
+     * the head's other typings stand without it, and a head with none
+     * answers the call with its errors, as an error typing does. */
+    uint32_t kept = 0u, failed = 0u;
+    Atom **errors = count ? arena_alloc(a, sizeof(Atom *) * count) : NULL;
+    for (uint32_t i = 0u; i < count; i++) {
+        Atom *error = NULL;
+        Atom *type = space_he_dtt_head_type(s, a, (*types)[i], &error);
+        if (type)
+            (*types)[kept++] = type;
+        else if (errors)
+            errors[failed++] = error;
+    }
+    if (!kept && failed) {
+        free(*types);
+        *types = NULL;
+        *unfinished = errors;
+        *unfinished_count = failed;
+    }
+    return kept;
 }
 
 static uint32_t eval_he_call_head_types(Space *s, Arena *a, Atom *op,

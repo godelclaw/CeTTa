@@ -636,7 +636,10 @@ uint32_t space_he_dtt_check_added(Space *s, Arena *a, Atom *atom,
                                   Atom ***errors);
 bool space_he_dtt_match_types(Space *s, Arena *a, Atom *left, Atom *right,
                               Bindings *b);
-Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type);
+/* A head's type as a function type when it converts to one. A type which
+ * converts to an ill-formed one, such as an alias of a dependent type whose
+ * binder is out of scope, is NULL, with that error in *error. */
+Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type, Atom **error);
 Atom *space_he_dtt_normal_form(Space *s, Arena *a, Atom *type);
 bool space_he_dtt_value_typing(bool on);
 bool space_he_dtt_converting(void);

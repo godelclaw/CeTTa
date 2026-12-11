@@ -3833,8 +3833,9 @@ bool space_he_dtt_open_bindings(Arena *a, Bindings *env, uint64_t since,
     return ok;
 }
 
-/* A head's type as a function type when it converts to one. */
-Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type) {
+/* A head's type as a function type when it converts to one; NULL, with
+ * the error in *error, when it converts to an ill-formed one. */
+Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type, Atom **error) {
     dtt_query_begin();
     Dtt d = {.space = s, .arena = a, .budget = NULL};
     DttTyping typing = {.type = type, .kind = DTT_VALUE};
@@ -3842,7 +3843,11 @@ Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type) {
     dtt_head_type(&d, &typing);
     bindings_free(&typing.vars);
     dtt_query_end();
-    return typing.kind == DTT_ERROR ? type : typing.type;
+    *error = NULL;
+    if (typing.kind != DTT_ERROR) return typing.type;
+    if (!typing.error) return type;
+    *error = typing.error;
+    return NULL;
 }
 
 /* The interpreter's checks of values: while on, a free variable has no
