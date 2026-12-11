@@ -1797,6 +1797,19 @@ static void he_canonical_resume_state(HeCanonicalFrame *frame) {
         value_source, NULL, frame->fuel, NULL, true, &frame->work);
 }
 
+/* let, case and switch are functions whose range is %Undefined%, which
+ * says nothing about their result: as HE-fixed #1154 has it, the type the
+ * form is expected at applies to the body. Rust HE main, which he-compat
+ * keeps, evaluates the body with no type. */
+static Atom *he_canonical_undefined_range_demand(const HeCanonicalFrame *frame) {
+    if (!frame->type ||
+        atom_is_symbol_id(frame->type, g_builtin_syms.undefined_type))
+        return NULL;
+    if (active_profile_uses_rust_he_compat_semantics() && !eval_he_dtt_active())
+        return NULL;
+    return frame->type;
+}
+
 static void he_canonical_control_body(HeCanonicalFrame *frame,
     Atom *body, const Bindings *env, bool tail, Atom *type) {
     if (tail) {
@@ -1901,7 +1914,8 @@ static __attribute__((noinline)) bool he_ai_case_failure(
         if (match) {
             const Bindings *environment = bindings_builder_bindings(&matched);
             Atom *body = bindings_apply_if_vars(environment, arena, branch->expr.elems[1]);
-            he_canonical_control_body(frame, body, environment, false, NULL);
+            he_canonical_control_body(frame, body, environment, false,
+                he_canonical_undefined_range_demand(frame));
         }
         bindings_builder_free(&matched);
         if (match || eval_unwinding())
@@ -2131,12 +2145,11 @@ static void he_canonical_resume_control_in(HeCanonicalFrame *frame,
                 Atom *body = bindings_apply_if_vars(env, a, branch->expr.elems[1]);
                 Bindings empty;
                 bindings_init(&empty);
-                /* case and switch are functions whose range is %Undefined%:
-                 * HE evaluates the chosen branch there, never at the type
-                 * the case itself is expected at. */
+                /* case and switch are functions whose range is %Undefined%
+                 * (he_canonical_undefined_range_demand). */
                 he_canonical_control_body(frame, body,
                     single && !frame->preserve_bindings ? &empty : env,
-                    single, NULL);
+                    single, he_canonical_undefined_range_demand(frame));
             }
             bindings_builder_free(&matched);
             if (match)
@@ -2259,11 +2272,12 @@ static void he_canonical_resume_control_in(HeCanonicalFrame *frame,
                 ? !(pattern->kind == ATOM_VAR &&
                     !atom_contains_vars(expr_arg(frame->atom, frame->control.last)))
                 : !single || (frame->preserve_bindings && !frame->query_closed);
-            /* let's range is %Undefined%: HE evaluates its body there,
-             * never at the type the let itself is expected at. */
+            /* let's range is %Undefined%
+             * (he_canonical_undefined_range_demand). */
             he_canonical_control_body(frame, body, retained
                 ? bindings_builder_bindings(&matched) : &empty,
-                single && !frame->selected, NULL);
+                single && !frame->selected,
+                he_canonical_undefined_range_demand(frame));
             bindings_free(&visible);
         }
     }
