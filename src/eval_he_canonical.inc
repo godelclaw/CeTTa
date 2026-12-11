@@ -162,6 +162,11 @@ typedef struct HeCanonicalFrame {
      * are delivered as any caller's; a range holding the marker is
      * published through the frame, which drops it. */
     bool lift_answers;
+    /* A call's delivery whose declared result type is a variable standing
+     * for Expression (HE-fixed #1167): the body is evaluated with no result
+     * demand, and Expression is demanded of each answer as written once the
+     * answers are complete, so the frame keeps them until it finishes. */
+    bool answers_as_expression;
     struct HeCanonicalFrame *delivery_owner;
     HeCanonicalDynamic *saved_context;
     CettaOwnedExecution *provider;
@@ -278,7 +283,8 @@ static OutcomeSet *he_canonical_stream_set(HeCanonicalFrame *frame,
             ? &frame->paths : NULL;
     case HE_CANONICAL_DISPATCH:
         *rule = HE_STREAM_INVOKE;
-        return frame->phase >= 5u ? &frame->paths : NULL;
+        return frame->phase >= 5u && !frame->answers_as_expression
+            ? &frame->paths : NULL;
     case HE_CANONICAL_MATCH:
     case HE_CANONICAL_MATCH_DIAGNOSTIC:
     case HE_CANONICAL_INSTRUCTION:
@@ -827,6 +833,7 @@ static bool he_relay_may_redirect(const HeCanonicalFrame *frame) {
     /* A retained observer cannot publish provisional entries from a shared
      * relay buffer. Each caller completes its own frontier first. */
     if (he_retained_execution_active()) return false;
+    if (frame->answers_as_expression) return false;
     /* A bounded run passes each frame's answers on from the frame's own
      * buffer as they arrive (see the notes on bounded observation). */
     if (!frame->preserve_bindings || g_he_canonical_driver->answer_limit)
@@ -2620,6 +2627,36 @@ static void he_canonical_dispatch_call(HeCanonicalFrame *frame, Outcome *call) {
     outcome_set_free(&pending);
 }
 
+/* Expression demanded as written of a call's complete answers (HE-fixed
+ * #1167): an expression, a variable, Empty or an error stays, and a symbol
+ * or a grounded atom is cast, which an answer whose type is not Expression
+ * fails with BadType. */
+static void he_canonical_answers_as_expression(HeCanonicalFrame *frame) {
+    Arena *a = frame->arena;
+    OutcomeSet cast;
+    outcome_set_init(&cast);
+    __attribute__((cleanup(eval_gc_root_frame_leave)))
+    EvalGcRootFrame cast_root = {0};
+    eval_gc_root_frame_enter_outcome_continuation(&cast_root, NULL, 0u,
+        &cast, NULL);
+    for (CettaCount i = 0u; i < frame->paths.len && !eval_unwinding(); i++) {
+        Outcome *out = &frame->paths.items[i];
+        Atom *value = outcome_atom_materialize(a, out);
+        if (value && (value->kind == ATOM_SYMBOL ||
+                      value->kind == ATOM_GROUNDED) &&
+            !atom_is_legacy_empty_or_error(value))
+            type_cast_outcomes(frame->space, a, value,
+                               atom_expression_type(a), &out->env, &cast);
+        else
+            outcome_set_add_existing(&cast, out);
+    }
+    outcome_set_free(&frame->paths);
+    outcome_set_init(&frame->paths);
+    for (CettaCount i = 0u; i < cast.len; i++)
+        outcome_set_add_existing_move(&frame->paths, &cast.items[i]);
+    outcome_set_free(&cast);
+}
+
 static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
     Arena *a = frame->arena;
     if (frame->phase == 0u) {
@@ -2772,15 +2809,22 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
         Atom *codomain = outcome_atom_materialize(a,
             &frame->work.items[frame->path_index]);
         frame->live[1] = he_call_result_demand(a, codomain, frame->type);
-        /* A result type variable which stands for Atom does not hold the
-         * result: the body is evaluated, and Atom then accepts every
-         * answer (HE-fixed #1167). */
+        /* A result type variable which stands for Atom or Expression does
+         * not hold the result: the body is evaluated with no result demand,
+         * and the meta-type is then demanded of each answer as written,
+         * Atom accepting every answer (HE-fixed #1167). */
         Atom *declared = frame->live[0] && is_function_type(frame->live[0])
             ? frame->live[0]->expr.elems[frame->live[0]->expr.len - 1u] : NULL;
+        frame->answers_as_expression = false;
         if (declared && declared->kind == ATOM_VAR &&
-            atom_is_symbol_id(codomain, g_builtin_syms.atom) &&
-            he_type_variable_evaluates_metatype_arguments())
-            frame->live[1] = atom_undefined_type(a);
+            he_type_variable_evaluates_metatype_arguments()) {
+            if (atom_is_symbol_id(codomain, g_builtin_syms.atom)) {
+                frame->live[1] = atom_undefined_type(a);
+            } else if (atom_is_symbol_id(codomain, g_builtin_syms.expression)) {
+                frame->live[1] = atom_undefined_type(a);
+                frame->answers_as_expression = true;
+            }
+        }
         frame->head_index = 0u;
         outcome_set_free(&frame->child);
         outcome_set_init(&frame->child);
@@ -2871,6 +2915,7 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                 frame->paths.len == 1u;
             delivery->live[1] = frame->live[1];
             delivery->live[2] = frame->type;
+            delivery->answers_as_expression = frame->answers_as_expression;
             delivery->publish_closed = frame->publish_closed;
             outcome_set_add_existing(&delivery->child, call);
             delivery->phase = 6u;
@@ -2911,6 +2956,8 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
         return;
     }
     if (frame->phase == 7u) {
+        if (frame->answers_as_expression)
+            he_canonical_answers_as_expression(frame);
         he_relay_finish(frame, &frame->paths, true, false);
         he_canonical_pop();
     } else if (frame->phase == 8u) {
@@ -4414,7 +4461,8 @@ static bool he_last_call_waiting(HeCanonicalFrame *frame) {
         frame->delivery_pending || frame->instructions.top ||
         frame->argument_initialized || frame->tuple_initialized ||
         frame->owns_registers || frame->observation.entered ||
-        frame->evaluation_depth.entered || frame->relay_finished)
+        frame->evaluation_depth.entered || frame->relay_finished ||
+        frame->answers_as_expression)
         return false;
     switch (frame->kind) {
     case HE_CANONICAL_CALL:
