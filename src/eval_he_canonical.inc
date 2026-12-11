@@ -2351,6 +2351,12 @@ static bool he_canonical_project_contract(HeCanonicalFrame *frame,
     visible_complete = collect_match_visible_vars_for_policy(frame->type, &visible) && visible_complete;
     visible_complete = collect_match_visible_vars_for_policy(
         outcome_atom_materialize(frame->arena, head), &visible) && visible_complete;
+    /* The result is checked against the result demand under these
+     * bindings, so what it mentions is reached too, such as an unknown
+     * which the head's evaluation set. */
+    if (frame->live[1])
+        visible_complete = collect_match_visible_vars_for_policy(
+            frame->live[1], &visible) && visible_complete;
     /* What the arguments' plan names reaches the call's evaluation too. */
     for (CettaExprIndex i = 0u; i < also_count; i++)
         visible_complete = collect_match_visible_vars_for_policy(also[i], &visible) &&
