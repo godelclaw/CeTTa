@@ -36023,10 +36023,10 @@ test-he-not-reducible: $(BIN) tests/he/not_reducible_boundary.metta \
 # and shared, collect-then-spread gives the same answers, a space holds
 # syntax, and a value keeps the form it was answered in.  The answers are
 # Rust HE's, in every HE profile and on every route.  A value is still
-# checked against a declared result type in he, and answered unchecked in
-# he-compat, as Rust HE does.  A call that comes back stuck after its
-# arguments are evaluated is a value in he; he-compat evaluates it again
-# where Rust HE does.
+# checked against a declared result type in he and he-dtt, as HE-fixed #1154
+# checks it, and answered unchecked in he-compat, as Rust HE main does.  A
+# call that comes back stuck after its arguments are evaluated is a value in
+# he; he-compat and he-dtt evaluate it again where Rust HE does.
 .PHONY: test-he-evaluated-values
 SUITE_CORRECTNESS_GATES += test-he-evaluated-values
 test-he-evaluated-values: $(BIN) tests/he/evaluated_values.metta \
@@ -36050,7 +36050,9 @@ test-he-evaluated-values: $(BIN) tests/he/evaluated_values.metta \
 			| diff -u tests/he/evaluated_values.expected -; \
 		for program in evaluated_values_typed evaluated_values_stuck prepared_completed_values; do \
 		expected=tests/he/$$program.expected; \
-		case "$$lane" in *he-compat*|*he-dtt*) \
+		case "$$lane" in *he-compat*) \
+			expected=tests/he/$$program.compat.expected;; \
+		*he-dtt*) [ $$program != evaluated_values_stuck ] || \
 			expected=tests/he/$$program.compat.expected;; esac; \
 		env $$route $(CETTA_BIN_INVOKE) --lang $$lane \
 			tests/he/$$program.metta | diff -u $$expected -; \

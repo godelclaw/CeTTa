@@ -16351,13 +16351,15 @@ static void he_mark_normal_answers_of(Arena *a, Atom *input, OutcomeSet *set,
 
 /* A value HE's evaluation answered is answered again as it is: metta does
  * not evaluate it again.  Under a demanded type other than %Undefined%,
- * Atom or its metatype, he still checks the value's type, without
- * evaluating it; he-compat, as Rust HE does, answers it unchecked. */
+ * Atom or its metatype, the value's type is still checked, without
+ * evaluating it, as HE-fixed #1154 checks it; he-compat, as Rust HE main
+ * does, answers it unchecked. */
 static void he_answer_evaluated_into(Space *s, Arena *a, Atom *value,
                                      Atom *type, bool check,
                                      bool preserve_bindings,
                                      const Bindings *env, OutcomeSet *sink) {
-    if (check && type && !active_profile_uses_rust_he_compat_semantics() &&
+    if (check && type &&
+        (!active_profile_uses_rust_he_compat_semantics() || eval_he_dtt_active()) &&
         eval_atom_type_demand(a, value, type) == HE_TYPE_INTERPRET) {
         OutcomeSet seed;
         outcome_set_init(&seed);
