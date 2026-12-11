@@ -16349,6 +16349,68 @@ static void he_mark_normal_answers_of(Arena *a, Atom *input, OutcomeSet *set,
     }
 }
 
+static bool check_function_applicable(
+    Atom *expr, Atom *funcType, Atom *expectedType,
+    Space *s, Arena *a, int fuel, bool allow_native_refutation,
+    HeTypeErrors *errors, HeTypeContracts *applicable_returns,
+    OutcomeSet *accepted);
+
+/* The errors HE's check of the value `value` at `type` gives when it has no
+ * valid typing, as a call of it is checked, without evaluating it: under
+ * he-dtt its typings' errors, otherwise those of each function type of its
+ * head, where none admits it. False, publishing nothing, when there is no
+ * such error. */
+static bool he_value_typing_errors(Space *s, Arena *a, Atom *value,
+                                   Atom *type, const Bindings *env,
+                                   OutcomeSet *sink) {
+    if (!value || value->kind != ATOM_EXPR || !value->expr.len || !type ||
+        atom_is_legacy_empty_or_error(value))
+        return false;
+    /* As the cast it follows (he_inert_result_cast): %Undefined% and Atom
+     * demand nothing of a value. */
+    type = he_type_domain(type,
+        eval_current_profile_enables_dependent_telescope()).formal;
+    if (!type || atom_is_symbol_id(type, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(type, g_builtin_syms.atom))
+        return false;
+    __attribute__((cleanup(eval_gc_root_frame_leave)))
+    EvalGcRootFrame root = {0};
+    eval_gc_root_frame_enter_type_cast_continuation(&root, &value, &type);
+    if (eval_he_dtt_active()) {
+        Atom **errors = NULL;
+        uint32_t count = space_he_dtt_query_errors(s, a, value, &errors);
+        for (uint32_t i = 0u; i < count; i++)
+            ai_publish_error(a, sink, ai_type_diagnostic(a, errors[i]), env);
+        free(errors);
+        return count != 0u;
+    }
+    Atom **types = NULL;
+    uint32_t count = eval_get_atom_types_profiled(s, a, value->expr.elems[0],
+                                                  &types);
+    HeTypeErrors errors;
+    he_type_errors_init(&errors);
+    bool admitted = false;
+    for (uint32_t i = 0u; !admitted && i < count; i++) {
+        if (!types[i] || !is_function_type(types[i]))
+            continue;
+        HeTypeContracts contracts;
+        he_type_contracts_init(&contracts);
+        OutcomeSet accepted;
+        outcome_set_init(&accepted);
+        admitted = check_function_applicable(value,
+            cetta_instantiate_frame_syntax(a, types[i]), type, s, a, -1,
+            count > 1u, &errors, &contracts, &accepted);
+        outcome_set_free(&accepted);
+        he_type_contracts_free(&contracts);
+    }
+    free(types);
+    bool published = !admitted && errors.len;
+    for (uint32_t i = 0u; published && i < errors.len; i++)
+        ai_publish_error(a, sink, ai_type_diagnostic(a, errors.items[i]), env);
+    he_type_errors_free(&errors);
+    return published;
+}
+
 /* A value HE's evaluation answered is answered again as it is: metta does
  * not evaluate it again.  Under a demanded type other than %Undefined%,
  * Atom or its metatype, the value's type is still checked, without
@@ -16364,8 +16426,11 @@ static void he_answer_evaluated_into(Space *s, Arena *a, Atom *value,
         OutcomeSet seed;
         outcome_set_init(&seed);
         outcome_set_add(&seed, value, env);
+        /* A value with no valid typing answers with the errors of its
+         * typings, as its evaluation would (HE-fixed #1154). */
         bool rejected = he_inert_result_cast(s, a, type, &seed.items[0],
-            preserve_bindings, sink, NULL);
+            preserve_bindings, sink, NULL) ||
+            he_value_typing_errors(s, a, value, type, env, sink);
         if (!rejected)
             outcome_set_add_existing(sink, &seed.items[0]);
         outcome_set_free(&seed);
