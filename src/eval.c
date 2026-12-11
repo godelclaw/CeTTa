@@ -43911,6 +43911,17 @@ static Atom *he_dtt_replace_vars(Arena *a, Atom *atom, Atom **from, Atom **to,
     return elems ? atom_expr(a, elems, atom->expr.len) : atom;
 }
 
+/* The atom a binding store holds for `var` as it was bound, without the
+ * values its own variables took later; NULL when it holds none. */
+static Atom *he_dtt_bound_as_written(const Bindings *env, const Atom *var) {
+    BindingsIterator it = {.bindings = env};
+    Binding binding;
+    while (bindings_iterator_next(&it, &binding))
+        if (var_id_eq(binding.var_id, var->var_id))
+            return binding.value.skeleton;
+    return NULL;
+}
+
 /* he-dtt's plan for a call's arguments, as Rust #1148's evaluated_arg_types
  * makes it. A dependent position's binder was bound to what the function
  * receives when the call was found applicable (`env`): the plan keeps how
@@ -43955,10 +43966,13 @@ static void he_dtt_argument_plan(Arena *a, Atom *call, Atom *signature,
             for (CettaExprIndex j = i + 2u; j < signature->expr.len && !later; j++)
                 later = he_dtt_mentions_var(signature->expr.elems[j], binder);
             if (evaluated && later) {
+                /* A neutral term is the argument as written, whatever values
+                 * its variables took when later arguments were compared. */
                 Atom *received = bindings_apply_if_vars(env, a, binder);
+                Atom *as_bound = he_dtt_bound_as_written(env, binder);
+                Atom *written = call->expr.elems[i + 1u];
                 Atom *named = received;
-                if (!(received->kind == ATOM_VAR && !atom_eq(received, argument)) &&
-                    atom_has_vars(argument)) {
+                if (atom_has_vars(written) && as_bound && atom_eq(as_bound, written)) {
                     /* A neutral term: a placeholder takes the value. */
                     named = atom_var_with_id(a, "received", fresh_var_id());
                     binders[count] = binder;
