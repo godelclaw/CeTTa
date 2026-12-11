@@ -3555,6 +3555,16 @@ static bool prepared_pure_value_signature_formals(
                      types[0]->expr.elems[j + 1u]->kind == ATOM_VAR &&
                      prepared_pure_head_answers_parameter(
                          space, head, arity, i));
+            /* A range variable which a parameter's formal names inside it,
+             * as (-> (Box $t) $t) does, is set by that argument's type, and
+             * HE then checks the answer against what it was set to, which
+             * the machine does not: such a head is HE's to call.  A bare
+             * parameter variable is decided at that parameter above. */
+            for (CettaExprLen j = 0u; ok && i == arity && j < arity; j++) {
+                const Atom *formal = types[0]->expr.elems[j + 1u];
+                ok = formal->kind == ATOM_VAR ||
+                    !prepared_pure_type_mentions_var(formal, type->var_id, 0u);
+            }
         } else if (!prepared_pure_type_value_class(type, &classes[i])) {
             classes[i] = PREPARED_PURE_VALUE_STRUCTURAL;
             /* HE reads %Undefined% as any type at the top of a formal
