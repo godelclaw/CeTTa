@@ -2468,6 +2468,9 @@ typedef struct {
     Atom *expected;
     uint32_t steps;
     HeCastAssumption *assumptions;
+    /* A %Undefined% answer is checked at E (HE-fixed #1154); Rust HE main,
+     * which he-compat keeps, leaves it unchecked. */
+    bool undefined_checked;
 } HeCastAnalysis;
 
 static HeExpectedCast he_cast_join(HeExpectedCast left, HeExpectedCast right) {
@@ -2542,9 +2545,8 @@ static HeExpectedCast he_cast_body(HeCastAnalysis *analysis, const Atom *body,
          * #1154 checks at E; Rust HE main, which he-compat keeps, leaves it
          * unchecked. */
         if (atom_is_symbol_id(range, g_builtin_syms.undefined_type))
-            return active_profile_uses_rust_he_compat_semantics() &&
-                    !eval_he_dtt_active()
-                ? HE_CAST_NONE : HE_CAST_AT_EXPECTED;
+            return analysis->undefined_checked
+                ? HE_CAST_AT_EXPECTED : HE_CAST_NONE;
         if (atom_is_symbol_id(range, g_builtin_syms.atom))
             return HE_CAST_NONE;
         /* HE matches an Expression range with E before it reads the range
@@ -2615,6 +2617,9 @@ typedef struct {
     Arena expected_arena;
     bool arena_ready;
     bool ready;
+    /* Whether the reading checks a %Undefined% answer (HE-fixed #1154),
+     * which the session's profile decides. */
+    bool undefined_checked;
     HeExpectedCast mode;
 } HeCastMemo;
 
@@ -2634,14 +2639,18 @@ static HeExpectedCast he_expected_cast(Space *space, Atom *call,
     CettaExprLen arity = call->expr.len - 1u;
     size_t slot = ((size_t)head * 31u + arity) & 7u;
     HeCastMemo *memo = &g_he_cast_memo[slot];
+    bool undefined_checked = !active_profile_uses_rust_he_compat_semantics() ||
+        eval_he_dtt_active();
     if (memo->ready && memo->space == space && memo->head == head &&
-        memo->arity == arity && atom_eq(memo->expected, expected) &&
+        memo->arity == arity && memo->undefined_checked == undefined_checked &&
+        atom_eq(memo->expected, expected) &&
         space_program_token_is_current(memo->program))
         return memo->mode;
     Arena scratch;
     arena_init(&scratch);
     HeCastAnalysis analysis = {.space = space, .arena = &scratch,
-                               .expected = expected};
+                               .expected = expected,
+                               .undefined_checked = undefined_checked};
     HeExpectedCast mode = eval_space_has_equations(space, head)
         ? he_cast_head(&analysis, head, arity, 0u) : HE_CAST_DECLINE;
     arena_free(&scratch);
@@ -2654,6 +2663,7 @@ static HeExpectedCast he_expected_cast(Space *space, Atom *call,
     memo->program = space_program_token(space);
     memo->head = head;
     memo->arity = arity;
+    memo->undefined_checked = undefined_checked;
     memo->mode = mode;
     memo->ready = memo->expected != NULL;
     return mode;
