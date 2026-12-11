@@ -52482,21 +52482,63 @@ static __attribute__((noinline)) bool he_contract_head_env(
  * variable binds to the space before this is asked. The other atom must
  * have no variables: one with variables, whose query could bind them in
  * several ways, keeps the matcher's comparison. */
+static _Thread_local unsigned g_match_space_custom_depth;
+
+static int match_space_holds_match(Space *space, Atom *other, Arena *a);
+
+/* Whether `held`, an atom a space holds, matches the space `pattern`, as
+ * HE's matcher has it: a variable binds to it, a space is asked first, and
+ * otherwise the pattern space is asked for the held atom. */
+static int match_space_held_matches(Atom *held, Atom *pattern, Arena *a) {
+    if (held->kind == ATOM_VAR)
+        return 1;
+    if (held->kind == ATOM_GROUNDED && held->ground.gkind == GV_SPACE) {
+        Space *space = payload_resolve_space_read((Space *)held->ground.ptr);
+        return space ? match_space_holds_match(space, pattern, a) : 0;
+    }
+    Space *space = payload_resolve_space_read((Space *)pattern->ground.ptr);
+    return space ? match_space_holds_match(space, held, a) : 0;
+}
+
+/* 1 when `space` holds an atom matching `other`, a ground atom, else 0. A
+ * space holding itself makes HE's match recurse without end; past a depth
+ * of 64 such a match is no match. */
+static int match_space_holds_match(Space *space, Atom *other, Arena *a) {
+    if (g_match_space_custom_depth >= 64u)
+        return 0;
+    g_match_space_custom_depth++;
+    int result = 0;
+    if (other->kind == ATOM_GROUNDED && other->ground.gkind == GV_SPACE) {
+        /* Another space is the query's pattern, which each held atom
+         * meets as the matcher meets a pair; the index knows nothing of
+         * it. */
+        CettaCount length = space_length64(space);
+        for (CettaIndex i = 0u; !result && i < length; i++) {
+            Atom *held = space_view_at64(space, i, a);
+            if (held)
+                result = match_space_held_matches(held, other, a);
+        }
+    } else {
+        BindingSet found;
+        binding_set_init(&found);
+        Bindings seed;
+        bindings_init(&seed);
+        bool ok = space_query_bindings(space, a, other, &seed, &found);
+        result = ok && found.len ? 1 : 0;
+        binding_set_free(&found);
+        bindings_free(&seed);
+    }
+    g_match_space_custom_depth--;
+    return result;
+}
+
 int match_space_custom(Atom *space_atom, Atom *other, Arena *a) {
     if (!eval_he_dtt_active() || !other || atom_has_vars(other))
         return -1;
     Space *space = payload_resolve_space_read((Space *)space_atom->ground.ptr);
     if (!space)
         return -1;
-    BindingSet found;
-    binding_set_init(&found);
-    Bindings seed;
-    bindings_init(&seed);
-    bool ok = space_query_bindings(space, a, other, &seed, &found);
-    int result = ok && found.len ? 1 : 0;
-    binding_set_free(&found);
-    bindings_free(&seed);
-    return result;
+    return match_space_holds_match(space, other, a);
 }
 
 /* The type a call's result is checked against: its codomain, but none for

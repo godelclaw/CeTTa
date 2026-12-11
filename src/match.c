@@ -2794,6 +2794,9 @@ static inline bool match_space_leaf(const Atom *atom) {
 }
 
 static bool match_holds_space(const Atom *atom) {
+    /* Only a term with an identity-bearing grounded atom can hold a space,
+     * which its flags tell at once. */
+    if (!atom_has_identity_grounded(atom)) return false;
     if (match_space_leaf(atom)) return true;
     if (atom->kind != ATOM_EXPR) return false;
     for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
@@ -13002,7 +13005,10 @@ retry_pair:
                 var_id_eq(binding_value_variable_id(left_value), binding_value_variable_id(right_value)) &&
                 (!current || (current->cycle_state == BINDINGS_CYCLE_ACYCLIC)))
                 continue;
-            if (match_shared_ground_reflexivity_try(
+            /* A space matches by what it holds, even itself: an empty one
+             * does not. */
+            if (!(g_match_spaces_custom && match_holds_space(left)) &&
+                match_shared_ground_reflexivity_try(
                     left, right, true,
                     match_shared_occurrence_same_environment(
                         binding_value_is_contextual(left_value),
@@ -13011,19 +13017,22 @@ retry_pair:
                 continue;
         }
         bool closed_equal = false;
-        /* A space matches by what it holds, which closed equality does not
-         * decide. */
-        bool closed_decides = !undefined_is_wildcard &&
-            !(g_match_spaces_custom &&
-              (match_holds_space(left) || match_holds_space(right)));
-        if (closed_decides &&
+        /* Closed equality does not decide a space, which matches by what it
+         * holds; the closed-expression decision is never HE's, whose
+         * sessions alone match spaces so, and the ground comparison asks
+         * whether a space is held only where it would decide. */
+        if (!undefined_is_wildcard && !g_match_spaces_custom &&
             match_closed_expression_decision_try(
                 left, right, &closed_equal)) {
             if (!closed_equal)
                 goto pair_mismatch;
             continue;
         }
-        if (closed_decides &&
+        if (!undefined_is_wildcard &&
+            !(g_match_spaces_custom && left != right &&
+              left->kind == ATOM_EXPR && right->kind == ATOM_EXPR &&
+              !atom_has_vars(left) && !atom_has_vars(right) &&
+              (match_holds_space(left) || match_holds_space(right))) &&
             match_finite_ground_equal_try(left, right, &closed_equal)) {
             if (!closed_equal)
                 goto pair_mismatch;
