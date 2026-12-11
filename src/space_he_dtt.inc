@@ -1659,14 +1659,44 @@ static bool dtt_close_supertypes(Dtt *d, DttAtoms *types, uint32_t from) {
     return depth.hit;
 }
 
+/* ── Given types ───────────────────────────────────────────────────────── */
+
+/* Typing of a body whose variables have the types that an equation's
+ * pattern, or a let's value, gives them: the body is checked against those
+ * types, and its uses of a variable are compared with its type rather than
+ * set it. Keyed by each variable's type variable; the latest entry counts. */
+typedef struct {
+    Atom *type_var;
+    Atom *type;
+} DttGiven;
+
+static _Thread_local DttGiven *g_dtt_given;
+static _Thread_local uint32_t g_dtt_given_len, g_dtt_given_cap;
+/* Set while a body is typed with given types: a nested body refuted there
+ * reports its errors, and the outermost refuted body diagnoses. */
+static _Thread_local bool g_dtt_typing_given;
+/* Set while that diagnosis types a body on its own: nested bodies are then
+ * typed on their own too, so the diagnosis does not branch. */
+static _Thread_local bool g_dtt_diagnosing;
+
+static Atom *dtt_given_type(const Atom *type_var) {
+    if (!type_var || type_var->kind != ATOM_VAR) return NULL;
+    for (uint32_t i = g_dtt_given_len; i-- > 0u;)
+        if (var_id_eq(g_dtt_given[i].type_var->var_id, type_var->var_id))
+            return g_dtt_given[i].type;
+    return NULL;
+}
+
 /* ── Terms ─────────────────────────────────────────────────────────────── */
 
-/* The typings of a term in which a variable has its variable type. While
- * the interpreter checks values, a variable has no type. */
+/* The typings of a term in which a variable has its variable type, or the
+ * type given to it. While the interpreter checks values, a variable has no
+ * type. */
 static void dtt_iter_term_types(Dtt *d, Atom *part, DttTypings *out) {
     if (part->kind == ATOM_VAR && !g_dtt_values) {
         Atom *type = dtt_variable_type(d->arena, part);
-        if (type) dtt_typings_push(out, type, DTT_VALUE, NULL, NULL);
+        Atom *given = dtt_given_type(type);
+        if (type) dtt_typings_push(out, given ? given : type, DTT_VALUE, NULL, NULL);
         return;
     }
     dtt_atom_types(d, part, out, false);
@@ -1687,6 +1717,148 @@ static void dtt_pattern_types(Dtt *d, Atom *pattern, DttTypings *out) {
     g_dtt_patterns = true;
     dtt_term_types(d, pattern, out);
     g_dtt_patterns = patterns;
+}
+
+/* The types of `body` while its variables have the `given` types. */
+static void dtt_body_types_given(Dtt *d, Atom *body, const DttGiven *given,
+                                 uint32_t count, DttTypings *out) {
+    uint32_t base = g_dtt_given_len;
+    if (g_dtt_given_len + count > g_dtt_given_cap) {
+        uint32_t cap = g_dtt_given_cap ? g_dtt_given_cap : 16u;
+        while (cap < g_dtt_given_len + count) cap *= 2u;
+        DttGiven *items = cetta_realloc(g_dtt_given, sizeof(DttGiven) * cap);
+        if (!items) return;
+        g_dtt_given = items;
+        g_dtt_given_cap = cap;
+    }
+    memcpy(g_dtt_given + g_dtt_given_len, given, sizeof(DttGiven) * count);
+    g_dtt_given_len += count;
+    bool typing = g_dtt_typing_given;
+    g_dtt_typing_given = true;
+    dtt_term_types(d, body, out);
+    g_dtt_typing_given = typing;
+    g_dtt_given_len = base;
+}
+
+/* The types of a body with given types, typed once for each distinct given
+ * set within one equation or let. */
+typedef struct {
+    DttGiven *given;
+    uint32_t count;
+    DttTypings types;
+} DttGivenEntry;
+
+typedef struct {
+    DttGivenEntry **items;
+    uint32_t len, cap;
+} DttGivenCache;
+
+static const DttTypings *dtt_body_types_given_once(Dtt *d, Atom *body,
+                                                   const DttGiven *given,
+                                                   uint32_t count,
+                                                   DttGivenCache *cache) {
+    for (uint32_t e = 0u; e < cache->len; e++) {
+        DttGivenEntry *entry = cache->items[e];
+        bool same = entry->count == count;
+        for (uint32_t i = 0u; i < count && same; i++)
+            same = var_id_eq(entry->given[i].type_var->var_id,
+                             given[i].type_var->var_id) &&
+                atom_eq(entry->given[i].type, given[i].type);
+        if (same) return &entry->types;
+    }
+    if (cache->len == cache->cap) {
+        uint32_t cap = cache->cap ? cache->cap * 2u : 4u;
+        DttGivenEntry **items = cetta_realloc(cache->items, sizeof(*items) * cap);
+        if (!items) return NULL;
+        cache->items = items;
+        cache->cap = cap;
+    }
+    DttGivenEntry *entry = cetta_malloc(sizeof(*entry));
+    if (!entry) return NULL;
+    *entry = (DttGivenEntry){0};
+    entry->given = cetta_malloc(sizeof(DttGiven) * count);
+    if (!entry->given) { free(entry); return NULL; }
+    memcpy(entry->given, given, sizeof(DttGiven) * count);
+    entry->count = count;
+    cache->items[cache->len++] = entry;
+    dtt_body_types_given(d, body, given, count, &entry->types);
+    return &entry->types;
+}
+
+static void dtt_given_cache_free(DttGivenCache *cache) {
+    for (uint32_t e = 0u; e < cache->len; e++) {
+        dtt_typings_free(&cache->items[e]->types);
+        free(cache->items[e]->given);
+        free(cache->items[e]);
+    }
+    free(cache->items);
+    *cache = (DttGivenCache){0};
+}
+
+/* The types of `body` on its own, to show why a body refuted with given
+ * types has none with them. */
+static void dtt_body_types_diagnosed(Dtt *d, Atom *body, DttTypings *out) {
+    bool diagnosing = g_dtt_diagnosing;
+    g_dtt_diagnosing = true;
+    dtt_term_types(d, body, out);
+    g_dtt_diagnosing = diagnosing;
+}
+
+static bool dtt_any_valid(const DttTypings *typings) {
+    for (uint32_t i = 0u; typings && i < typings->len; i++)
+        if (dtt_valid(&typings->items[i])) return true;
+    return false;
+}
+
+/* A body's typings, computed once when first asked: on its own (isolated)
+ * or diagnosed. */
+typedef struct {
+    Atom *body;
+    bool isolated_done, diagnosed_done;
+    DttTypings isolated, diagnosed;
+} DttLazyBody;
+
+static const DttTypings *dtt_lazy_isolated(Dtt *d, DttLazyBody *lazy) {
+    if (!lazy->isolated_done) {
+        lazy->isolated_done = true;
+        dtt_term_types(d, lazy->body, &lazy->isolated);
+    }
+    return &lazy->isolated;
+}
+
+static const DttTypings *dtt_lazy_diagnosed(Dtt *d, DttLazyBody *lazy) {
+    if (!lazy->diagnosed_done) {
+        lazy->diagnosed_done = true;
+        dtt_body_types_diagnosed(d, lazy->body, &lazy->diagnosed);
+    }
+    return &lazy->diagnosed;
+}
+
+static void dtt_lazy_free(DttLazyBody *lazy) {
+    dtt_typings_free(&lazy->isolated);
+    dtt_typings_free(&lazy->diagnosed);
+}
+
+/* Whether an arrow of the pattern's head for its number of arguments writes
+ * the result as Atom, so that a call returns the body as written. The arrows
+ * are the head's types as a call finds them: declared, inherited from a
+ * supertype, or computed. */
+static bool dtt_result_written_as_atom(Dtt *d, Atom *pattern) {
+    if (!pattern || pattern->kind != ATOM_EXPR || pattern->expr.len == 0u)
+        return false;
+    DttTypings types = {0};
+    dtt_iter_term_types(d, pattern->expr.elems[0], &types);
+    bool written = false;
+    for (uint32_t i = 0u; i < types.len && !written; i++) {
+        DttTyping *typing = &types.items[i];
+        if (!dtt_valid(typing)) continue;
+        dtt_head_type(d, typing);
+        written = dtt_valid(typing) && dtt_is_func(typing->type) &&
+            typing->type->expr.len == pattern->expr.len + 1u &&
+            dtt_is_atom_type(typing->type->expr.elems[typing->type->expr.len - 1u]);
+    }
+    dtt_typings_free(&types);
+    return written;
 }
 
 /* A head's type, as a function type when it converts to one. Only a
@@ -2062,10 +2234,14 @@ static void dtt_application_types(Dtt *d, Atom *atom, DttTypings *op_funcs,
             self_applied = dtt_atoms_has_var(&vars, op);
             dtt_atoms_free(&vars);
         }
+        /* A head with a given type is applied by that type alone. */
+        Atom *given = dtt_given_type(dtt_variable_type(a, op));
+        bool unknown_head = !given || given->kind == ATOM_VAR ||
+            dtt_is_undefined(given) || dtt_is_atom_type(given);
         if (self_applied) {
             dtt_typings_push(out, atom_undefined_type(a), DTT_APPLICATION, NULL,
                              NULL);
-        } else {
+        } else if (unknown_head) {
             uint32_t nargs = len - 1u;
             Atom **arrow = arena_alloc(a, sizeof(Atom *) * (nargs + 2u));
             arrow[0] = atom_symbol_id(a, g_builtin_syms.arrow);
@@ -2180,6 +2356,18 @@ static bool dtt_expression_supertypes(Dtt *d, DttTypings *out, uint32_t start,
 
 /* Rust's ExpressionTypes: tuple typings, then declared types and their
  * supertypes, then the supertypes of the tuples, then applications. */
+/* The expressions typed by their own rules rather than as applications of
+ * their heads' types; the two must agree. */
+static bool dtt_is_special_form(Atom *atom) {
+    if (!atom || atom->kind != ATOM_EXPR || atom->expr.len == 0u) return false;
+    Atom *op = atom->expr.elems[0];
+    CettaExprLen len = atom->expr.len;
+    return (len == 3u && atom_is_symbol_id(op, g_builtin_syms.equals)) ||
+        (len == 4u && atom_is_symbol_id(op, g_builtin_syms.let)) ||
+        (len == 3u && atom_is_symbol_id(op, g_builtin_syms.let_star) &&
+         atom->expr.elems[1]->kind == ATOM_EXPR);
+}
+
 static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
                                  bool undefined_if_empty) {
     Arena *a = d->arena;
@@ -2195,8 +2383,13 @@ static void dtt_expression_types(Dtt *d, Atom *atom, DttTypings *out,
         dtt_typings_push_context(dtt_is_func(t->type) ? &op_funcs : &op_values,
                                  t->type, t->kind, t->error, &t->vars, t->tuple_heads);
     }
+    /* `=`, `let` and `let*` are typed by their own rules, which type their
+     * parts themselves: their arguments' ordinary types are looked up only
+     * if a tuple reading needs them. */
+    bool special = dtt_is_special_form(atom);
     for (CettaExprIndex i = 1u; i < len; i++)
-        dtt_iter_term_types(d, atom->expr.elems[i], &parts[i]);
+        if (!special || op_values.len)
+            dtt_iter_term_types(d, atom->expr.elems[i], &parts[i]);
     /* Each source yields its values, then the errors of an enumeration the
      * bound stopped. The product asks a source for its values lazily, one
      * at a time and in order, so it reaches such an error when it asks for
@@ -2429,36 +2622,40 @@ static bool dtt_conflicting_variable_type(Dtt *d, const DttAtoms *type_vars,
     return false;
 }
 
+/* The errors among `typings`, appended to `out`. */
+static void dtt_push_errors(DttTypings *out, const DttTypings *typings) {
+    for (uint32_t i = 0u; typings && i < typings->len; i++)
+        if (!dtt_valid(&typings->items[i]))
+            dtt_typings_push(out, typings->items[i].type, DTT_ERROR,
+                             typings->items[i].error, NULL);
+}
+
 /* An equation (= pattern body) is typed, with the result type of ='s
  * declaration, when the body has the pattern's type. The pattern's
  * variables and the type variables of the pattern's typing are held fixed
- * while the body is checked: the body must work for every value of them. */
+ * while the body is checked: the body must work for every value of them. The
+ * body is checked with the types the pattern gives its variables; typed on
+ * its own only where that is needed, when the pattern gives its variables no
+ * types, or to show why it has no type with the types the pattern gives. */
 static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
                                const DttTypings *equality, DttTypings *out) {
     Arena *a = d->arena;
-    DttTypings pattern_types = {0}, body_types = {0};
+    DttTypings pattern_types = {0};
     dtt_pattern_types(d, pattern, &pattern_types);
-    dtt_term_types(d, body, &body_types);
-    bool pattern_valid = false, body_valid = false;
-    for (uint32_t i = 0u; i < pattern_types.len; i++)
-        pattern_valid |= dtt_valid(&pattern_types.items[i]);
-    for (uint32_t i = 0u; i < body_types.len; i++)
-        body_valid |= dtt_valid(&body_types.items[i]);
-    if (!pattern_valid || !body_valid) {
-        for (uint32_t i = 0u; i < pattern_types.len; i++)
-            if (!dtt_valid(&pattern_types.items[i]))
-                dtt_typings_push(out, pattern_types.items[i].type, DTT_ERROR,
-                                 pattern_types.items[i].error, NULL);
-        for (uint32_t i = 0u; i < body_types.len; i++)
-            if (!dtt_valid(&body_types.items[i]))
-                dtt_typings_push(out, body_types.items[i].type, DTT_ERROR,
-                                 body_types.items[i].error, NULL);
+    DttLazyBody lazy = {.body = body};
+    DttGivenCache given_cache = {0};
+    DttAtoms pattern_vars = {0}, body_vars = {0};
+    DttAtoms body_type_vars = {0}, pattern_type_vars = {0};
+    if (!dtt_any_valid(&pattern_types)) {
+        dtt_push_errors(out, &pattern_types);
+        dtt_push_errors(out, dtt_lazy_isolated(d, &lazy));
         goto done;
     }
-    DttAtoms pattern_vars = {0}, body_vars = {0};
+    bool nested = g_dtt_typing_given, diagnosing = g_dtt_diagnosing;
+    bool body_checked = false;
+    int holds_result = -1;
     dtt_collect_vars(pattern, &pattern_vars);
     dtt_collect_vars(body, &body_vars);
-    DttAtoms body_type_vars = {0}, pattern_type_vars = {0};
     for (uint32_t i = 0u; i < body_vars.len; i++)
         dtt_atoms_push(&body_type_vars, dtt_variable_type(a, body_vars.items[i]));
     for (uint32_t i = 0u; i < pattern_vars.len; i++)
@@ -2467,8 +2664,7 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
     /* A pattern typed only as data says how data rewrites; with variables in
      * it, it is not checked. */
     bool data_pattern = pattern_vars.len != 0u;
-    bool refused = false;
-    for (uint32_t p = 0u; p < pattern_types.len && !refused; p++) {
+    for (uint32_t p = 0u; p < pattern_types.len; p++) {
         DttTyping *pattern_type = &pattern_types.items[p];
         if (!dtt_valid(pattern_type) ||
             (data_pattern && pattern_type->kind != DTT_APPLICATION))
@@ -2499,15 +2695,58 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
             dtt_held_free(&held);
             dtt_atoms_free(&unknowns);
             dtt_values_free(&variable_types);
-            dtt_typings_free(&mismatches);
             continue;
         }
-        /* A meta-typed result asks for the body's kind. */
+        body_checked = true;
+        /* A meta-typed result asks for the body's kind, as a meta-typed
+         * parameter asks for its argument's. The body still runs, so it is
+         * typed as any other body is, unless the declaration writes the
+         * result as Atom: the call then returns the body as written, which
+         * is typed on its own, as data. */
         if (dtt_is_meta_type(pattern_type->type) &&
             dtt_check_meta_type(a, body, pattern_type->type))
             checked = true;
-        for (uint32_t q = 0u; q < body_types.len && !checked; q++) {
-            DttTyping *body_type = &body_types.items[q];
+        if (checked && dtt_is_atom_type(pattern_type->type) && holds_result < 0)
+            holds_result = dtt_result_written_as_atom(d, pattern) ? 1 : 0;
+        bool held_body = checked && dtt_is_atom_type(pattern_type->type) &&
+            holds_result == 1;
+        /* Only the variables the body uses are given types. */
+        DttGiven *given = arena_alloc(a, sizeof(DttGiven) * (variable_types.len + 1u));
+        uint32_t given_count = 0u;
+        for (uint32_t i = 0u; given && !diagnosing && !held_body &&
+                 i < variable_types.len; i++)
+            if (dtt_atoms_has_var(&body_type_vars, variable_types.vars[i]))
+                given[given_count++] = (DttGiven){
+                    .type_var = variable_types.vars[i],
+                    .type = dtt_hold(a, &held, variable_types.values[i])};
+        const DttTypings *given_types = given_count
+            ? dtt_body_types_given_once(d, body, given, given_count, &given_cache)
+            : NULL;
+        bool refuted = given_types && !dtt_any_valid(given_types);
+        DttTypings no_types = {0};
+        const DttTypings *here;
+        if (given_types && !refuted) {
+            here = given_types;
+        } else if (given_types && nested) {
+            /* Refuted inside another body's given typing: its errors show
+             * why, and the outermost refuted body diagnoses. */
+            here = &no_types;
+        } else {
+            const DttTypings *isolated = refuted ? dtt_lazy_diagnosed(d, &lazy)
+                                                 : dtt_lazy_isolated(d, &lazy);
+            if (!dtt_any_valid(isolated)) {
+                dtt_push_errors(out, &pattern_types);
+                dtt_push_errors(out, isolated);
+                bindings_free(&fixed);
+                dtt_held_free(&held);
+                dtt_atoms_free(&unknowns);
+                dtt_values_free(&variable_types);
+                goto done;
+            }
+            here = isolated;
+        }
+        for (uint32_t q = 0u; q < here->len && !checked; q++) {
+            DttTyping *body_type = &here->items[q];
             if (!dtt_valid(body_type)) continue;
             DttValues body_variable_types = {0};
             dtt_side_variable_types(a, &body_vars, body_type, &body_variable_types);
@@ -2519,20 +2758,24 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
             Atom *actual = dtt_hold(a, &held, body_type->type);
             Bindings context;
             bool merged = dtt_merge(d, &fixed, &body_context, &context);
-            bool tuple_conflict = false;
+            bool tuple_conflict = false, fits = false;
             if (merged) {
                 Bindings m;
                 if (dtt_match_types_conv(d, actual, expected, &context, &m)) {
-                    checked = dtt_check_tuple_heads(d, body_type->tuple_heads, &m, &held);
-                    tuple_conflict = !checked;
+                    fits = dtt_check_tuple_heads(d, body_type->tuple_heads, &m, &held);
+                    tuple_conflict = !fits;
                     bindings_free(&m);
                 }
                 bindings_free(&context);
             }
-            if (tuple_conflict) {
+            if (fits) {
+                /* A refuted body fits only on its own: its errors with the
+                 * given types show why it does not. */
+                if (!refuted) checked = true;
+            } else if (tuple_conflict) {
                 dtt_typings_push(&mismatches, atom_undefined_type(a), DTT_ERROR,
                                  dtt_tuple_type_error(a, atom), NULL);
-            } else if (!checked) {
+            } else {
                 /* Show a variable the body uses at another type than the
                  * pattern gives it, or else the two sides' types as their
                  * join resolves them, so a call's result type shows as the
@@ -2571,27 +2814,42 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
                         bindings_free(&joined);
                 }
                 dtt_typings_push(&mismatches, atom_undefined_type(a), DTT_ERROR,
-                                 dtt_bad_arg_type(a, atom, 2, shown_expected, shown),
+                                 dtt_release(a, &held,
+                                     dtt_bad_arg_type(a, atom, 2, shown_expected, shown)),
                                  NULL);
             }
             bindings_free(&body_context);
             dtt_values_free(&body_variable_types);
         }
+        if (refuted && mismatches.len == 0u)
+            for (uint32_t i = 0u; i < given_types->len; i++)
+                if (!dtt_valid(&given_types->items[i]))
+                    dtt_typings_push(&mismatches, atom_undefined_type(a), DTT_ERROR,
+                                     dtt_release(a, &held, given_types->items[i].error),
+                                     NULL);
         bindings_free(&fixed);
         dtt_held_free(&held);
         dtt_atoms_free(&unknowns);
         dtt_values_free(&variable_types);
         /* The equation is visible through every callable declaration of its
          * head: one successful overload cannot justify a failing one. */
-        if (!checked) {
+        if (!checked || refuted) {
             for (uint32_t i = 0u; i < mismatches.len; i++)
-                dtt_typings_push(out, mismatches.items[i].type, DTT_ERROR,
+                dtt_typings_push(out, atom_undefined_type(a), DTT_ERROR,
                                  mismatches.items[i].error, NULL);
-            refused = true;
+            dtt_typings_free(&mismatches);
+            goto done;
         }
         dtt_typings_free(&mismatches);
     }
-    if (!refused) {
+    /* A body which no declaration of its head checks, such as one that
+     * rewrites data, is typed on its own: its errors still show. */
+    if (!body_checked && !dtt_any_valid(dtt_lazy_isolated(d, &lazy))) {
+        dtt_push_errors(out, &pattern_types);
+        dtt_push_errors(out, dtt_lazy_isolated(d, &lazy));
+        goto done;
+    }
+    {
         uint32_t results = 0u;
         for (uint32_t i = 0u; i < equality->len; i++) {
             Atom *type = equality->items[i].type;
@@ -2604,53 +2862,62 @@ static void dtt_equation_types(Dtt *d, Atom *atom, Atom *pattern, Atom *body,
             dtt_typings_push(out, atom_undefined_type(a), DTT_APPLICATION, NULL,
                              NULL);
     }
+done:
     dtt_atoms_free(&pattern_vars);
     dtt_atoms_free(&body_vars);
     dtt_atoms_free(&body_type_vars);
     dtt_atoms_free(&pattern_type_vars);
-done:
+    dtt_given_cache_free(&given_cache);
+    dtt_lazy_free(&lazy);
     dtt_typings_free(&pattern_types);
-    dtt_typings_free(&body_types);
 }
 
 /* (let pattern value body) is the application of a function
  * (-> (: $x A) T) to the value: the pattern has the value's type A, and the
  * let has the body's type T. A variable pattern stands for the value in T;
  * the variables of another pattern stand for parts of the value's result,
- * and are unknown in T. */
+ * and are unknown in T. The body is checked with the ground types the value
+ * gives the pattern's variables; typed on its own only where the value
+ * gives them none, or to show an error. */
 static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                           Atom *body, DttTypings *out) {
     Arena *a = d->arena;
     DttAtoms typed = {0};
     dtt_typed_vars(a, atom, &typed);
+    DttAtoms pattern_vars = {0};
+    dtt_collect_vars(pattern, &pattern_vars);
     DttValues pattern_values = {0};
     if (pattern->kind == ATOM_VAR) {
         dtt_values_push(&pattern_values, pattern, value);
     } else {
-        DttAtoms vars = {0};
-        dtt_collect_vars(pattern, &vars);
-        for (uint32_t i = 0u; i < vars.len; i++)
-            dtt_values_push(&pattern_values, vars.items[i], atom_undefined_type(a));
-        dtt_atoms_free(&vars);
+        for (uint32_t i = 0u; i < pattern_vars.len; i++)
+            dtt_values_push(&pattern_values, pattern_vars.items[i],
+                            atom_undefined_type(a));
     }
     DttAtoms pattern_type_vars = {0};
-    {
-        DttAtoms vars = {0};
-        dtt_collect_vars(pattern, &vars);
-        for (uint32_t i = 0u; i < vars.len; i++)
-            dtt_atoms_push(&pattern_type_vars, dtt_variable_type(a, vars.items[i]));
-        dtt_atoms_free(&vars);
-    }
+    for (uint32_t i = 0u; i < pattern_vars.len; i++)
+        dtt_atoms_push(&pattern_type_vars, dtt_variable_type(a, pattern_vars.items[i]));
     /* The pattern's parts are unknown when the value's type is a meta-type. */
     DttValues unknown_parts = {0};
     if (pattern->kind != ATOM_VAR)
         for (uint32_t i = 0u; i < pattern_type_vars.len; i++)
             dtt_values_push(&unknown_parts, pattern_type_vars.items[i],
                             atom_undefined_type(a));
-    DttTypings value_types = {0}, pattern_types = {0}, body_types = {0};
+    DttAtoms body_type_vars = {0};
+    {
+        DttAtoms body_vars = {0};
+        dtt_collect_vars(body, &body_vars);
+        for (uint32_t i = 0u; i < body_vars.len; i++)
+            dtt_atoms_push(&body_type_vars, dtt_variable_type(a, body_vars.items[i]));
+        dtt_atoms_free(&body_vars);
+    }
+    DttTypings value_types = {0}, pattern_types = {0}, given_errors = {0};
     dtt_term_types(d, value, &value_types);
     dtt_pattern_types(d, pattern, &pattern_types);
-    dtt_term_types(d, body, &body_types);
+    DttLazyBody lazy = {.body = body};
+    DttGivenCache given_cache = {0};
+    bool nested = g_dtt_typing_given, diagnosing = g_dtt_diagnosing;
+    DttGiven *given = arena_alloc(a, sizeof(DttGiven) * (pattern_vars.len + 1u));
     uint32_t start = out->len;
     int64_t mismatch_index = 0;
     Atom *mismatch_expected = NULL, *mismatch_actual = NULL;
@@ -2694,8 +2961,33 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                 }
                 continue;
             }
-            for (uint32_t q = 0u; q < body_types.len; q++) {
-                DttTyping *body_type = &body_types.items[q];
+            /* Only the variables the body uses are given types: the ground
+             * types the value gives them. A type with variables leaves them
+             * to be unified with the body's uses, which share them. */
+            uint32_t given_count = 0u;
+            for (uint32_t i = 0u; given && !diagnosing && i < pattern_type_vars.len; i++) {
+                Atom *type_var = pattern_type_vars.items[i];
+                if (!type_var || !dtt_atoms_has_var(&body_type_vars, type_var)) continue;
+                Atom *type = dtt_apply(a, &bound, type_var);
+                if (type && !atom_has_vars(type))
+                    given[given_count++] = (DttGiven){.type_var = type_var, .type = type};
+            }
+            const DttTypings *given_types = given_count
+                ? dtt_body_types_given_once(d, body, given, given_count, &given_cache)
+                : NULL;
+            bool refuted = given_types && !dtt_any_valid(given_types);
+            if (refuted)
+                dtt_push_errors(&given_errors, given_types);
+            DttTypings no_types = {0};
+            const DttTypings *here =
+                given_types && !refuted ? given_types
+                /* Refuted inside another body's given typing: its errors
+                 * show why, and the outermost refuted body diagnoses. */
+                : given_types && nested ? &no_types
+                : given_types ? dtt_lazy_diagnosed(d, &lazy)
+                : dtt_lazy_isolated(d, &lazy);
+            for (uint32_t q = 0u; q < here->len; q++) {
+                const DttTyping *body_type = &here->items[q];
                 if (!dtt_valid(body_type)) continue;
                 Bindings merged;
                 bool joined_body = dtt_merge(d, &bound, &body_type->vars, &merged);
@@ -2703,7 +2995,15 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                     bindings_free(&merged);
                     joined_body = false;
                 }
+                Atom *heads = joined_body
+                    ? dtt_join_tuple_heads(a, bound_heads, body_type->tuple_heads) : NULL;
+                if (joined_body && !dtt_check_tuple_heads(d, heads, &merged, NULL)) {
+                    bindings_free(&merged);
+                    joined_body = false;
+                    tuple_conflict = true;
+                }
                 if (!joined_body) {
+                    /* Report a pattern variable the body uses at another type. */
                     if (!mismatch_index) {
                         Atom *from_value = NULL, *in_body = NULL;
                         if (dtt_conflicting_variable_type(
@@ -2713,12 +3013,11 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
                             mismatch_expected = from_value;
                             mismatch_actual = in_body;
                         }
+                        tuple_conflict |= bound_heads || body_type->tuple_heads;
                     }
                     continue;
                 }
-                Atom *heads = dtt_join_tuple_heads(a, bound_heads, body_type->tuple_heads);
-                if (!dtt_check_tuple_heads(d, heads, &merged, NULL)) {
-                    tuple_conflict = true;
+                if (refuted) {
                     bindings_free(&merged);
                     continue;
                 }
@@ -2749,33 +3048,42 @@ static void dtt_let_types(Dtt *d, Atom *atom, Atom *pattern, Atom *value,
         }
     }
     if (out->len == start) {
-        bool errors = false;
-        DttTypings *lists[] = {&value_types, &pattern_types, &body_types};
-        for (int l = 0; l < 3; l++)
-            for (uint32_t i = 0u; i < lists[l]->len; i++)
-                errors |= !dtt_valid(&lists[l]->items[i]);
-        if (mismatch_index && !errors) {
+        /* The body's errors: as typed on its own, or diagnosed; none when
+         * refuted inside another body's given typing, whose errors show. */
+        DttTypings none = {0};
+        const DttTypings *body_errors =
+            lazy.diagnosed_done ? &lazy.diagnosed
+            : lazy.isolated_done ? &lazy.isolated
+            : nested && given_errors.len ? &none
+            : dtt_lazy_isolated(d, &lazy);
+        DttTypings errors = {0};
+        dtt_push_errors(&errors, &value_types);
+        dtt_push_errors(&errors, &pattern_types);
+        dtt_push_errors(&errors, body_errors);
+        const DttTypings *shown = errors.len || mismatch_index ? &errors : &given_errors;
+        if (mismatch_index && !shown->len) {
             dtt_typings_push(out, atom_undefined_type(a), DTT_ERROR,
                              dtt_bad_arg_type(a, atom, mismatch_index,
                                               mismatch_expected, mismatch_actual),
                              NULL);
-        } else if (!errors && tuple_conflict) {
+        } else if (!mismatch_index && !shown->len && tuple_conflict) {
             dtt_typings_push(out, atom_undefined_type(a), DTT_ERROR,
                              dtt_tuple_type_error(a, atom), NULL);
         } else {
-            for (int l = 0; l < 3; l++)
-                for (uint32_t i = 0u; i < lists[l]->len; i++)
-                    if (!dtt_valid(&lists[l]->items[i]))
-                        dtt_typings_push(out, lists[l]->items[i].type, DTT_ERROR,
-                                         lists[l]->items[i].error, NULL);
+            dtt_push_errors(out, shown);
         }
+        dtt_typings_free(&errors);
     }
     dtt_typings_free(&value_types);
     dtt_typings_free(&pattern_types);
-    dtt_typings_free(&body_types);
+    dtt_typings_free(&given_errors);
+    dtt_given_cache_free(&given_cache);
+    dtt_lazy_free(&lazy);
     dtt_values_free(&pattern_values);
     dtt_values_free(&unknown_parts);
     dtt_atoms_free(&pattern_type_vars);
+    dtt_atoms_free(&pattern_vars);
+    dtt_atoms_free(&body_type_vars);
     dtt_atoms_free(&typed);
 }
 
