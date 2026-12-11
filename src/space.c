@@ -14,6 +14,7 @@
 #include "stats.h"
 #include "allocator_info.h"
 #include "eval.h"
+#include "he_type_policy.h"
 #pragma weak eval_mark_interrupted
 #include "state_cell.h"
 #pragma weak state_cell_snapshot_acquire
@@ -20928,16 +20929,37 @@ typedef struct {
 
 /* Whether a type is a call which may compute: of a built-in operation, or of
  * a function with an equation which may apply to it. */
+/* HE's tables, where the binary links them. */
+bool he_grounded_operation(SymbolId symbol) __attribute__((weak));
+uint32_t he_grounded_symbol_types(SymbolId symbol, HeGroundedTier tier,
+                                  Atom *const **types) __attribute__((weak));
+
+/* HE's minimal instructions, which an expression may run. */
+static bool he_minimal_instruction_name(Atom *head) {
+    static const char *const instructions[] = {
+        "eval", "evalc", "chain", "unify", "cons-atom", "decons-atom",
+        "function", "return", "collapse-bind", "superpose-bind", "metta",
+        "context-space",
+    };
+    for (size_t i = 0u; i < sizeof instructions / sizeof instructions[0]; i++)
+        if (atom_is_symbol_named(head, instructions[i])) return true;
+    return false;
+}
+
 static bool he_may_compute(Space *s, Arena *a, Atom *type) {
     if (!type || type->kind != ATOM_EXPR || type->expr.len == 0u)
         return false;
     Atom *head = type->expr.elems[0];
+    /* A grounded operation or a function of HE's library, or one of HE's
+     * minimal instructions. A symbol which another dialect builds in, such
+     * as List, is HE data unless the space gives it equations. */
     if (head->kind == ATOM_SYMBOL && !atom_is_symbol_named(head, "->") &&
         !atom_is_symbol_named(head, ":") && !atom_is_symbol_named(head, ":<")) {
         SymbolId id = atom_symbol_current_id(head);
-        uint32_t flags = symbol_flags(g_symbols, id);
-        if (is_grounded_op(id) || ((flags & CETTA_SYMBOL_FLAG_BUILTIN) &&
-                                   !(flags & CETTA_SYMBOL_FLAG_BUILTIN_CONSTRUCTOR)))
+        if ((he_grounded_operation && he_grounded_operation(id)) ||
+            he_minimal_instruction_name(head) ||
+            (he_grounded_symbol_types &&
+             he_grounded_symbol_types(id, HE_GROUNDED_TIER_EXTENDED_PROFILE, NULL)))
             return true;
     }
     /* A part of the call can reduce before an equation matches it: (F (+ 1 1)
