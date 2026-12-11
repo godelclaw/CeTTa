@@ -2770,7 +2770,8 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                 frame->selected = true;
                 /* The head is evaluated at its function type with the
                  * unknowns the check made open, as its result is. */
-                if (g_he_dtt_opened_signature && !curried_rank)
+                if (g_he_dtt_opened_signature && !curried_rank &&
+                    frame->work.len == 1u)
                     fresh = g_he_dtt_opened_signature;
                 g_he_dtt_opened_signature = NULL;
                 frame->live[0] = fresh;

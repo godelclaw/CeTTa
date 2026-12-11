@@ -32888,7 +32888,9 @@ static bool he_type_eval_accepted(void *context, Atom *codomain,
                         : NULL;
         ok = ok && open && space_he_dtt_open_bindings(application->arena, &env,
                                                       application->since, &opened);
-        if (ok)
+        /* HE takes the first applicable typing (first_applicable), so a
+         * check opens one function type, for the call's only path. */
+        if (ok && !application->accepted->len)
             g_he_dtt_opened_signature = space_he_dtt_open_unknowns(
                 application->arena, application->type, application->since, &opened);
         space_he_dtt_opened_free(&opened);
