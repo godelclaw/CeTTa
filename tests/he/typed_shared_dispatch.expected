@@ -1,6 +1,6 @@
 [(0 1 4 9)]
 [(1 4)]
-[((Error (* "a" "a") (BadArgType 1 Number String)) (Error (* "b" "b") (BadArgType 1 Number String)))]
+[((Error "a" (BadType Number String)) (Error "b" (BadType Number String)))]
 [((Error (sq "a") (BadArgType 1 Number String)))]
 [(9)]
 [(16)]

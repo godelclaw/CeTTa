@@ -2538,8 +2538,14 @@ static HeExpectedCast he_cast_body(HeCastAnalysis *analysis, const Atom *body,
     if (declared < 0)
         return HE_CAST_DECLINE;
     if (declared > 0) {
-        if (atom_is_symbol_id(range, g_builtin_syms.undefined_type) ||
-            atom_is_symbol_id(range, g_builtin_syms.atom))
+        /* A %Undefined% range says nothing about the answer, which HE-fixed
+         * #1154 checks at E; Rust HE main, which he-compat keeps, leaves it
+         * unchecked. */
+        if (atom_is_symbol_id(range, g_builtin_syms.undefined_type))
+            return active_profile_uses_rust_he_compat_semantics() &&
+                    !eval_he_dtt_active()
+                ? HE_CAST_NONE : HE_CAST_AT_EXPECTED;
+        if (atom_is_symbol_id(range, g_builtin_syms.atom))
             return HE_CAST_NONE;
         /* HE matches an Expression range with E before it reads the range
          * as %Undefined%: only at E = Expression is the answer left as it

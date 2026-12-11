@@ -36083,19 +36083,24 @@ test-he-equality-classes: $(BIN) tests/he/equality_classes.metta \
 # arguments where HE's evaluation of them at their formals is the machine's
 # own, and the host runs the call over those values on the prepared machine
 # or at the canonical dispatch step, never checking the values again.  Equal
-# to hyperon-experimental as bags, in every HE profile and on every route.
+# as bags to HE-fixed in he, extended and he-dtt, where a %Undefined% result
+# meets its formal (#1154), and to Rust HE main in he-compat, on every route.
 .PHONY: test-he-typed-shared-dispatch
 SUITE_CORRECTNESS_GATES += test-he-typed-shared-dispatch
 test-he-typed-shared-dispatch: $(BIN) tests/he/typed_shared_dispatch.metta \
-		tests/he/typed_shared_dispatch.expected
+		tests/he/typed_shared_dispatch.expected \
+		tests/he/typed_shared_dispatch.compat.expected
 	@set -eu -o pipefail; \
 	for lane in $(HE_PROFILE_LANES); do \
+	expected=tests/he/typed_shared_dispatch.expected; \
+	case "$$lane" in *he-compat*) \
+		expected=tests/he/typed_shared_dispatch.compat.expected;; esac; \
 	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1" \
 			"CETTA_HE_CANONICAL_EXECUTION=0" "CETTA_HE_SHARED_EXECUTION=0" \
 			"CETTA_HE_COMPLETED_DELIVERY=0" "CETTA_GC=1 CETTA_GC_BUDGET_MB=1"; do \
 		python3 tests/support/compare_answers.py --lang he \
 			--program tests/he/typed_shared_dispatch.metta \
-			--expected tests/he/typed_shared_dispatch.expected \
+			--expected $$expected \
 			--actual <(env $$route $(CETTA_BIN_INVOKE) --lang $$lane \
 				tests/he/typed_shared_dispatch.metta); \
 	done; \
@@ -36387,17 +36392,23 @@ test-he-typed-calls-prepared: $(BIN) tests/he/typed_calls_prepared.metta \
 		tests/he/typed_constructor_values.metta \
 		tests/he/typed_constructor_values.expected \
 		tests/he/typed_open_structural.metta \
-		tests/he/typed_open_structural.expected
+		tests/he/typed_open_structural.expected \
+		tests/he/typed_calls_prepared.compat.expected \
+		tests/he/expected_type_casts.compat.expected
 	@set -eu -o pipefail; \
 	for program in typed_calls_prepared typed_calls_authored_classifier \
 		typed_parameter_range expected_type_casts typed_constructor_builds \
 		typed_structural_heads typed_constructor_values \
 		typed_open_structural; do \
 	for lane in he "he --profile he-compat" "he --profile extended"; do \
+	expected=tests/he/$$program.expected; \
+	case "$$lane" in *he-compat*) \
+		[ ! -f tests/he/$$program.compat.expected ] || \
+		expected=tests/he/$$program.compat.expected;; esac; \
 	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1"; do \
 		env $$route $(CETTA_BIN_INVOKE) --lang $$lane \
 			tests/he/$$program.metta \
-			| diff -u tests/he/$$program.expected -; \
+			| diff -u $$expected -; \
 	done; \
 	done; \
 	done; \
