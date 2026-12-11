@@ -2720,6 +2720,11 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             applicability_types_free(&contracts);
             if (ok) {
                 frame->selected = true;
+                /* The head is evaluated at its function type with the
+                 * unknowns the check made open, as its result is. */
+                if (g_he_dtt_opened_signature && !curried_rank)
+                    fresh = g_he_dtt_opened_signature;
+                g_he_dtt_opened_signature = NULL;
                 frame->live[0] = fresh;
                 /* The head is evaluated at its declared type, which its
                  * curried reading only restructures.  (live[2] names the

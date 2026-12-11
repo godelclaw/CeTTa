@@ -32525,6 +32525,10 @@ typedef struct {
  * of unknowns made before it did (HeCanonicalFrame.dtt_since). */
 static _Thread_local uint64_t g_he_dtt_call_since;
 static _Thread_local bool g_he_dtt_call_since_set;
+/* he-dtt: the function type of the last accepted typing with its unknowns
+ * opened as its result and bindings are, which the caller evaluates the
+ * head at; NULL when the check opened none. Read at once after the check. */
+static _Thread_local Atom *g_he_dtt_opened_signature;
 
 /* he-dtt: what a dependent position's binder names (space_he_dtt.inc). */
 static Atom *he_type_eval_receive(void *context, Arena *arena, Atom *argument,
@@ -32837,6 +32841,9 @@ static bool he_type_eval_accepted(void *context, Atom *codomain,
                         : NULL;
         ok = ok && open && space_he_dtt_open_bindings(application->arena, &env,
                                                       application->since, &opened);
+        if (ok)
+            g_he_dtt_opened_signature = space_he_dtt_open_unknowns(
+                application->arena, application->type, application->since, &opened);
         space_he_dtt_opened_free(&opened);
         if (ok)
             outcome_set_add(application->accepted, open, &env);
@@ -32917,6 +32924,7 @@ static bool check_function_applicable(
     application.since = g_he_dtt_call_since_set ? g_he_dtt_call_since
                                                 : space_he_dtt_unknowns_made();
     g_he_dtt_call_since_set = false;
+    g_he_dtt_opened_signature = NULL;
     bool unfinished_first = false;
     HeTypeApplicationServices services = {
         .context = &application,
