@@ -1202,15 +1202,42 @@ static Atom *he_dispatch_signature(Space *space, SymbolId head,
     return memo->signature;
 }
 
+/* HE's literal types, interned per symbol table: no builtin names them. */
+typedef struct {
+    SymbolId number;
+    SymbolId string;
+    SymbolId boolean;
+} HeLiteralTypeIds;
+
+static const HeLiteralTypeIds *he_literal_type_ids(void) {
+    static _Thread_local const SymbolTable *table = NULL;
+    static _Thread_local uint64_t table_instance_id = 0u;
+    static _Thread_local HeLiteralTypeIds ids = {
+        SYMBOL_ID_NONE, SYMBOL_ID_NONE, SYMBOL_ID_NONE};
+    if (!g_symbols)
+        return &ids;
+    uint64_t instance = symbol_table_instance_id(g_symbols);
+    if (table != g_symbols || table_instance_id != instance) {
+        table = g_symbols;
+        table_instance_id = instance;
+        ids.number = symbol_intern_cstr(g_symbols, "Number");
+        ids.string = symbol_intern_cstr(g_symbols, "String");
+        ids.boolean = symbol_intern_cstr(g_symbols, "Bool");
+    }
+    return &ids;
+}
+
 /* A formal whose members are literals: HE's cast of an answer at it is
  * settled by the answer's kind in nearly every case, so where the machine
  * evaluates such an argument, the host casts each value at the call
  * (he_dispatch_apply_ready) instead of evaluating the whole call itself. */
 static bool he_value_checked_formal(Atom *formal) {
-    return formal && formal->kind == ATOM_SYMBOL &&
-        (he_execution_type_name(formal, "Number") ||
-         he_execution_type_name(formal, "String") ||
-         he_execution_type_name(formal, "Bool"));
+    if (!formal || formal->kind != ATOM_SYMBOL)
+        return false;
+    SymbolId id = atom_symbol_current_id(formal);
+    const HeLiteralTypeIds *ids = he_literal_type_ids();
+    return id != SYMBOL_ID_NONE &&
+        (id == ids->number || id == ids->string || id == ids->boolean);
 }
 
 /* Whether the host casts the machine's values at literal formals: in the
@@ -1220,19 +1247,22 @@ static bool he_host_casts_literal_formals(void) {
     return !active_profile_uses_rust_he_compat_semantics() || eval_he_dtt_active();
 }
 
-/* Whether `value` is a member of the literal formal by its kind alone. */
+/* Whether `value` is a member of the literal formal, a symbol that
+ * he_value_checked_formal accepts, by its kind alone. */
 static bool he_value_fits_literal_formal(Atom *value, Atom *formal) {
     if (!value)
         return false;
-    if (he_execution_type_name(formal, "Bool"))
+    SymbolId id = atom_symbol_current_id(formal);
+    const HeLiteralTypeIds *ids = he_literal_type_ids();
+    if (id == ids->boolean)
         return is_true_atom(value) || is_false_atom(value);
     if (value->kind != ATOM_GROUNDED)
         return false;
     switch (value->ground.gkind) {
     case GV_INT: case GV_FLOAT: case GV_BIGINT: case GV_RATIONAL:
-        return he_execution_type_name(formal, "Number");
+        return id == ids->number;
     case GV_STRING:
-        return he_execution_type_name(formal, "String");
+        return id == ids->string;
     default:
         return false;
     }

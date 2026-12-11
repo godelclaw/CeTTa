@@ -4759,6 +4759,7 @@ static bool he_dispatch_apply_ready(Space *space, Arena *arena,
      * one that answered an error as the call's answer (return_on_error), the
      * first in order. The machine evaluated the arguments; at a literal
      * formal the host casts each value as HE does there (he_value_checked_formal). */
+    bool host_casts = he_host_casts_literal_formals();
     for (CettaExprIndex i = 1u; i < call->expr.len; i++) {
         Atom *argument = bindings_apply_if_vars(outer, arena,
                                                 call->expr.elems[i]);
@@ -4766,9 +4767,10 @@ static bool he_dispatch_apply_ready(Space *space, Arena *arena,
             outcome_set_add(outcomes, argument, outer);
             return true;
         }
+        if (!host_casts || !argument)
+            continue;
         Atom *formal = i < signature->expr.len - 1u ? signature->expr.elems[i] : NULL;
-        if (!argument || !he_host_casts_literal_formals() ||
-            !he_value_checked_formal(formal) ||
+        if (!he_value_checked_formal(formal) ||
             he_value_fits_literal_formal(argument, formal))
             continue;
         OutcomeSet cast;
