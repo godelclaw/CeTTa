@@ -12949,10 +12949,13 @@ static void match_note_unification_attempt(
  * compiled workers use this walk; the plain body omits direct cost-scope
  * tests and event calls. Observed walks retain attempted-node counts even
  * when matching fails. */
+/* `spaces_custom` is HE's custom matching of spaces, a he-dtt session's
+ * alone (g_match_spaces_custom): a constant at every instance, so the
+ * ordinary instances carry none of its code. */
 static inline __attribute__((always_inline)) bool match_decoded_atoms_worklist_mode(
     BindingValue left_value, BindingValue right_value, Bindings *bindings,
     BindingsBuilder *builder, Arena *a, bool undefined_is_wildcard,
-    bool meter_cost, CettaMatchCompletion *failure) {
+    bool meter_cost, CettaMatchCompletion *failure, bool spaces_custom) {
     if (failure) *failure = CETTA_MATCH_INCOMPLETE;
     if (meter_cost)
         cetta_native_cost_charge_observed(CETTA_COST_MATCH_ATTEMPT, 1u);
@@ -13007,7 +13010,7 @@ retry_pair:
                 continue;
             /* A space matches by what it holds, even itself: an empty one
              * does not. */
-            if (!(g_match_spaces_custom && match_holds_space(left)) &&
+            if (!(spaces_custom && match_holds_space(left)) &&
                 match_shared_ground_reflexivity_try(
                     left, right, true,
                     match_shared_occurrence_same_environment(
@@ -13021,7 +13024,7 @@ retry_pair:
          * holds; the closed-expression decision is never HE's, whose
          * sessions alone match spaces so, and the ground comparison asks
          * whether a space is held only where it would decide. */
-        if (!undefined_is_wildcard && !g_match_spaces_custom &&
+        if (!undefined_is_wildcard && !spaces_custom &&
             match_closed_expression_decision_try(
                 left, right, &closed_equal)) {
             if (!closed_equal)
@@ -13029,7 +13032,7 @@ retry_pair:
             continue;
         }
         if (!undefined_is_wildcard &&
-            !(g_match_spaces_custom && left != right &&
+            !(spaces_custom && left != right &&
               left->kind == ATOM_EXPR && right->kind == ATOM_EXPR &&
               !atom_has_vars(left) && !atom_has_vars(right) &&
               (match_holds_space(left) || match_holds_space(right))) &&
@@ -13105,7 +13108,7 @@ retry_pair:
         }
         /* A space matches the atoms it holds, the left side asked first,
          * where the session follows HE's custom matching (he-dtt). */
-        if (g_match_spaces_custom && match_space_custom &&
+        if (spaces_custom && match_space_custom &&
             (match_space_leaf(left) || match_space_leaf(right))) {
             bool left_space = match_space_leaf(left);
             int custom = match_space_custom(left_space ? left : right,
@@ -13246,19 +13249,38 @@ static __attribute__((noinline)) bool match_decoded_atoms_worklist_plain(
     BindingValue left_value, BindingValue right_value, Bindings *bindings,
     BindingsBuilder *builder, Arena *a, bool undefined_is_wildcard) {
     return match_decoded_atoms_worklist_mode(
-        left_value, right_value, bindings, builder, a, undefined_is_wildcard, false, NULL);
+        left_value, right_value, bindings, builder, a, undefined_is_wildcard, false, NULL,
+        false);
 }
 
 static __attribute__((noinline)) bool match_decoded_atoms_worklist_observed(
     BindingValue left_value, BindingValue right_value, Bindings *bindings,
     BindingsBuilder *builder, Arena *a, bool undefined_is_wildcard) {
     return match_decoded_atoms_worklist_mode(
-        left_value, right_value, bindings, builder, a, undefined_is_wildcard, true, NULL);
+        left_value, right_value, bindings, builder, a, undefined_is_wildcard, true, NULL,
+        false);
+}
+
+/* The instance for a he-dtt session, which matches a space by what it holds. */
+static __attribute__((noinline)) bool match_decoded_atoms_worklist_spaces(
+    BindingValue left_value, BindingValue right_value, Bindings *bindings,
+    BindingsBuilder *builder, Arena *a, bool undefined_is_wildcard,
+    CettaMatchCompletion *failure) {
+    return cetta_native_cost_active()
+        ? match_decoded_atoms_worklist_mode(
+            left_value, right_value, bindings, builder, a, undefined_is_wildcard,
+            true, failure, true)
+        : match_decoded_atoms_worklist_mode(
+            left_value, right_value, bindings, builder, a, undefined_is_wildcard,
+            false, failure, true);
 }
 
 static bool match_decoded_atoms_worklist(
     BindingValue left_value, BindingValue right_value, Bindings *bindings,
     BindingsBuilder *builder, Arena *a, bool undefined_is_wildcard) {
+    if (__builtin_expect(g_match_spaces_custom, 0))
+        return match_decoded_atoms_worklist_spaces(
+            left_value, right_value, bindings, builder, a, undefined_is_wildcard, NULL);
     return cetta_native_cost_active()
         ? match_decoded_atoms_worklist_observed(
             left_value, right_value, bindings, builder, a, undefined_is_wildcard)
@@ -13275,11 +13297,16 @@ static bool match_decoded_atoms_worklist_checked(
     if (!failure)
         return match_decoded_atoms_worklist(
             left, right, bindings, builder, arena, undefined_is_wildcard);
+    if (__builtin_expect(g_match_spaces_custom, 0))
+        return match_decoded_atoms_worklist_spaces(
+            left, right, bindings, builder, arena, undefined_is_wildcard, failure);
     return cetta_native_cost_active()
         ? match_decoded_atoms_worklist_mode(
-            left, right, bindings, builder, arena, undefined_is_wildcard, true, failure)
+            left, right, bindings, builder, arena, undefined_is_wildcard, true, failure,
+            false)
         : match_decoded_atoms_worklist_mode(
-            left, right, bindings, builder, arena, undefined_is_wildcard, false, failure);
+            left, right, bindings, builder, arena, undefined_is_wildcard, false, failure,
+            false);
 }
 
 /* The public SpaceType name and a concrete (Space discipline) value type
