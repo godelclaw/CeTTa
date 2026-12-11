@@ -70,7 +70,10 @@ CASES = [{'name': 'one',
             '(= (invoke $f $x) ($f $x))\n'
             '!(invoke f 3)\n',
   'petta': 'committed\n',
-  'he': 'committed\n["wrong"]\n'},
+  # HE-fixed checks the let's %Undefined% result at f's range (#1154);
+  # Rust HE main, which he-compat keeps, leaves it unchecked.
+  'he': 'committed\n[(Error "wrong" (BadType Number String))]\n',
+  'he-compat': 'committed\n["wrong"]\n'},
  {'name': 'duplicate-effects',
   'source': '(: f (-> Number Number))\n'
             '(= (f $x) (let $u (add-atom &self (seen $x)) $x))\n'
