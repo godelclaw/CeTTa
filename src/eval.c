@@ -4241,6 +4241,32 @@ bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
     return true;
 }
 
+/* he-dtt: the value of a closed argument at `demand`, as the call evaluates
+ * it, by the bounded evaluation conversion uses, which runs no operation
+ * conversion stops at: the atom which every result is, when there is at
+ * least one and none is Empty or an error. */
+bool space_session_argument_value(Space *s, Arena *a, Atom *argument,
+                                  Atom *demand, Atom **value) {
+    *value = NULL;
+    (void)space_he_dtt_conversion_take_blocked();
+    EvalOutcome outcome;
+    eval_outcome_init(&outcome);
+    outcome.completion_consumed = true;
+    metta_eval_outcome(s, a, demand, argument, HE_DTT_CONVERSION_FUEL, &outcome);
+    bool blocked = space_he_dtt_conversion_take_blocked();
+    Atom *answer = outcome.results.len ? outcome.results.items[0] : NULL;
+    if (answer && (atom_is_empty(answer) || atom_is_error(answer)))
+        answer = NULL;
+    for (uint32_t i = 1u; answer && i < outcome.results.len; i++)
+        if (!outcome.results.items[i] || !atom_eq(outcome.results.items[i], answer))
+            answer = NULL;
+    bool complete = outcome.completion == CETTA_EVAL_COMPLETE;
+    eval_outcome_free(&outcome);
+    if (blocked || !complete || !answer) return false;
+    *value = answer;
+    return true;
+}
+
 static bool mork_space_sugar_option_allows(const CettaEvalOptionEntry *option) {
     if (!option) return false;
     if (option->kind == CETTA_EVAL_OPTION_VALUE_INT) {

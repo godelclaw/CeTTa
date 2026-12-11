@@ -559,6 +559,11 @@ bool space_session_he_dtt(void) __attribute__((weak));
 bool space_session_he_type_conversion(void) __attribute__((weak));
 bool space_session_type_normal_form(Space *s, Arena *a, Atom *type,
                                     Atom **normal) __attribute__((weak));
+/* The value of a closed argument at the type its position demands, by the
+ * same bounded pure evaluation: false unless its results are all one atom
+ * which is neither Empty nor an error. Weak, as above. */
+bool space_session_argument_value(Space *s, Arena *a, Atom *argument,
+                                  Atom *demand, Atom **value) __attribute__((weak));
 /* Prepare normal forms for a retry of the same type comparison. */
 bool space_he_convert_types(Space *s, Arena *a, Atom **left, Atom **right,
                             const Bindings *bindings);

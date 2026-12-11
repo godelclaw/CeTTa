@@ -101,6 +101,111 @@ static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
                                  const Bindings *bindings, Bindings *out);
 static Atom *dtt_type_normal_form(Dtt *d, Atom *type);
 
+/* ── Received values ───────────────────────────────────────────────────── */
+
+/* The unknown value of an argument which a dependent position's binder
+ * names where the checker cannot know it. It is one atom of the position's
+ * type, which no step decides anything about, as a held variable: it is
+ * equal only to itself, so a check which reads it holds only where it holds
+ * for every value. It shows as (value-of argument). A call whose check met
+ * one evaluates with it open (space_he_dtt_open_unknowns). */
+typedef struct {
+    const CettaStructuralClass *type;
+    size_t references;
+    uint64_t id;
+    Arena arena;
+    Atom *argument;
+    Atom *value_type;
+    char *text;
+} DttReceivedValue;
+
+/* How many unknown values have been made: each one's number. */
+static _Thread_local uint64_t g_dtt_unknowns_made;
+/* How many argument evaluations are nested in one another now: while one
+ * runs, operations conversion may not run are stopped too. */
+static _Thread_local uint32_t g_dtt_argument_depth;
+
+static const CettaStructuralClass dtt_received_class;
+
+static void dtt_received_retain(void *value) {
+    __atomic_add_fetch(&((DttReceivedValue *)value)->references, 1u, __ATOMIC_RELAXED);
+}
+
+static void dtt_received_release(void *value) {
+    DttReceivedValue *received = value;
+    if (__atomic_sub_fetch(&received->references, 1u, __ATOMIC_ACQ_REL) != 0u)
+        return;
+    arena_free(&received->arena);
+    free(received->text);
+    free(received);
+}
+
+static bool dtt_received_equal(const void *left, const void *right) {
+    return left == right;
+}
+
+static int dtt_received_compare(const void *left, const void *right) {
+    uint64_t l = ((const DttReceivedValue *)left)->id;
+    uint64_t r = ((const DttReceivedValue *)right)->id;
+    return l < r ? -1 : l > r;
+}
+
+static uint64_t dtt_received_hash(const void *value) {
+    return ((const DttReceivedValue *)value)->id * 0x9E3779B97F4A7C15ull;
+}
+
+static size_t dtt_received_display(const void *value, char *buffer, size_t capacity) {
+    return (size_t)snprintf(buffer, capacity, "%s",
+                            ((const DttReceivedValue *)value)->text);
+}
+
+static Atom *dtt_received_inspect(const void *value, Arena *arena) {
+    const DttReceivedValue *received = value;
+    return atom_expr2(arena, atom_symbol(arena, "value-of"),
+                      atom_deep_copy(arena, received->argument));
+}
+
+static size_t dtt_received_bytes(const void *value) {
+    const DttReceivedValue *received = value;
+    return sizeof(*received) + received->arena.reserved_bytes +
+        (received->text ? strlen(received->text) + 1u : 0u);
+}
+
+static const CettaStructuralClass dtt_received_class = {
+    "ReceivedValue", dtt_received_retain, dtt_received_release,
+    dtt_received_equal, dtt_received_compare, dtt_received_hash,
+    dtt_received_display, dtt_received_inspect, dtt_received_bytes,
+};
+
+static DttReceivedValue *dtt_received(const Atom *atom) {
+    return atom_is_structural(atom) &&
+        cetta_structural_class(atom->ground.ptr) == &dtt_received_class
+        ? atom->ground.ptr : NULL;
+}
+
+/* A new unknown value of `type`, named after `argument`. */
+static Atom *dtt_received_new(Arena *a, Atom *argument, Atom *type) {
+    DttReceivedValue *received = calloc(1u, sizeof(*received));
+    if (!received) return NULL;
+    received->type = &dtt_received_class;
+    received->references = 1u;
+    received->id = g_dtt_unknowns_made++;
+    arena_init_detached(&received->arena);
+    received->argument = atom_deep_copy(&received->arena, argument);
+    received->value_type = atom_deep_copy(&received->arena, type);
+    char *shown = atom_to_string(a, argument);
+    size_t length = (shown ? strlen(shown) : 0u) + sizeof("(value-of )");
+    received->text = malloc(length);
+    if (!received->argument || !received->value_type || !received->text) {
+        dtt_received_release(received);
+        return NULL;
+    }
+    snprintf(received->text, length, "(value-of %s)", shown ? shown : "");
+    Atom *atom = atom_structural(a, received);
+    dtt_received_release(received);
+    return atom;
+}
+
 /* ── Small helpers ─────────────────────────────────────────────────────── */
 
 static bool dtt_atoms_push(DttAtoms *list, Atom *atom) {
@@ -937,8 +1042,10 @@ static bool dtt_match_types_conv(Dtt *d, Atom *left, Atom *right,
     return dtt_match_types_rule(d, left, right, bindings, DTT_ACCEPT_NONE, out);
 }
 
-/* A held variable is open: evaluation may not decide anything about it. */
+/* A held variable is open: evaluation may not decide anything about it, and
+ * neither may it about an unknown received value. */
 static bool dtt_is_held_symbol(const Atom *atom) {
+    if (dtt_received(atom)) return true;
     if (atom->kind != ATOM_SYMBOL) return false;
     for (uint32_t i = 0u; i < g_dtt_held_live_len; i++)
         for (uint32_t j = 0u; j < g_dtt_held_live[i]->len; j++)
@@ -978,6 +1085,7 @@ static bool dtt_conv_is_stuck(DttConversion *c, Atom *atom) {
 
 static bool dtt_conv_holds_unknown(DttConversion *c, Atom *atom) {
     if (!atom) return false;
+    if (dtt_received(atom)) return true;
     if (atom->kind == ATOM_SYMBOL)
         return dtt_is_held_symbol(atom) || dtt_conv_is_stuck(c, atom);
     if (atom->kind != ATOM_EXPR) return false;
@@ -1880,6 +1988,267 @@ static void dtt_head_type(Dtt *d, DttTyping *typing) {
     }
 }
 
+/* ── What a binder names ───────────────────────────────────────────────── */
+
+/* How a dependent position's binder names what the function receives,
+ * which the interpreter keeps when it evaluates the arguments. */
+typedef enum {
+    /* A value the checker knows: the argument must evaluate to it. */
+    DTT_NAMING_VALUE,
+    /* An unknown value: the value the argument evaluates to becomes it. */
+    DTT_NAMING_UNKNOWN,
+    /* The argument as the function receives it: nothing is left to check. */
+    DTT_NAMING_WRITTEN,
+    /* A neutral term, which conversion takes to its value, for the check
+     * only: when the call runs, the later types take the value received in
+     * its place, and the result type must convert at the value as at it. */
+    DTT_NAMING_NEUTRAL,
+} DttNaming;
+
+static bool dtt_mentions(const Atom *atom, const Atom *var) {
+    if (!atom) return false;
+    if (atom->kind == ATOM_VAR) return var_id_eq(atom->var_id, var->var_id);
+    if (atom->kind != ATOM_EXPR) return false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (dtt_mentions(atom->expr.elems[i], var)) return true;
+    return false;
+}
+
+/* The types a head has as a call finds them, each a function type when it
+ * converts to one. */
+static void dtt_head_types(Dtt *d, Atom *head, DttTypings *out) {
+    dtt_iter_term_types(d, head, out);
+    for (uint32_t i = 0u; i < out->len; i++)
+        dtt_head_type(d, &out->items[i]);
+}
+
+/* Whether a function type of `len - 1` parameters, as an expression of
+ * length `len` applies it, holds its parameter `position` as written. */
+static bool dtt_type_holds(Atom *type, CettaExprLen len, CettaExprIndex position) {
+    if (!dtt_is_func(type) || type->expr.len != len + 1u) return false;
+    Atom *domain = NULL;
+    dtt_binder(type->expr.elems[position], &domain);
+    return dtt_is_atom_type(domain) ||
+        atom_is_symbol_id(domain, g_builtin_syms.expression);
+}
+
+/* Whether evaluating an atom may compute: whether it, or a part of it which
+ * its head does not hold, is a call which may compute. A position is held
+ * only where every type of the head holds it. */
+static bool dtt_computes(Dtt *d, Atom *atom) {
+    if (he_may_compute(d->space, d->arena, atom)) return true;
+    if (!atom || atom->kind != ATOM_EXPR || atom->expr.len == 0u) return false;
+    DttTypings types = {0};
+    dtt_head_types(d, atom->expr.elems[0], &types);
+    uint32_t valid = 0u;
+    for (uint32_t t = 0u; t < types.len; t++)
+        valid += dtt_valid(&types.items[t]);
+    bool computes = false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len && !computes; i++) {
+        bool held = i != 0u && valid != 0u;
+        for (uint32_t t = 0u; t < types.len && held; t++)
+            if (dtt_valid(&types.items[t]))
+                held = dtt_type_holds(types.items[t].type, atom->expr.len, i);
+        computes = !held && dtt_computes(d, atom->expr.elems[i]);
+    }
+    dtt_typings_free(&types);
+    return computes;
+}
+
+/* Whether `type` reads the syntax of what `binder` names: whether the binder
+ * occurs in an argument which a type constructor's parameter of type Atom or
+ * Expression holds as written, or in the head of an expression, which
+ * decides which of its arguments are held. A head which is a variable, or an
+ * expression or grounded atom of no known function type, may stand for a
+ * constructor which holds all of them. */
+static bool dtt_reads_syntax(Dtt *d, Atom *type, Atom *binder) {
+    if (!type || type->kind != ATOM_EXPR || type->expr.len == 0u ||
+        !dtt_mentions(type, binder))
+        return false;
+    bool held_inline[16];
+    bool *held = type->expr.len <= 16u ? held_inline
+        : arena_alloc(d->arena, sizeof(bool) * type->expr.len);
+    if (!held) return true;
+    dtt_held_positions(d, type, held);
+    for (CettaExprIndex i = 0u; i < type->expr.len; i++) {
+        Atom *child = type->expr.elems[i];
+        if (dtt_mentions(child, binder) &&
+            (i == 0u || held[i] || dtt_reads_syntax(d, child, binder)))
+            return true;
+    }
+    return false;
+}
+
+/* Whether a later type mentions the binder only as an argument of a head
+ * with one type, whose parameter there has the position's domain as its
+ * type. */
+static bool dtt_agrees(Dtt *d, Atom *type, Atom *binder, Atom *domain) {
+    if (type->kind != ATOM_EXPR)
+        return !(type->kind == ATOM_VAR && var_id_eq(type->var_id, binder->var_id));
+    if (type->expr.len == 0u) return true;
+    Atom *head = type->expr.elems[0];
+    if (dtt_mentions(head, binder)) return false;
+    DttTypings types = {0};
+    dtt_head_types(d, head, &types);
+    Atom *fn_type = types.len == 1u && dtt_valid(&types.items[0])
+        ? types.items[0].type : NULL;
+    bool agrees = true;
+    for (CettaExprIndex i = 1u; i < type->expr.len && agrees; i++) {
+        Atom *child = type->expr.elems[i];
+        if (child->kind == ATOM_VAR && var_id_eq(child->var_id, binder->var_id)) {
+            Atom *parameter = NULL;
+            agrees = dtt_is_func(fn_type) && fn_type->expr.len == type->expr.len + 1u &&
+                (dtt_binder(fn_type->expr.elems[i], &parameter), atom_eq(parameter, domain));
+        } else {
+            agrees = dtt_agrees(d, child, binder, domain);
+        }
+    }
+    dtt_typings_free(&types);
+    return agrees;
+}
+
+/* Whether conversion evaluates what a dependent position's binder names at
+ * the demand the call evaluates the argument at. */
+static bool dtt_demand_agrees(Dtt *d, Atom **later, uint32_t count, Atom *binder,
+                              Atom *domain) {
+    for (uint32_t i = 0u; i < count; i++)
+        if (!dtt_agrees(d, later[i], binder, domain)) return false;
+    return true;
+}
+
+/* Whether evaluating an expression gives the same results at every demand:
+ * its head has one type, a function type of its arity whose result is a type
+ * which neither has variables nor computes, nor is %Undefined% or
+ * Expression, through which the interpreter passes on the caller's demand.
+ * Then the demand neither chooses among types nor checks the results, and
+ * the demands of the arguments are those of the type. */
+static bool dtt_demand_free(Dtt *d, Atom *expr) {
+    if (!expr || expr->kind != ATOM_EXPR || expr->expr.len == 0u) return false;
+    Atom *head = expr->expr.elems[0];
+    if (head->kind != ATOM_SYMBOL && head->kind != ATOM_GROUNDED) return false;
+    DttTypings types = {0};
+    dtt_head_types(d, head, &types);
+    bool free_of_demand = false;
+    if (types.len == 1u && dtt_valid(&types.items[0])) {
+        Atom *type = types.items[0].type;
+        if (dtt_is_func(type) && type->expr.len == expr->expr.len + 1u) {
+            Atom *result = dtt_type_normal_form(d, type->expr.elems[type->expr.len - 1u]);
+            free_of_demand = !atom_has_vars(result) && !dtt_is_undefined(result) &&
+                !atom_is_symbol_id(result, g_builtin_syms.expression) &&
+                !dtt_computes(d, result);
+        }
+    }
+    dtt_typings_free(&types);
+    return free_of_demand;
+}
+
+/* Argument evaluations nest when an argument calls a function whose binder
+ * itself names an evaluated argument; deeper ones give no value. */
+#define DTT_ARGUMENT_DEPTH_LIMIT 8u
+
+/* The value of a closed argument at `demand`, as the call evaluates it, by
+ * the bounded pure evaluation conversion uses, in the space as it is when
+ * the call is checked: the atom which every result is, when there is at
+ * least one. */
+static Atom *dtt_evaluate_argument(Dtt *d, Atom *arg, Atom *demand) {
+    if (g_dtt_argument_depth >= DTT_ARGUMENT_DEPTH_LIMIT ||
+        !space_session_argument_value)
+        return NULL;
+    g_dtt_argument_depth++;
+    Atom *value = NULL;
+    bool found = space_session_argument_value(d->space, d->arena, arg, demand, &value);
+    g_dtt_argument_depth--;
+    return found ? value : NULL;
+}
+
+/* What a dependent position's binder names: what the function receives,
+ * with how it names it (DttNaming). The checker and the interpreter, which
+ * checks a call before it evaluates the arguments, both bind the binder to
+ * it. A position whose domain is written Atom or Expression holds the
+ * argument, and the binder names it as written. Every other position
+ * receives the argument's value. A closed argument which computes nothing is
+ * its own value, and the value of another closed argument is what evaluating
+ * it at the type its position demands, as the call will, gives: results
+ * which are all one atom without variables. A variable may stand for syntax
+ * which computes once it has a value, so where a later type reads the
+ * binder's syntax, an argument with variables has an unknown value.
+ * Elsewhere it is named as written, a neutral term which conversion takes to
+ * its value, where conversion evaluates it as the call does: a variable of a
+ * pattern being typed, or one which an equation's pattern or a let's value
+ * gives a type other than Atom or Expression, stands for a value as the
+ * checker types it, and so does an argument over such variables which
+ * computes nothing; an expression whose evaluation does not depend on its
+ * demand qualifies, and so does any other variable which every later type
+ * mentions where its parameter's type is the position's domain. Otherwise
+ * the binder names an unknown value of the position's type. `later` are the
+ * later parameter types and the result type; `b` the bindings of the
+ * argument's typing, which apply to the argument too. NULL when no atom can
+ * be made. */
+static Atom *dtt_received_argument(Dtt *d, Atom *arg, Atom *domain, Atom *binder,
+                                   Atom **later, uint32_t later_count,
+                                   const Bindings *b, DttNaming *naming) {
+    Arena *a = d->arena;
+    arg = dtt_apply(a, b, arg);
+    *naming = DTT_NAMING_WRITTEN;
+    if (!arg || dtt_is_atom_type(domain) ||
+        atom_is_symbol_id(domain, g_builtin_syms.expression))
+        return arg;
+    Atom **mentioning = arena_alloc(a, sizeof(Atom *) * (later_count + 1u));
+    if (!mentioning) return NULL;
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < later_count; i++) {
+        Atom *type = NULL;
+        dtt_binder(later[i], &type);
+        type = dtt_instantiate_context_type(a, type, b);
+        if (dtt_mentions(type, binder)) mentioning[count++] = type;
+    }
+    bool evaluated = (arg->kind == ATOM_EXPR && !atom_is_he_evaluated(arg)) ||
+        arg->kind == ATOM_VAR;
+    if (!evaluated || count == 0u) return arg;
+    Atom *resolved = dtt_instantiate_context_type(a, domain, b);
+    /* The demand the call evaluates the argument with: the position's type,
+     * where a type variable whose value is a meta-type demands nothing. */
+    Atom *demand = domain->kind == ATOM_VAR && dtt_is_meta_type(resolved)
+        ? atom_undefined_type(a) : resolved;
+    if (atom_has_vars(arg)) {
+        bool syntax = false;
+        for (uint32_t i = 0u; i < count && !syntax; i++)
+            syntax = dtt_reads_syntax(d, mentioning[i], binder);
+        if (!syntax) {
+            DttAtoms vars = {0};
+            dtt_collect_vars(arg, &vars);
+            bool values = true;
+            for (uint32_t i = 0u; i < vars.len && values && !g_dtt_patterns; i++) {
+                Atom *given = dtt_given_type(dtt_variable_type(a, vars.items[i]));
+                values = given && !dtt_is_atom_type(given) &&
+                    !atom_is_symbol_id(given, g_builtin_syms.expression);
+            }
+            dtt_atoms_free(&vars);
+            bool neutral = arg->kind == ATOM_VAR
+                ? values || dtt_demand_agrees(d, mentioning, count, binder, demand)
+                : (values && !dtt_computes(d, arg)) || dtt_demand_free(d, arg);
+            if (neutral) {
+                *naming = DTT_NAMING_NEUTRAL;
+                return arg;
+            }
+        }
+    } else {
+        if (!dtt_computes(d, arg)) {
+            *naming = DTT_NAMING_VALUE;
+            return arg;
+        }
+        if (!atom_has_vars(demand)) {
+            Atom *value = dtt_evaluate_argument(d, arg, demand);
+            if (value && !atom_has_vars(value)) {
+                *naming = DTT_NAMING_VALUE;
+                return value;
+            }
+        }
+    }
+    *naming = DTT_NAMING_UNKNOWN;
+    return dtt_received_new(a, arg, resolved);
+}
+
 /* ── Applications ──────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -1982,6 +2351,34 @@ static void dtt_solve_arguments(DttCheck *c, const Bindings *b, Atom *heads) {
 static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
                            Atom *heads);
 
+/* The next argument's check, once the typing of the argument at `index` has
+ * given its position's type its values: a dependent position binds its
+ * variable to what the function receives (dtt_received_argument). */
+static void dtt_check_next(DttCheck *c, uint32_t index, const Bindings *b,
+                           Atom *heads) {
+    Atom *domain = NULL;
+    Atom *binder = dtt_binder(c->expected[index], &domain);
+    if (!binder) {
+        dtt_check_args(c, index + 1u, b, heads);
+        return;
+    }
+    Arena *a = c->d->arena;
+    uint32_t later_count = c->count - index - 1u;
+    Atom **later = arena_alloc(a, sizeof(Atom *) * (later_count + 1u));
+    if (!later) return;
+    memcpy(later, c->expected + index + 1u, sizeof(Atom *) * later_count);
+    later[later_count] = c->ret;
+    DttNaming naming;
+    Atom *received = dtt_received_argument(c->d, c->args[index], domain, binder,
+                                           later, later_count + 1u, b, &naming);
+    if (!received) return;
+    Bindings next;
+    bindings_init(&next);
+    if (bindings_copy(&next, b) && bindings_add_var(&next, binder, received))
+        dtt_check_args(c, index + 1u, &next, heads);
+    bindings_free(&next);
+}
+
 /* The bindings an unchecked argument passes on: the types its typings gave
  * its variables, once for each distinct way, and the current bindings when
  * a typing gave none or the argument has no valid typing. */
@@ -2020,7 +2417,7 @@ static void dtt_check_unchecked(DttCheck *c, uint32_t index,
             bindings_free(&list[len].vars);
     }
     for (uint32_t i = 0u; i < len; i++)
-        dtt_check_args(c, index + 1u, &list[i].vars, list[i].tuple_heads);
+        dtt_check_next(c, index, &list[i].vars, list[i].tuple_heads);
     for (uint32_t i = 0u; i < len; i++)
         bindings_free(&list[i].vars);
     if (!len)
@@ -2040,12 +2437,14 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
     }
     Atom *arg = c->args[index];
     DttTypings *actual = &c->actual[index];
+    /* A dependent position binds its variable to what the function
+     * receives once the argument's typing has given the position's type its
+     * values (dtt_check_next). */
     Atom *expected = NULL;
-    Atom *binder = dtt_binder(c->expected[index], &expected);
+    dtt_binder(c->expected[index], &expected);
     Bindings bound;
     bindings_init(&bound);
-    if (!bindings_copy(&bound, b) ||
-        (binder && !bindings_add_var(&bound, binder, arg))) {
+    if (!bindings_copy(&bound, b)) {
         bindings_free(&bound);
         return;
     }
@@ -2086,7 +2485,7 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
         }
     }
     if (meta_parameter) {
-        dtt_check_args(c, index + 1u, &bound, heads);
+        dtt_check_next(c, index, &bound, heads);
         bindings_free(&bound);
         return;
     }
@@ -2117,7 +2516,7 @@ static void dtt_check_args(DttCheck *c, uint32_t index, const Bindings *b,
                 matched = true;
                 const HePending *saved = c->pending;
                 c->pending = ways.pending[w];
-                dtt_check_args(c, index + 1u, &merged, joined);
+                dtt_check_next(c, index, &merged, joined);
                 c->pending = saved;
             }
             bindings_free(&merged);
@@ -2525,6 +2924,12 @@ static void dtt_atom_types(Dtt *d, Atom *atom, DttTypings *out,
     case ATOM_VAR:
         break;
     case ATOM_GROUNDED: {
+        DttReceivedValue *received = dtt_received(atom);
+        if (received) {
+            dtt_typings_push(out, atom_deep_copy(a, received->value_type),
+                             DTT_VALUE, NULL, NULL);
+            break;
+        }
         Atom *type = get_grounded_type(a, atom);
         if (type && !dtt_is_undefined(type))
             dtt_push_value(d, out, atom_has_vars(type)
@@ -3339,7 +3744,7 @@ bool space_he_dtt_value_typing(bool on) {
 /* Whether a type's normalization is under way: grounded operations other
  * than the pure built-ins stop it. */
 bool space_he_dtt_converting(void) {
-    return g_dtt_converting;
+    return g_dtt_converting || g_dtt_argument_depth != 0u;
 }
 
 /* Conversion runs the space's equations and the pure built-ins: the
