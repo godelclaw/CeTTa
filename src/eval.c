@@ -7245,6 +7245,8 @@ static EvalConstructorHead atom_constructor_head_kind(Space *s, Arena *a,
 static uint32_t eval_he_call_head_types(Space *s, Arena *a, Atom *op,
                                         Atom ***types, Atom ***unfinished,
                                         uint32_t *unfinished_count);
+static bool split_dependent_domain(Atom *domain, Atom **binder_out,
+                                   Atom **type_out);
 
 static bool atom_has_constructor_head(Space *s, Arena *a, Atom *atom) {
     EvalConstructorHead kind = atom_constructor_head_kind(s, a, atom);
@@ -7341,6 +7343,16 @@ static EvalConstructorHead atom_constructor_head_kind(Space *s, Arena *a,
         bool computed = true;
         for (CettaExprLen i = 0u; computed && i < arity; i++) {
             Atom *parameter = head_types[0]->expr.elems[i + 1u];
+            /* he-dtt: a dependent parameter's binder names what the call
+             * receives, and the call's check may bind a variable of the
+             * caller to it, so such a head is called, never built as a
+             * constructor's value. */
+            Atom *binder = NULL, *formal = NULL;
+            if (eval_he_dtt_active() &&
+                split_dependent_domain(parameter, &binder, &formal) && binder) {
+                computed = false;
+                break;
+            }
             computed = !atom_is_symbol_id(parameter, g_builtin_syms.atom) &&
                 !atom_is_symbol_id(parameter, g_builtin_syms.expression) &&
                 !atom_is_symbol_id(parameter, g_builtin_syms.symbol) &&
