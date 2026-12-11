@@ -44199,6 +44199,27 @@ static InterpretFunctionArgsAction interpret_function_args_frame_step(
                         &frame->child_builder, arg_types[frame->idx],
                         bound_arg))
                     return INTERPRET_FUNCTION_ARGS_POP;
+                /* he-dtt: a held argument is its own value, which the
+                 * binder takes as the plan says (he_dtt_take_value). */
+                Atom *named = NULL;
+                if (!he_dtt_take_value(&frame->child_builder, a,
+                        arg_types[frame->idx], bound_arg, &named)) {
+                    if (named) {
+                        Atom **call_elems =
+                            arena_alloc(a, sizeof(Atom *) * (nargs + 1u));
+                        call_elems[0] = *op_io;
+                        for (CettaExprIndex i = 0; i < nargs; i++)
+                            call_elems[i + 1u] = orig_args[i];
+                        Atom *reason = atom_expr(a, (Atom *[]){
+                            atom_symbol(a, "BadArgType"),
+                            atom_int(a, (int64_t)frame->idx + 1), named,
+                            bound_arg}, 4u);
+                        outcome_set_add(os, atom_error(a,
+                            atom_expr(a, call_elems, nargs + 1u), reason),
+                            frame->env);
+                    }
+                    return INTERPRET_FUNCTION_ARGS_POP;
+                }
                 *child_env = bindings_builder_bindings(
                     &frame->child_builder);
             } else {
