@@ -2759,8 +2759,9 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             he_canonical_pop();
             return;
         }
-        frame->live[1] = he_type_result_demand(a,
-            outcome_atom_materialize(a, &frame->work.items[frame->path_index]));
+        frame->live[1] = he_call_result_demand(a,
+            outcome_atom_materialize(a, &frame->work.items[frame->path_index]),
+            frame->type);
         frame->head_index = 0u;
         outcome_set_free(&frame->child);
         outcome_set_init(&frame->child);

@@ -52368,6 +52368,17 @@ static __attribute__((noinline)) bool he_contract_head_env(
     return merged_ok;
 }
 
+/* The type a call's result is checked against: its codomain, but none for
+ * Expression, and the caller's expected type for %Undefined%, which says
+ * nothing about the result (HE-fixed #1154); Rust HE main, which he-compat
+ * keeps, leaves such a result unchecked. */
+static Atom *he_call_result_demand(Arena *a, Atom *codomain, Atom *expected) {
+    if (expected && atom_is_symbol_id(codomain, g_builtin_syms.undefined_type) &&
+        (!active_profile_uses_rust_he_compat_semantics() || eval_he_dtt_active()))
+        return expected;
+    return he_type_result_demand(a, codomain);
+}
+
 static __attribute__((noinline)) bool
 handle_dispatch(Space *s, Arena *a, Atom *atom, Atom *etype, int fuel,
                 const Bindings *current_env,
@@ -52670,7 +52681,7 @@ handle_dispatch(Space *s, Arena *a, Atom *atom, Atom *etype, int fuel,
                 }
                 if (!collect_instantiated_return) {
                     Atom *legacy_ret_type = get_function_ret_type(fresh_ft);
-                    legacy_ret_type = he_type_result_demand(a, legacy_ret_type);
+                    legacy_ret_type = he_call_result_demand(a, legacy_ret_type, etype);
                     if (!applicability_types_push_unique(
                             &contracts, legacy_ret_type)) {
                         continue;
@@ -52700,8 +52711,8 @@ handle_dispatch(Space *s, Arena *a, Atom *atom, Atom *etype, int fuel,
                          ? applicable_paths.len : contracts.len);
                      contract_index++) {
                     Atom *ret_type = correlate_he_contracts
-                        ? he_type_result_demand(a, outcome_atom_materialize(
-                            a, &applicable_paths.items[contract_index]))
+                        ? he_call_result_demand(a, outcome_atom_materialize(
+                            a, &applicable_paths.items[contract_index]), etype)
                         : contracts.items[contract_index];
                     bool single_contract = correlate_he_contracts
                         ? applicable_paths.len == 1u : contracts.len == 1u;
