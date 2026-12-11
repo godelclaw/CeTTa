@@ -2782,6 +2782,25 @@ static bool bindings_store_constraint(Bindings *b, BindingValue lhs, BindingValu
     return true;
 }
 
+/* HE's custom matching of a space (eval.c, for he-dtt): 1 when the space
+ * holds an atom matching `other`, 0 when it holds none, and -1 when the rule
+ * does not apply and the ordinary comparison decides. */
+int match_space_custom(Atom *space, Atom *other, Arena *a) __attribute__((weak));
+
+_Thread_local bool g_match_spaces_custom;
+
+static inline bool match_space_leaf(const Atom *atom) {
+    return atom->kind == ATOM_GROUNDED && atom->ground.gkind == GV_SPACE;
+}
+
+static bool match_holds_space(const Atom *atom) {
+    if (match_space_leaf(atom)) return true;
+    if (atom->kind != ATOM_EXPR) return false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (match_holds_space(atom->expr.elems[i])) return true;
+    return false;
+}
+
 static bool match_decoded_atoms_worklist(BindingValue left, BindingValue right,
                                          Bindings *bindings, BindingsBuilder *builder,
                                          Arena *a, bool undefined_is_wildcard);
@@ -12992,14 +13011,19 @@ retry_pair:
                 continue;
         }
         bool closed_equal = false;
-        if (!undefined_is_wildcard &&
+        /* A space matches by what it holds, which closed equality does not
+         * decide. */
+        bool closed_decides = !undefined_is_wildcard &&
+            !(g_match_spaces_custom &&
+              (match_holds_space(left) || match_holds_space(right)));
+        if (closed_decides &&
             match_closed_expression_decision_try(
                 left, right, &closed_equal)) {
             if (!closed_equal)
                 goto pair_mismatch;
             continue;
         }
-        if (!undefined_is_wildcard &&
+        if (closed_decides &&
             match_finite_ground_equal_try(left, right, &closed_equal)) {
             if (!closed_equal)
                 goto pair_mismatch;
@@ -13069,6 +13093,21 @@ retry_pair:
                 goto fail;
             }
             continue;
+        }
+        /* A space matches the atoms it holds, the left side asked first,
+         * where the session follows HE's custom matching (he-dtt). */
+        if (g_match_spaces_custom && match_space_custom &&
+            (match_space_leaf(left) || match_space_leaf(right))) {
+            bool left_space = match_space_leaf(left);
+            int custom = match_space_custom(left_space ? left : right,
+                                            left_space ? right : left, a);
+            if (custom == 0) {
+                if (attempt_resolving_bound)
+                    attempt_repeated_var = true;
+                goto pair_mismatch;
+            }
+            if (custom == 1)
+                continue;
         }
         if (left->kind == ATOM_SYMBOL && right->kind == ATOM_SYMBOL) {
             if (!atom_symbols_equal(left, right)) {

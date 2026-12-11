@@ -809,6 +809,10 @@ CettaLibraryContext *eval_swap_library_context(
     g_active_dependent_telescope =
         next && next->session.profile &&
         next->session.profile->enable_dependent_telescope;
+    /* he-dtt follows HE's custom matching of spaces. */
+    g_match_spaces_custom = g_active_base_profile &&
+        g_active_base_profile->id == CETTA_PROFILE_HE_DTT &&
+        g_active_language_id == CETTA_LANGUAGE_HE;
     g_context_self_policy = next && next->session.profile
         ? (int)next->session.profile->context_self : 0;
     cetta_prime_identity_policy_set(
@@ -52401,6 +52405,28 @@ static __attribute__((noinline)) bool he_contract_head_env(
     if (initialized)
         bindings_builder_free(&merged);
     return merged_ok;
+}
+
+/* HE's custom matching of a space, which he-dtt follows: a space matches
+ * the atoms it holds, as a query of the space with the other atom does. A
+ * variable binds to the space before this is asked. The other atom must
+ * have no variables: one with variables, whose query could bind them in
+ * several ways, keeps the matcher's comparison. */
+int match_space_custom(Atom *space_atom, Atom *other, Arena *a) {
+    if (!eval_he_dtt_active() || !other || atom_has_vars(other))
+        return -1;
+    Space *space = payload_resolve_space_read((Space *)space_atom->ground.ptr);
+    if (!space)
+        return -1;
+    BindingSet found;
+    binding_set_init(&found);
+    Bindings seed;
+    bindings_init(&seed);
+    bool ok = space_query_bindings(space, a, other, &seed, &found);
+    int result = ok && found.len ? 1 : 0;
+    binding_set_free(&found);
+    bindings_free(&seed);
+    return result;
 }
 
 /* The type a call's result is checked against: its codomain, but none for
