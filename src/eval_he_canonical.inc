@@ -1797,7 +1797,7 @@ static void he_canonical_resume_state(HeCanonicalFrame *frame) {
         value_source, NULL, frame->fuel, NULL, true, &frame->work);
 }
 
-/* let, case and switch are functions whose range is %Undefined%, which
+/* let, case, switch and match are functions whose range is %Undefined%, which
  * says nothing about their result: as HE-fixed #1154 has it, the type the
  * form is expected at applies to the body. Rust HE main, which he-compat
  * keeps, evaluates the body with no type. */
@@ -3428,8 +3428,9 @@ static inline __attribute__((always_inline)) void he_canonical_resume_match_kern
         }
         if (!frame->preserve_bindings && !queried)
             (void)deferred_space_set_add(&frame->deferred_spaces, target);
+        /* match's range is %Undefined% (he_canonical_undefined_range_demand). */
         HeCanonicalFrame *body_frame = he_canonical_push(HE_CANONICAL_CALLER, frame->space, a,
-            body, NULL, frame->fuel, &projected,
+            body, he_canonical_undefined_range_demand(frame), frame->fuel, &projected,
             frame->preserve_bindings, he_relay_sink(frame, &frame->paths));
         /* Template substitution continues the established invocation.
          * A local binder in its syntax is not a new caller variable.
