@@ -2759,9 +2759,18 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
             he_canonical_pop();
             return;
         }
-        frame->live[1] = he_call_result_demand(a,
-            outcome_atom_materialize(a, &frame->work.items[frame->path_index]),
-            frame->type);
+        Atom *codomain = outcome_atom_materialize(a,
+            &frame->work.items[frame->path_index]);
+        frame->live[1] = he_call_result_demand(a, codomain, frame->type);
+        /* A result type variable which stands for Atom does not hold the
+         * result: the body is evaluated, and Atom then accepts every
+         * answer (HE-fixed #1167). */
+        Atom *declared = frame->live[0] && is_function_type(frame->live[0])
+            ? frame->live[0]->expr.elems[frame->live[0]->expr.len - 1u] : NULL;
+        if (declared && declared->kind == ATOM_VAR &&
+            atom_is_symbol_id(codomain, g_builtin_syms.atom) &&
+            he_type_variable_evaluates_metatype_arguments())
+            frame->live[1] = atom_undefined_type(a);
         frame->head_index = 0u;
         outcome_set_free(&frame->child);
         outcome_set_init(&frame->child);
