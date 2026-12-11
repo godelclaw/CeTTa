@@ -1110,6 +1110,10 @@ bool cetta_prepared_pure_he_checked_constructor(Space *space, SymbolId head,
         eval_current_language_id() != CETTA_LANGUAGE_HE ||
         !space_type_rows_only_declare(space, head))
         return false;
+    /* he-dtt's types convert and depend on values, and a call is checked
+     * before its arguments run: its typed heads are HE's to build. */
+    if (space_he_dtt_active())
+        return false;
     Arena scratch;
     arena_init(&scratch);
     Atom **types = NULL;
@@ -3488,6 +3492,10 @@ static bool prepared_pure_value_signature_formals(
         (language != CETTA_LANGUAGE_PETTA ||
          !eval_current_petta_typed_line || eval_current_petta_typed_line() ||
          !prepared_pure_petta_intrinsic_type_guard(space)))
+        return false;
+    /* he-dtt checks a typed call before its arguments run, by types which
+     * convert and depend on values: such a head is HE's to call. */
+    if (language == CETTA_LANGUAGE_HE && space_he_dtt_active())
         return false;
     Atom *head_atom = atom_symbol_canonical(head);
     if (!head_atom)

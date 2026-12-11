@@ -32515,6 +32515,10 @@ typedef struct {
     /* he-dtt: the unknowns made since this count are the call's own: an
      * accepted typing opens them (space_he_dtt_open_unknowns). */
     uint64_t since;
+    /* he-dtt: the errors of the last inferred argument, when every typing
+     * of it was an error. */
+    Atom **only_errors;
+    uint32_t only_errors_count;
 } HeTypeEvalApplication;
 
 /* he-dtt: set by a caller which typed the call's head itself, to the count
@@ -32560,7 +32564,15 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
                                             subject, types);
     application->unfinished_count =
         space_he_dtt_unfinished(application->arena, &application->unfinished);
+    application->only_errors_count = count ? 0u :
+        space_he_dtt_only_errors(application->arena, &application->only_errors);
     return count;
+}
+
+static uint32_t he_type_eval_argument_errors(void *context, Atom ***errors) {
+    HeTypeEvalApplication *application = context;
+    *errors = application->only_errors;
+    return application->only_errors_count;
 }
 
 static uint32_t he_type_eval_unfinished(void *context, Atom ***errors) {
@@ -32932,6 +32944,7 @@ static bool check_function_applicable(
         .accepted = accepted ? he_type_eval_accepted : NULL,
         .receive = dtt ? he_type_eval_receive : NULL,
         .unfinished = dtt ? he_type_eval_unfinished : NULL,
+        .argument_errors = dtt ? he_type_eval_argument_errors : NULL,
         .unfinished_first = dtt ? &unfinished_first : NULL,
         .first_applicable = language == CETTA_LANGUAGE_HE,
         .depth_first_errors = language == CETTA_LANGUAGE_HE,

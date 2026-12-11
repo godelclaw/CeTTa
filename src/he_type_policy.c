@@ -1331,8 +1331,19 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                 ? services->unfinished(services->context, &unfinished) : 0u;
             if (!count) {
                 bool saved = true;
+                Atom **only = NULL;
+                uint32_t only_count = !unfinished_count && services->argument_errors
+                    ? services->argument_errors(services->context, &only) : 0u;
                 if (unfinished_count) {
                     /* The branch has only its errors. */
+                } else if (only_count) {
+                    /* Every typing of the argument is an error: they are the
+                     * branch's errors. */
+                    for (uint32_t u = 0u; saved && !quiet && u < only_count; u++)
+                        saved = depth_first
+                            ? apply_order_pending(&order, (ApplyPending){i, p, APPLY_AFTER_TYPES,
+                                  0u, APPLY_PENDING_READY, false, only[u], NULL})
+                            : he_type_errors_push(errors, only[u]);
                 } else if (services->require_positive_type) {
                     if (depth_first)
                         saved = apply_order_pending(&order, (ApplyPending){i, p, 0u, i + 1u,

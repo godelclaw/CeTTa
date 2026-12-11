@@ -144,6 +144,10 @@ typedef struct {
      * by a bound on its search. They end the argument's branch, after its
      * types; the array belongs to the application arena. */
     uint32_t (*unfinished)(void *context, Atom ***errors);
+    /* Optional: after an `infer` which found no type, the argument's errors
+     * when every typing of it is one: they end the argument's branch, as the
+     * call's errors. The array belongs to the application arena. */
+    uint32_t (*argument_errors)(void *context, Atom ***errors);
     /* Optional profile-owned normalization of an instantiated domain or
      * codomain before refinement. False retains an incomplete judgment;
      * it must not be turned into a type refutation. */
