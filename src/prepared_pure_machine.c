@@ -1092,6 +1092,7 @@ static const PreparedPureBody *prepared_pure_body(
 }
 
 static bool prepared_pure_metatype_name(const Atom *type);
+static bool prepared_pure_dependent_arrow(const Atom *type);
 
 /* Whether `head` with `arity` arguments, a head without equations, is an HE
  * constructor the machine builds with a typing check: exactly one declared
@@ -1117,7 +1118,8 @@ bool cetta_prepared_pure_he_checked_constructor(Space *space, SymbolId head,
     Atom *type = count == 1u ? types[0] : NULL;
     bool ok = type && type->kind == ATOM_EXPR &&
         type->expr.len == (CettaExprLen)(arity + 2u) &&
-        atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow);
+        atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow) &&
+        !prepared_pure_dependent_arrow(type);
     for (CettaExprLen i = 0u; ok && i < arity; i++)
         ok = !prepared_pure_metatype_name(type->expr.elems[i + 1u]);
     free(types);
@@ -3438,6 +3440,23 @@ static bool prepared_pure_metatype_name(const Atom *type) {
          atom_symbol_current_id(type) == g_builtin_syms.grounded);
 }
 
+/* Whether a function type has a dependent parameter (: $x T), whose binder
+ * names what the function receives in the later types: the machine's
+ * typing is not dependent, so such a head is HE's to call or build. */
+static bool prepared_pure_dependent_arrow(const Atom *type) {
+    if (!type || type->kind != ATOM_EXPR || type->expr.len < 2u ||
+        !atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow))
+        return false;
+    for (CettaExprIndex i = 1u; i + 1u < type->expr.len; i++) {
+        const Atom *parameter = type->expr.elems[i];
+        if (parameter->kind == ATOM_EXPR && parameter->expr.len == 3u &&
+            atom_is_symbol_id(parameter->expr.elems[0], g_builtin_syms.colon) &&
+            parameter->expr.elems[1]->kind == ATOM_VAR)
+            return true;
+    }
+    return false;
+}
+
 /* As prepared_pure_value_signature, also giving each STRUCTURAL position's
  * closed formal in FORMALS, copied into KEEP. */
 enum { PREPARED_PURE_MAX_VERSION_ARITY = 16u };
@@ -3481,7 +3500,8 @@ static bool prepared_pure_value_signature_formals(
     bool ok = count == 1u && types && types[0] &&
         types[0]->kind == ATOM_EXPR &&
         types[0]->expr.len == (CettaExprLen)(arity + 2u) &&
-        atom_is_symbol_id(types[0]->expr.elems[0], g_builtin_syms.arrow);
+        atom_is_symbol_id(types[0]->expr.elems[0], g_builtin_syms.arrow) &&
+        !prepared_pure_dependent_arrow(types[0]);
     bool structural = false;
     for (CettaExprLen i = 0u; ok && i <= arity; i++) {
         Atom *type = types[0]->expr.elems[i + 1u];
@@ -13630,7 +13650,8 @@ static Atom *prepared_pure_constructor_type(
     Atom *type = count == 1u ? types[0] : NULL;
     free(types);
     return type && type->kind == ATOM_EXPR && type->expr.len == length + 1u &&
-        atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow)
+        atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow) &&
+        !prepared_pure_dependent_arrow(type)
         ? type : NULL;
 }
 
