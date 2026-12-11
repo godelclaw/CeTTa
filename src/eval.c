@@ -44034,6 +44034,12 @@ static void he_dtt_argument_plan(Arena *a, Atom *call, Atom *signature,
                 evaluation = he_dtt_plan_wrap(a, CETTA_INTERNAL_TAG_HE_DTT_TAKES,
                                               named, evaluation, NULL);
                 if (!evaluation) return;
+            } else if (evaluation == domains[i]) {
+                /* The binder keeps the name the check gave it, which nothing
+                 * read later changes: the argument is evaluated at its formal,
+                 * and its value does not bind the binder again. */
+                evaluation = function_domain_refine(env, a, formal);
+                if (!evaluation) return;
             }
         }
         domains[i] = evaluation;
