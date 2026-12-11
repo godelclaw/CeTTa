@@ -3693,8 +3693,10 @@ uint32_t space_he_dtt_check_added(Space *s, Arena *a, Atom *atom,
     return space_he_dtt_query_errors(s, a, atom, errors);
 }
 
-uint32_t space_he_dtt_query_errors(Space *s, Arena *a, Atom *atom,
-                                   Atom ***errors) {
+/* The errors among an atom's typings: all of them, or none when one
+ * typing is valid unless `beside_valid`. */
+static uint32_t dtt_query_error_typings(Space *s, Arena *a, Atom *atom,
+                                        Atom ***errors, bool beside_valid) {
     *errors = NULL;
     dtt_query_begin();
     DttTypings typings = {0};
@@ -3706,14 +3708,25 @@ uint32_t space_he_dtt_query_errors(Space *s, Arena *a, Atom *atom,
     for (uint32_t i = 0u; i < typings.len && !valid; i++)
         valid = dtt_valid(&typings.items[i]);
     uint32_t count = 0u;
-    if (!valid && typings.len) {
+    if ((beside_valid || !valid) && typings.len) {
         *errors = cetta_malloc(sizeof(Atom *) * typings.len);
-        for (uint32_t i = 0u; i < typings.len; i++)
-            (*errors)[count++] = typings.items[i].error;
+        for (uint32_t i = 0u; *errors && i < typings.len; i++)
+            if (!dtt_valid(&typings.items[i]) && typings.items[i].error)
+                (*errors)[count++] = typings.items[i].error;
     }
     dtt_typings_free(&typings);
     dtt_query_end();
     return count;
+}
+
+uint32_t space_he_dtt_query_errors(Space *s, Arena *a, Atom *atom,
+                                   Atom ***errors) {
+    return dtt_query_error_typings(s, a, atom, errors, false);
+}
+
+uint32_t space_he_dtt_error_typings(Space *s, Arena *a, Atom *atom,
+                                    Atom ***errors) {
+    return dtt_query_error_typings(s, a, atom, errors, true);
 }
 
 /* Types matched up to conversion, for the interpreter: *b is extended. A

@@ -640,6 +640,10 @@ bool space_he_dtt_match_types(Space *s, Arena *a, Atom *left, Atom *right,
  * converts to an ill-formed one, such as an alias of a dependent type whose
  * binder is out of scope, is NULL, with that error in *error. */
 Atom *space_he_dtt_head_type(Space *s, Arena *a, Atom *type, Atom **error);
+/* The errors among an atom's typings, beside valid ones too; the caller
+ * frees *errors. */
+uint32_t space_he_dtt_error_typings(Space *s, Arena *a, Atom *atom,
+                                    Atom ***errors);
 Atom *space_he_dtt_normal_form(Space *s, Arena *a, Atom *type);
 bool space_he_dtt_value_typing(bool on);
 bool space_he_dtt_converting(void);

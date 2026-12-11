@@ -31583,16 +31583,34 @@ static uint32_t he_dtt_head_types(Space *s, Arena *a, Atom *op,
      * the head's other typings stand without it, and a head with none
      * answers the call with its errors, as an error typing does. */
     uint32_t kept = 0u, failed = 0u;
-    Atom **errors = count ? arena_alloc(a, sizeof(Atom *) * count) : NULL;
+    Atom **errors = NULL;
     for (uint32_t i = 0u; i < count; i++) {
         Atom *error = NULL;
         Atom *type = space_he_dtt_head_type(s, a, (*types)[i], &error);
-        if (type)
+        if (type) {
             (*types)[kept++] = type;
-        else if (errors)
+            continue;
+        }
+        if (!errors)
+            errors = arena_alloc(a, sizeof(Atom *) * count);
+        if (errors)
             errors[failed++] = error;
     }
     if (!kept && failed) {
+        /* Every typing is an error now: the head's own error typings are
+         * among its errors too. */
+        Atom **direct = NULL;
+        uint32_t found = space_he_dtt_error_typings(s, a, op, &direct);
+        if (found) {
+            Atom **all = arena_alloc(a, sizeof(Atom *) * (failed + found));
+            if (all) {
+                memcpy(all, direct, sizeof(Atom *) * found);
+                memcpy(all + found, errors, sizeof(Atom *) * failed);
+                errors = all;
+                failed += found;
+            }
+        }
+        free(direct);
         free(*types);
         *types = NULL;
         *unfinished = errors;
