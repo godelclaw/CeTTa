@@ -4755,8 +4755,10 @@ static bool he_dispatch_apply_ready(Space *space, Arena *arena,
     Bindings empty;
     bindings_init(&empty);
     const Bindings *outer = environment ? environment : &empty;
-    /* HE's interpret_args returns an argument that evaluated to an error as
-     * the call's answer (return_on_error), the first one in order. */
+    /* HE's interpret_args evaluates each argument at its formal and returns
+     * one that answered an error as the call's answer (return_on_error), the
+     * first in order. The machine evaluated the arguments; at a literal
+     * formal the host casts each value as HE does there (he_value_checked_formal). */
     for (CettaExprIndex i = 1u; i < call->expr.len; i++) {
         Atom *argument = bindings_apply_if_vars(outer, arena,
                                                 call->expr.elems[i]);
@@ -4764,6 +4766,27 @@ static bool he_dispatch_apply_ready(Space *space, Arena *arena,
             outcome_set_add(outcomes, argument, outer);
             return true;
         }
+        Atom *formal = i < signature->expr.len - 1u ? signature->expr.elems[i] : NULL;
+        if (!argument || !he_host_casts_literal_formals() ||
+            !he_value_checked_formal(formal) ||
+            he_value_fits_literal_formal(argument, formal))
+            continue;
+        OutcomeSet cast;
+        outcome_set_init(&cast);
+        type_cast_outcomes(space, arena, argument, formal, outer, &cast);
+        bool refused = false;
+        for (CettaCount c = 0u; c < cast.len; c++)
+            refused |= atom_is_error(outcome_atom_materialize(arena, &cast.items[c]));
+        if (refused) {
+            for (CettaCount c = 0u; c < cast.len; c++) {
+                Atom *answer = outcome_atom_materialize(arena, &cast.items[c]);
+                if (atom_is_error(answer))
+                    outcome_set_add(outcomes, answer, outer);
+            }
+            outcome_set_free(&cast);
+            return true;
+        }
+        outcome_set_free(&cast);
     }
     CettaCallOutcome returned;
     if (prepared_pure_closed_call_try(space, arena, call, fuel, true, false,

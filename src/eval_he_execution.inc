@@ -1202,6 +1202,42 @@ static Atom *he_dispatch_signature(Space *space, SymbolId head,
     return memo->signature;
 }
 
+/* A formal whose members are literals: HE's cast of an answer at it is
+ * settled by the answer's kind in nearly every case, so where the machine
+ * evaluates such an argument, the host casts each value at the call
+ * (he_dispatch_apply_ready) instead of evaluating the whole call itself. */
+static bool he_value_checked_formal(Atom *formal) {
+    return formal && formal->kind == ATOM_SYMBOL &&
+        (he_execution_type_name(formal, "Number") ||
+         he_execution_type_name(formal, "String") ||
+         he_execution_type_name(formal, "Bool"));
+}
+
+/* Whether the host casts the machine's values at literal formals: in the
+ * profiles whose HE checks a %Undefined% answer at its formal (HE-fixed
+ * #1154). he-compat keeps Rust HE main, which leaves that answer unchecked. */
+static bool he_host_casts_literal_formals(void) {
+    return !active_profile_uses_rust_he_compat_semantics() || eval_he_dtt_active();
+}
+
+/* Whether `value` is a member of the literal formal by its kind alone. */
+static bool he_value_fits_literal_formal(Atom *value, Atom *formal) {
+    if (!value)
+        return false;
+    if (he_execution_type_name(formal, "Bool"))
+        return is_true_atom(value) || is_false_atom(value);
+    if (value->kind != ATOM_GROUNDED)
+        return false;
+    switch (value->ground.gkind) {
+    case GV_INT: case GV_FLOAT: case GV_BIGINT: case GV_RATIONAL:
+        return he_execution_type_name(formal, "Number");
+    case GV_STRING:
+        return he_execution_type_name(formal, "String");
+    default:
+        return false;
+    }
+}
+
 /* How the shared machine meets a call of a head with `signature`, as HE's
  * typed call proceeds: the call is checked by its argument expressions'
  * types, then each argument is evaluated at its formal, then the call over
@@ -1266,7 +1302,14 @@ static PettaMachineHostMode he_dispatch_host_mode(Space *space,
             !symbol_id_is_builtin(head) &&
             space_head_call_untyped(space, head, argument->expr.len - 1u)) {
             HeExpectedCast cast = he_expected_cast(space, argument, formal);
-            strict = cast == HE_CAST_NONE || cast == HE_CAST_NEUTRAL;
+            /* Where the host casts each value at a literal formal
+             * (he_dispatch_apply_ready), an argument whose every answer HE
+             * casts there, or meets it exactly, runs in the machine; one HE
+             * leaves unchecked is the host's to evaluate. */
+            if (he_host_casts_literal_formals() && he_value_checked_formal(formal))
+                strict = cast == HE_CAST_NEUTRAL || cast == HE_CAST_AT_EXPECTED;
+            else
+                strict = cast == HE_CAST_NONE || cast == HE_CAST_NEUTRAL;
         } else {
             /* A typed operation's answers meet the formal unchanged where
              * its one type is the formal itself. */
