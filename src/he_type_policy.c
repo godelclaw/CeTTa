@@ -1425,6 +1425,16 @@ static inline __attribute__((always_inline)) HeTypeApplicability he_type_call_fo
                     ? apply_order_pending(&order, (ApplyPending){i, p, APPLY_AFTER_TYPES,
                           0u, APPLY_PENDING_READY, true, unfinished[u], NULL})
                     : he_type_errors_push(errors, unfinished[u]);
+            /* The argument's error typings beside its types: each its own
+             * branch's error, after the types. */
+            Atom **beside = NULL;
+            uint32_t beside_count = services->beside_errors
+                ? services->beside_errors(services->context, &beside) : 0u;
+            for (uint32_t u = 0u; saved && !quiet && u < beside_count; u++)
+                saved = depth_first
+                    ? apply_order_pending(&order, (ApplyPending){i, p, APPLY_AFTER_TYPES,
+                          0u, APPLY_PENDING_READY, false, beside[u], NULL})
+                    : he_type_errors_push(errors, beside[u]);
             free(actual);
             if (!saved) goto incomplete;
         }

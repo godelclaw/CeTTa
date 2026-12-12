@@ -152,9 +152,14 @@ typedef struct {
     bool case_switches_on_empty;
     /* HE's typed operations: arithmetic and comparison check their
      * arguments as written, then cast each one they evaluate at its formal
-     * before the next (interpret_args).  A comparison the region would give
-     * the host over arguments it computed goes to the host as written. */
+     * before the next (interpret_args).  The region computes such an
+     * operation over arguments it evaluates only where `he_operation_plain`
+     * says HE's reading of its written arguments is settled; it checks each
+     * argument's value as it returns, before the next argument runs, and
+     * withdraws a run where a value does not decide.  Otherwise the
+     * equation is no region's. */
     bool typed_operations;
+    bool (*he_operation_plain)(void *context, Space *space, Atom *expr);
 } CettaOpenEquationHost;
 
 /* Term carriers the compiled region interprets. Sharing is visited once;
@@ -439,6 +444,15 @@ typedef struct {
      * language would evaluate further (an expression the program can
      * reduce, or a variable).  NULL: no row is checked. */
     bool (*value_reducible)(void *context, Space *space, Atom *row);
+    /* HE: whether a value's type is declared (a symbol's, a head's, or rows
+     * declaring an expression whole), which an equality's type then is:
+     * the region compares only values whose types their kinds settle. */
+    bool (*he_value_typed)(void *context, Space *space, Atom *value);
+    /* HE: whether evaluating a term may evaluate a space's rows, which may
+     * hold code with effects.  A run that withdraws on an error gives the
+     * host no such goal: it withdraws first, so its replay repeats
+     * nothing. */
+    bool (*he_term_reaches_rows)(void *context, Space *space, Atom *term);
     /* HE's error is a value that replaces the evaluation reading it, and
      * that a completed producer drops beside a success; the region keeps
      * PeTTa's reading.  An error a host goal answers, or one the region

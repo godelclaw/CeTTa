@@ -585,6 +585,12 @@ struct CettaOpenEquationProgram {
      * static-call plans owned by this program's arena. */
     const PettaPlanNode **host_plans;
     uint32_t host_plan_len, host_plan_cap;
+    /* A HOST goal written as its source writes it: each argument a
+     * variable or an atom, none a value the region computed
+     * (oem_host_arguments_written), by host plan index; an index past
+     * `host_written_len` is not. */
+    bool *host_written;
+    uint32_t host_written_len, host_written_cap;
     /* Under `evaluates_instances`, a match leg's own source and its exposed
      * output: a row that could still reduce sends that source to the host,
      * whose answers fill the output (a MATCH step's `relation`, plus one). */
@@ -701,6 +707,7 @@ void cetta_open_equation_program_release(
     free(program->templates);
     free(program->template_children);
     free(program->host_plans);
+    free(program->host_written);
     free(program->match_fallbacks);
     free(program->slot_stores);
     free(program->cell_slots);
@@ -731,6 +738,7 @@ void cetta_open_equation_program_storage_census(
     cetta_storage_array(census, program->templates, program->template_cap, sizeof(*program->templates), 0u);
     cetta_storage_array(census, program->template_children, program->template_child_cap, sizeof(*program->template_children), 0u);
     cetta_storage_array(census, program->host_plans, program->host_plan_cap, sizeof(*program->host_plans), 0u);
+    cetta_storage_array(census, program->host_written, program->host_written_cap, sizeof(*program->host_written), 0u);
     cetta_storage_array(census, program->slot_stores, program->slot_store_cap, sizeof(*program->slot_stores), 0u);
     cetta_storage_array(census, program->cell_slots, program->cell_slot_cap, sizeof(*program->cell_slots), 0u);
     cetta_storage_array(census, program->sources, program->source_cap, sizeof(*program->sources), 0u);
@@ -1602,27 +1610,30 @@ static bool oem_is_test(SymbolId head) {
            head == g_builtin_syms.op_eq;
 }
 
-/* Under HE's typed operations (CettaOpenEquationHost.typed_operations): a
- * comparison with an argument the region would evaluate.  HE checks a
- * comparison's written arguments before it evaluates any, then casts each
- * value it evaluates at its formal; the region would evaluate the arguments
- * into holes and give the host the comparison over their values, which keeps
- * neither reading, so the host takes such a comparison as written.
- * Arithmetic and a condition's comparison stay the region's: a refusal there
- * withdraws a run without effects, which the host evaluates again, and a run
- * with effects does not take them (he_compiled_admitted). */
-static bool oem_he_comparison_computes(const OemCompile *compile,
+static bool oem_he_arithmetic(SymbolId head) {
+    return head == g_builtin_syms.op_plus || head == g_builtin_syms.op_minus ||
+           head == g_builtin_syms.op_mul || head == g_builtin_syms.op_div ||
+           head == g_builtin_syms.op_mod;
+}
+
+/* Under HE's typed operations (CettaOpenEquationHost.typed_operations): an
+ * arithmetic, order or equality whose reading of its written arguments the
+ * host does not settle (he_operation_plain), which the region leaves to the
+ * machine whole: it would evaluate the arguments into holes, where HE
+ * first checks them as written. */
+static bool oem_he_operation_unsettled(const OemCompile *compile,
                                        const Atom *expr) {
     if (!compile->host || !compile->host->typed_operations || !expr ||
         expr->kind != ATOM_EXPR || expr->expr.len != 3u ||
-        expr->expr.elems[0]->kind != ATOM_SYMBOL ||
-        !oem_is_test(atom_symbol_current_id(expr->expr.elems[0])))
+        expr->expr.elems[0]->kind != ATOM_SYMBOL)
         return false;
-    for (CettaExprIndex i = 1u; i < 3u; i++)
-        if (expr->expr.elems[i]->kind == ATOM_EXPR &&
-            expr->expr.elems[i]->expr.len != 0u)
-            return true;
-    return false;
+    SymbolId head = atom_symbol_current_id(expr->expr.elems[0]);
+    if (!oem_he_arithmetic(head) && !oem_is_test(head))
+        return false;
+    return !compile->host->he_operation_plain ||
+        !compile->host->he_operation_plain(compile->host->context,
+                                           compile->program->space,
+                                           (Atom *)expr);
 }
 
 /* The source head of a call occurrence the program plans as a relation. */
@@ -2505,6 +2516,20 @@ static uint32_t oem_host_fast_path(const OemCompile *compile, Atom *expr,
     return OEM_HOST_PURE;
 }
 
+/* Whether the host receives `expr` as its source writes it: a call whose
+ * arguments are each a variable or an atom.  An argument the source
+ * computes is a value the region computed before the goal, which HE would
+ * have checked as written and cast at its formal instead. */
+static bool oem_host_arguments_written(const Atom *expr) {
+    if (!expr || expr->kind != ATOM_EXPR || expr->expr.len == 0u ||
+        expr->expr.elems[0]->kind != ATOM_SYMBOL)
+        return false;
+    for (CettaExprIndex i = 1u; i < expr->expr.len; i++)
+        if (expr->expr.elems[i]->kind == ATOM_EXPR)
+            return false;
+    return true;
+}
+
 /* An operation outside the fragment, as a goal for the host: the whole
  * expression over the equation's variables, whose value fills a hole. */
 static bool oem_build_host_goal(OemCompile *compile, Atom *expr,
@@ -2519,6 +2544,15 @@ static bool oem_build_host_goal(OemCompile *compile, Atom *expr,
                      sizeof(*program->host_plans)))
         return oem_reject(compile, "out of memory");
     OemNode node = {.kind = OEM_N_HOST, .relation = program->host_plan_len};
+    if (oem_host_arguments_written(expr)) {
+        if (!oem_reserve((void **)&program->host_written,
+                         &program->host_written_cap, node.relation + 1u,
+                         sizeof(*program->host_written)))
+            return oem_reject(compile, "out of memory");
+        while (program->host_written_len < node.relation)
+            program->host_written[program->host_written_len++] = false;
+        program->host_written[program->host_written_len++] = true;
+    }
     node.host_fast = counted
         ? (uint8_t)OEM_HOST_COUNTED
         : (uint8_t)oem_host_fast_path(compile, expr, plan, &node.op);
@@ -3616,9 +3650,8 @@ static bool oem_build_value_native(OemCompile *compile, Atom *expr,
         (plan->computation.control.operation == CETTA_CONTROL_SEQUENCE_MANY && expr->expr.len == 3u))
         return oem_build_bindings(compile, expr, plan, depth, false, out);
     bool symbol_head = expr->expr.elems[0]->kind == ATOM_SYMBOL;
-    if (symbol_head && oem_he_comparison_computes(compile, expr))
-        return oem_build_host(compile, expr, plan, depth,
-                              "HE types the comparison's evaluated arguments", out);
+    if (symbol_head && oem_he_operation_unsettled(compile, expr))
+        return oem_reject(compile, "HE checks the operation's written arguments");
     if (symbol_head && expr->expr.len == 4u &&
         atom_symbol_current_id(expr->expr.elems[0]) == g_builtin_syms.match)
         return oem_build_match(compile, expr, plan, depth, false, out);
@@ -4027,6 +4060,9 @@ static bool oem_build_tail_native(OemCompile *compile, Atom *expr,
             !petta_semantics_existence_view(
                 test, compile->host ? compile->host->reify_head
                                     : SYMBOL_ID_NONE, NULL);
+        if (comparison && oem_he_operation_unsettled(compile, test))
+            return oem_reject(compile,
+                              "HE checks the condition's written arguments");
         bool guarded = comparison &&
             oem_builtin_source(compile, test, test_plan);
         if (guarded && compile->host->builtin_equations(
@@ -4496,6 +4532,50 @@ static bool oem_build_match(OemCompile *compile, Atom *expr,
 
 static bool oem_emit_goals(OemCompile *compile, uint32_t index);
 
+/* Under HE's typed operations, whether an arithmetic or order checks its
+ * argument `index` before a later argument runs: HE casts each argument
+ * at Number as it returns, so a later argument that answers nothing cannot
+ * hide this one's error.  A literal was checked as written
+ * (he_operation_plain), and an argument followed by leaves only meets the
+ * operation's own refusal. */
+static bool oem_he_checks_before(const OemCompile *compile,
+                                 const OemNode *node, uint32_t index) {
+    if (!compile->host || !compile->host->typed_operations ||
+        (node->kind != OEM_N_PRIM && node->kind != OEM_N_IF) ||
+        (!oem_he_arithmetic(node->op) &&
+         (!oem_is_test(node->op) || node->op == g_builtin_syms.op_eq)))
+        return false;
+    uint32_t own = compile->node_children[node->first + index];
+    uint32_t exposed = compile->nodes[own].exposed;
+    if (compile->nodes[own].kind == OEM_N_VALUE &&
+        compile->program->templates[exposed].kind == OEM_T_LITERAL)
+        return false;
+    for (uint32_t later = index + 1u; later < node->count; later++) {
+        const OemNode *next =
+            &compile->nodes[compile->node_children[node->first + later]];
+        if (next->kind != OEM_N_VALUE || next->count != 0u)
+            return true;
+    }
+    return false;
+}
+
+/* `(+ v v)` into a scratch hole: v's value is a number, or the operation
+ * refuses it (oem_host_arithmetic), which withdraws the run. */
+static bool oem_emit_number_check(OemCompile *compile, uint32_t value) {
+    uint32_t pair[2] = {value, value};
+    uint32_t first_arg = 0u;
+    uint32_t head = 0u;
+    uint32_t scratch = 0u;
+    return oem_hole(compile, &scratch) &&
+        oem_args(compile, pair, 2u, &first_arg) &&
+        oem_op_literal(compile, g_builtin_syms.op_plus, &head) &&
+        oem_emit(compile, (OemStep){
+            .kind = OEM_S_PRIM, .op = g_builtin_syms.op_plus,
+            .first_arg = first_arg, .arg_count = 2u,
+            .pattern = scratch, .value = head,
+        }, NULL);
+}
+
 static bool oem_emit_element_goals(OemCompile *compile, const OemNode *node,
                                    uint32_t *first_arg_out) {
     uint32_t *args = malloc(sizeof(*args) * (node->count ? node->count : 1u));
@@ -4504,7 +4584,9 @@ static bool oem_emit_element_goals(OemCompile *compile, const OemNode *node,
     bool ok = true;
     for (uint32_t index = 0u; ok && index < node->count; index++) {
         uint32_t child = compile->node_children[node->first + index];
-        ok = oem_emit_goals(compile, child);
+        ok = oem_emit_goals(compile, child) &&
+            (!oem_he_checks_before(compile, node, index) ||
+             oem_emit_number_check(compile, compile->nodes[child].exposed));
         args[index] = compile->nodes[child].exposed;
     }
     ok = ok && oem_args(compile, args, node->count, first_arg_out);
@@ -8033,6 +8115,9 @@ struct CettaOpenEquationCursor {
     bool host_own_recovers;
     /* No work remains after this host goal except returning its bindings. */
     bool host_terminal;
+    /* The HOST step issuing the current goal sends it as written
+     * (CettaOpenEquationProgram.host_written). */
+    bool host_written;
     OemCollectBox *completed_collection;
     const OemCont *collection_after;
     /* The cursor has entered a call dispatched at run time, whose return
@@ -9938,8 +10023,16 @@ static inline __attribute__((always_inline)) OemRun oem_host_arithmetic(
     }
     Atom *head = program->templates[step->value].literal;
     /* HE's argument type error, which the host raises over the written
-     * arguments: a run without effects is withdrawn to be evaluated again. */
-    if (he && oem_he_equality_classes_differ(cursor, step->op, args, 2u)) {
+     * arguments: a run without effects is withdrawn to be evaluated again.
+     * So is an equality over a value whose type is declared, which the
+     * other value must meet as HE casts it: its kind does not settle that. */
+    if (he && (oem_he_equality_classes_differ(cursor, step->op, args, 2u) ||
+               (step->op == g_builtin_syms.op_eq &&
+                cursor->runtime.he_value_typed &&
+                (cursor->runtime.he_value_typed(cursor->runtime.context,
+                                                program->space, args[0]) ||
+                 cursor->runtime.he_value_typed(cursor->runtime.context,
+                                                program->space, args[1]))))) {
         cursor->handoff = cursor->runtime.withdraws_on_error
             ? CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN
             : CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
@@ -11666,16 +11759,34 @@ static __attribute__((noinline)) OemRun oem_host_with_continuation(
     oem_forget_answer_vars(cursor);
     if (!goal || !destination)
         return OEM_RUN_HANDOFF;
+    /* A run without effects is withdrawn, to be evaluated again, where it
+     * meets an error: a goal that may evaluate a space's rows, whose code
+     * may have effects, withdraws it first, before that code runs. */
+    if (cursor->runtime.withdraws_on_error &&
+        cursor->runtime.he_term_reaches_rows &&
+        cursor->runtime.he_term_reaches_rows(cursor->runtime.context,
+                                             cursor->program->space,
+                                             oem_deref(cursor, goal))) {
+        cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN;
+        return OEM_RUN_HANDOFF;
+    }
     /* Under HE's reading an error answer replaces the evaluation that reads
      * it, which the cursor's accept does (withdraw or raise); a terminal
      * transfer from a continuation would bind it into that continuation's
-     * output instead.  A goal with no continuation left is the run's
-     * answer, which nothing reads. */
+     * output instead, as (let $v GOAL (Pair $v $v)) would build a pair of
+     * it.  A goal sent as written whose answer is the run's output itself,
+     * with nothing after it but returns, gives an error as the run's
+     * answer, which nothing reads, and the host checks it as HE does: that
+     * transfer stays terminal.  A goal over a value the region computed
+     * is not HE's written call, whose error the evaluator gives again. */
     bool he_errors = cursor->runtime.withdraws_on_error ||
         cursor->runtime.raises_he_errors;
     bool terminal = !resume ? cursor->frame_len == 0u
-        : !he_errors && oem_host_returns_only(cursor, resume->program,
-                                              resume->pc, resume->parent);
+        : (!he_errors || (cursor->host_written && cursor->destination &&
+                          oem_deref(cursor, destination) ==
+                          oem_deref(cursor, cursor->destination))) &&
+          oem_host_returns_only(cursor, resume->program, resume->pc,
+                                resume->parent);
     if (terminal && resume && !oem_host_return_stores(
             cursor, resume->program, resume->pc, resume->locals,
             resume->parent))
@@ -11849,6 +11960,14 @@ static OemRun oem_match_fallback_host(
     CettaOpenEquationCursor *cursor, const CettaOpenEquationProgram *program,
     Atom **locals, uint32_t local_count, const OemCont *cont, uint32_t depth,
     const OemStep *step) {
+    /* A run without effects is withdrawn, to be evaluated again, where it
+     * meets an error; a row's code may have effects, which evaluating the
+     * run again would repeat.  Such a run is withdrawn here, before any of
+     * that code runs. */
+    if (cursor->runtime.withdraws_on_error) {
+        cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN;
+        return OEM_RUN_HANDOFF;
+    }
     const uint32_t source = program->match_fallbacks[step->relation - 1u].source;
     const uint32_t exposed = program->match_fallbacks[step->relation - 1u].exposed;
     const bool tail = program->match_fallbacks[step->relation - 1u].tail;
@@ -11953,8 +12072,33 @@ static __attribute__((noinline)) OemRun oem_host_step(
     /* A dynamic application has no static plan. A written call over
      * computed values keeps its static plan with value children. */
     CettaOpenEquationHostMode mode = oem_host_step_mode(step, plan);
-    return oem_host_goal(cursor, program, pc + 1u, locals, local_count, cont, depth,
-                         goal, destination, plan, mode);
+    cursor->host_written = !type_guard &&
+        step->relation < program->host_written_len &&
+        program->host_written[step->relation];
+    /* An equality over values the region computed, one of whose types is
+     * declared: HE casts the other at the type the first fixes, which the
+     * host's check of the values does not (oem_host_arithmetic). */
+    if (!cursor->host_written && !type_guard && goal &&
+        cursor->runtime.he_value_typed && goal->kind == ATOM_EXPR &&
+        goal->expr.len == 3u &&
+        atom_is_symbol_id(goal->expr.elems[0], g_builtin_syms.op_eq)) {
+        Atom *left = oem_resolve_mode(cursor, goal->expr.elems[1], true);
+        Atom *right = oem_resolve_mode(cursor, goal->expr.elems[2], true);
+        if (!left || !right ||
+            cursor->runtime.he_value_typed(cursor->runtime.context,
+                                           program->space, left) ||
+            cursor->runtime.he_value_typed(cursor->runtime.context,
+                                           program->space, right)) {
+            cursor->handoff = cursor->runtime.withdraws_on_error
+                ? CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN
+                : CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
+            return OEM_RUN_HANDOFF;
+        }
+    }
+    OemRun run = oem_host_goal(cursor, program, pc + 1u, locals, local_count,
+                               cont, depth, goal, destination, plan, mode);
+    cursor->host_written = false;
+    return run;
 }
 
 /* The host enumerates match environments; each resumes the compiled body.

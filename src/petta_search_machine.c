@@ -41668,6 +41668,10 @@ static bool petta_machine_dispatch_goal(
             }
             return true;
         }
+        /* A fallback after a success is never published: the producer's end
+         * reads visibility as here, and a success stays.  It is not kept. */
+        if (value && !petta_completion_value_visible(machine, owner, value))
+            return false;
         Atom *roots[] = {owner->as.outcomes.source, value};
         Bindings captured;
         bindings_init(&captured);

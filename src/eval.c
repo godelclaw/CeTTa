@@ -16138,6 +16138,15 @@ static bool he_canonical_argument_schedule(Space *s, Arena *a, Atom *type,
 static bool he_canonical_control_schedule(Space *s, Arena *a, Atom *atom,
     Atom *type, Atom *source, int fuel, const Bindings *env,
     bool preserve_bindings, bool query_closed, bool direct_source, OutcomeSet *os);
+static Atom *he_if_condition_formal(Space *s, Arena *a, Atom *call,
+                                    Atom *condition, Atom *expected, int fuel,
+                                    const Bindings *env, OutcomeSet *os,
+                                    bool *refused);
+static Atom *he_call_declared_range(Space *space, Atom *call);
+static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
+                                         CettaExprLen arity, Atom **single);
+static bool he_value_is_tuple(Space *space, const Atom *value);
+static bool he_head_mixed(Space *space, SymbolId head);
 static bool he_canonical_query_closed(bool source_closed);
 static bool he_canonical_caller_schedule(Space *s, Arena *a, Atom *type,
     Atom *atom, int fuel, const Bindings *prefix,
@@ -16263,6 +16272,26 @@ static bool he_raw_case_collect(Space *s, Arena *a, Atom *atom, int fuel,
    contract paths perform their own return enforcement.  A successful cast
    retains its caller-visible type refinement just as the canonical cast
    does. Returns true when the cast has handled the result. */
+/* Whether HE evaluates `result` as a tuple and returns it as it is: an
+ * expression whose head has no function type among its types
+ * (interpret_expression's tuple path) and that no row types whole, whose
+ * types the type it is expected at would meet (he_value_is_tuple). */
+static bool he_result_is_tuple(Space *s, Arena *a, Atom *result) {
+    if (!result || result->kind != ATOM_EXPR || result->expr.len == 0u)
+        return false;
+    SymbolId head = atom_head_symbol_id(result);
+    if (head != SYMBOL_ID_NONE)
+        return he_value_is_tuple(s, result);
+    Atom **types = NULL;
+    uint32_t count = eval_get_atom_types_profiled(s, a, result->expr.elems[0],
+                                                  &types);
+    bool function = false;
+    for (uint32_t i = 0u; i < count && !function; i++)
+        function = types[i] && is_function_type(types[i]);
+    free(types);
+    return !function;
+}
+
 static bool he_inert_result_cast(Space *s, Arena *a, Atom *declared_type,
                                  Outcome *seed, bool preserve_bindings,
                                  OutcomeSet *outcomes,
@@ -16284,6 +16313,10 @@ static bool he_inert_result_cast(Space *s, Arena *a, Atom *declared_type,
     Atom *result = outcome_atom_materialize(a, seed);
     if (!result || atom_is_legacy_empty_sentinel(result) ||
         (eval_failure_values() ? ai_outcome_raised(seed) : atom_is_error(result)))
+        return false;
+    /* An expression whose head no function type declares is a tuple, which
+     * HE evaluates as one (interpret_tuple) and returns uncast. */
+    if (he_result_is_tuple(s, a, result))
         return false;
     OutcomeSet cast;
     outcome_set_init(&cast);
@@ -32666,6 +32699,10 @@ typedef struct {
      * of it was an error. */
     Atom **only_errors;
     uint32_t only_errors_count;
+    /* The errors of the last inferred argument's typings beside its types
+     * (he_application_typings). */
+    Atom **beside;
+    uint32_t beside_count;
 } HeTypeEvalApplication;
 
 /* he-dtt: set by a caller which typed the call's head itself, to the count
@@ -32697,7 +32734,7 @@ static uint32_t he_type_eval_call_types(void *context, Arena *arena, Atom *call,
         : space_he_call_types(application->space, arena, call, signature, types);
 }
 
-/* Within a written argument's own typing (he_application_error_typings):
+/* Within a written argument's own typing (he_application_typings):
  * how many such typings are open. */
 static _Thread_local uint32_t g_he_application_typing_depth;
 
@@ -32729,18 +32766,112 @@ static Atom *he_application_error_declared_formal(Arena *a, Atom *subject,
     return named ? atom_expr3(a, error->expr.elems[0], subject, named) : error;
 }
 
-/* The typings HE's checker gives `subject`, a written application of a head
- * whose function types of its arity none applies (types.rs
- * get_application_types): each check's errors, in their order, in
- * *errors.  Where `as_types`, Rust HE main's reading of such a typing
- * where it is an argument within another written application: its
+/* HE's typing of `subject`, an application written within a call's
+ * arguments (types.rs get_application_types): its head's function types
+ * (a head that is itself an expression, by that expression's types), each
+ * checked against the subject.  *applicable where one applies, with the
+ * result types those that apply give in *results; otherwise the errors of
+ * each check in their order in *errors: a function type of another arity
+ * is IncorrectNumberOfArguments.  Where `as_types`, Rust HE main's reading
+ * of such an error typing within another written application: its
  * function type (AtomType::as_atom), which then meets the formal there.
- * Zero where the subject is no such application. */
-static uint32_t he_application_error_typings(Space *s, Arena *a, Atom *subject,
-                                             bool as_types, Atom ***errors) {
+ * *values says whether the head also has a type that is no function type,
+ * whose tuple typing the subject keeps.  Zero where the subject has no
+ * function type to check. */
+/* HE's tuple typings of `subject` (types.rs get_tuple_types): each type of
+ * its head that is no function type, then each type of each argument in
+ * turn, every combination; none where an argument has no type.  At most
+ * 16, in a malloc'd array. */
+static uint32_t he_tuple_typings(Space *s, Arena *a, Atom *subject,
+                                 Atom ***out) {
+    *out = NULL;
+    if (!subject || subject->kind != ATOM_EXPR || subject->expr.len == 0u ||
+        subject->expr.len > 9u)
+        return 0u;
+    CettaExprLen len = subject->expr.len;
+    Atom **choices[9] = {NULL};
+    uint32_t counts[9] = {0u};
+    uint32_t total = 1u;
+    bool ok = true;
+    for (CettaExprIndex i = 0u; ok && i < len; i++) {
+        Atom **types = NULL;
+        uint32_t count = eval_get_atom_types_profiled(s, a,
+            subject->expr.elems[i], &types);
+        uint32_t kept = 0u;
+        for (uint32_t t = 0u; t < count; t++) {
+            if (!types[t] ||
+                atom_is_symbol_id(types[t], g_builtin_syms.undefined_type) ||
+                (i == 0u && is_function_type(types[t])))
+                continue;
+            types[kept++] = types[t];
+        }
+        choices[i] = types;
+        counts[i] = kept;
+        ok = kept != 0u && total <= 16u / kept;
+        total *= kept ? kept : 1u;
+    }
+    uint32_t made = 0u;
+    if (ok && total) {
+        *out = cetta_malloc(sizeof(Atom *) * total);
+        Atom *row[9];
+        for (uint32_t n = 0u; *out && n < total; n++) {
+            uint32_t rest = n;
+            for (CettaExprIndex i = len; i-- > 0u;) {
+                row[i] = choices[i][rest % counts[i]];
+                rest /= counts[i];
+            }
+            Atom *tuple = atom_expr(a, row, len);
+            if (tuple)
+                (*out)[made++] = tuple;
+        }
+    }
+    for (CettaExprIndex i = 0u; i < len; i++)
+        free(choices[i]);
+    if (!made) {
+        free(*out);
+        *out = NULL;
+    }
+    return made;
+}
+
+/* Whether `subject`'s head has both a function type and a type that is
+ * none (he_application_typings). */
+static bool he_head_types_mixed(Space *s, Arena *a, Atom *subject) {
+    if (!subject || subject->kind != ATOM_EXPR || subject->expr.len == 0u)
+        return false;
+    SymbolId head = atom_head_symbol_id(subject);
+    if (head != SYMBOL_ID_NONE)
+        return he_head_mixed(s, head);
+    Atom **types = NULL;
+    uint32_t count = eval_get_atom_types_profiled(s, a, subject->expr.elems[0],
+                                                  &types);
+    bool function = false;
+    bool value = false;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (!types[i])
+            continue;
+        if (is_function_type(types[i]))
+            function = true;
+        else if (!atom_is_symbol_id(types[i], g_builtin_syms.undefined_type))
+            value = true;
+    }
+    free(types);
+    return function && value;
+}
+
+static uint32_t he_application_typings(Space *s, Arena *a, Atom *subject,
+                                       bool as_types, bool *applicable,
+                                       bool *values, Atom ***results,
+                                       uint32_t *result_count,
+                                       Atom ***errors) {
     *errors = NULL;
-    if (!subject || subject->kind != ATOM_EXPR || subject->expr.len < 2u ||
-        subject->expr.elems[0]->kind != ATOM_SYMBOL ||
+    *applicable = false;
+    *values = false;
+    *results = NULL;
+    *result_count = 0u;
+    if (!subject || subject->kind != ATOM_EXPR || subject->expr.len < 1u ||
+        (subject->expr.elems[0]->kind != ATOM_SYMBOL &&
+         subject->expr.elems[0]->kind != ATOM_EXPR) ||
         g_he_application_typing_depth >= 64u)
         return 0u;
     CettaExprLen nargs = subject->expr.len - 1u;
@@ -32749,21 +32880,44 @@ static uint32_t he_application_error_typings(Space *s, Arena *a, Atom *subject,
                                                   &types);
     ApplicabilityErrors found;
     applicability_errors_init(&found);
-    bool applicable = false;
+    ApplicabilityTypes contracts;
+    applicability_types_init(&contracts);
+    /* CeTTa's own builtins may declare a further arity beside HE's (if's
+     * two-argument form): a call of a declared arity is not checked against
+     * the others, which HE does not have. */
+    SymbolId head = atom_head_symbol_id(subject);
+    bool overload = false;
+    for (uint32_t i = 0u; i < count && !overload; i++)
+        overload = types[i] && is_function_type(types[i]) &&
+            get_function_arg_count(types[i]) == nargs;
+    overload = overload && head != SYMBOL_ID_NONE &&
+        symbol_id_is_builtin_for(head, eval_current_language_id());
     uint32_t functions = 0u;
     g_he_application_typing_depth++;
-    for (uint32_t i = 0u; i < count && !applicable; i++) {
-        if (!is_function_type(types[i]) ||
-            get_function_arg_count(types[i]) != nargs)
+    for (uint32_t i = 0u; i < count; i++) {
+        if (!types[i] || !is_function_type(types[i])) {
+            if (types[i] && !atom_is_symbol_id(types[i],
+                                               g_builtin_syms.undefined_type))
+                *values = true;
+            continue;
+        }
+        if (overload && get_function_arg_count(types[i]) != nargs)
             continue;
         functions++;
         Atom *fresh = cetta_instantiate_frame_syntax(a, types[i]);
+        if (get_function_arg_count(types[i]) != nargs) {
+            applicability_errors_push(&found, as_types ? fresh
+                : atom_error(a, subject,
+                             atom_symbol(a, "IncorrectNumberOfArguments")));
+            continue;
+        }
         ApplicabilityErrors errors;
         applicability_errors_init(&errors);
-        applicable = check_function_applicable(subject, fresh,
+        bool ok = check_function_applicable(subject, fresh,
             atom_undefined_type(a), s, a, eval_get_default_fuel(), false,
-            &errors, NULL, NULL);
-        for (uint32_t j = 0u; !applicable && j < errors.len; j++)
+            &errors, &contracts, NULL);
+        *applicable |= ok;
+        for (uint32_t j = 0u; !ok && j < errors.len; j++)
             applicability_errors_push(&found, as_types ? fresh
                 : he_application_error_declared_formal(a, subject, fresh,
                                                        errors.items[j]));
@@ -32771,7 +32925,14 @@ static uint32_t he_application_error_typings(Space *s, Arena *a, Atom *subject,
     }
     g_he_application_typing_depth--;
     free(types);
-    uint32_t total = applicable || !functions ? 0u : found.len;
+    if (*applicable && contracts.len) {
+        *results = arena_alloc(a, sizeof(Atom *) * contracts.len);
+        if (*results) {
+            memcpy(*results, contracts.items, sizeof(Atom *) * contracts.len);
+            *result_count = contracts.len;
+        }
+    }
+    uint32_t total = *applicable || !functions ? 0u : found.len;
     if (total) {
         *errors = arena_alloc(a, sizeof(Atom *) * total);
         if (*errors)
@@ -32779,6 +32940,7 @@ static uint32_t he_application_error_typings(Space *s, Arena *a, Atom *subject,
         else
             total = 0u;
     }
+    applicability_types_free(&contracts);
     applicability_errors_free(&found);
     return total;
 }
@@ -32798,30 +32960,78 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
             application->arena, subject, types);
         application->only_errors = NULL;
         application->only_errors_count = 0u;
-        if (count || eval_current_language_id() != CETTA_LANGUAGE_HE)
+        application->unfinished = NULL;
+        application->unfinished_count = 0u;
+        application->beside = NULL;
+        application->beside_count = 0u;
+        if (eval_current_language_id() != CETTA_LANGUAGE_HE ||
+            !subject || subject->kind != ATOM_EXPR)
             return count;
-        /* A written argument none of whose typings is valid: its errors are
-         * the call's (interpreter.rs check_if_function_type_is_applicable,
-         * into_atom_or_error).  Rust HE main reads one within another
-         * written argument by its function type instead. */
+        /* A written argument's typings (interpreter.rs
+         * check_if_function_type_is_applicable reads get_atom_types): an
+         * application none of whose function types applies has their
+         * errors, which are the call's (into_atom_or_error), after any
+         * tuple typing its head's other types give it.  Rust HE main reads
+         * such an error typing within another written argument by its
+         * function type instead, and keeps the range of an application its
+         * reading accepts. */
         bool main = active_profile_uses_rust_he_compat_semantics();
-        if (main && g_he_application_typing_depth) {
-            free(*types);
-            *types = NULL;
-            Atom **read = NULL;
-            uint32_t found = he_application_error_typings(application->space,
-                application->arena, subject, true, &read);
-            if (found) {
-                *types = cetta_malloc(sizeof(Atom *) * found);
-                if (!*types)
-                    return 0u;
-                memcpy(*types, read, sizeof(Atom *) * found);
+        bool as_types = main && g_he_application_typing_depth;
+        /* A typed argument is checked again only where its head also has a
+         * type that is no function type, beside which its application's
+         * errors stand. */
+        if (count && (as_types || !he_head_types_mixed(application->space,
+                                                       application->arena,
+                                                       subject)))
+            return count;
+        bool applicable = false;
+        bool values = false;
+        Atom **results = NULL;
+        uint32_t result_count = 0u;
+        Atom **errors = NULL;
+        uint32_t error_count = he_application_typings(application->space,
+            application->arena, subject, as_types, &applicable, &values,
+            &results, &result_count, &errors);
+        if (count) {
+            if (error_count && values) {
+                application->beside = errors;
+                application->beside_count = error_count;
             }
-            return found;
+            return count;
         }
-        application->only_errors_count = he_application_error_typings(
-            application->space, application->arena, subject, false,
-            &application->only_errors);
+        if (as_types && error_count) {
+            free(*types);
+            *types = cetta_malloc(sizeof(Atom *) * error_count);
+            if (!*types)
+                return 0u;
+            memcpy(*types, errors, sizeof(Atom *) * error_count);
+            return error_count;
+        }
+        if (applicable && result_count) {
+            free(*types);
+            *types = cetta_malloc(sizeof(Atom *) * result_count);
+            if (!*types)
+                return 0u;
+            memcpy(*types, results, sizeof(Atom *) * result_count);
+            return result_count;
+        }
+        if (!error_count)
+            return 0u;
+        if (values) {
+            /* The tuple typing beside the application's errors. */
+            Atom **tuple = NULL;
+            uint32_t tuples = he_tuple_typings(application->space,
+                application->arena, subject, &tuple);
+            if (tuples) {
+                free(*types);
+                *types = tuple;
+                application->beside = errors;
+                application->beside_count = error_count;
+                return tuples;
+            }
+        }
+        application->only_errors = errors;
+        application->only_errors_count = error_count;
         return 0u;
     }
     space_he_dtt_unfinished_reset();
@@ -32831,6 +33041,26 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
         space_he_dtt_unfinished(application->arena, &application->unfinished);
     application->only_errors = NULL;
     application->only_errors_count = 0u;
+    /* A head with a value type as well as function types: its application's
+     * errors stand beside the tuple typing, as in the branch above. */
+    application->beside = NULL;
+    application->beside_count = 0u;
+    if (count && !application->unfinished_count &&
+        he_head_types_mixed(application->space, application->arena,
+                            subject)) {
+        bool applicable = false;
+        bool values = false;
+        Atom **results = NULL;
+        uint32_t result_count = 0u;
+        Atom **errors = NULL;
+        uint32_t error_count = he_application_typings(application->space,
+            application->arena, subject, false, &applicable, &values,
+            &results, &result_count, &errors);
+        if (error_count && values) {
+            application->beside = errors;
+            application->beside_count = error_count;
+        }
+    }
     if (!count && !application->unfinished_count) {
         Atom **errors = NULL;
         uint32_t found = space_he_dtt_query_errors(application->space,
@@ -32858,6 +33088,12 @@ static uint32_t he_type_eval_unfinished(void *context, Atom ***errors) {
     HeTypeEvalApplication *application = context;
     *errors = application->unfinished;
     return application->unfinished_count;
+}
+
+static uint32_t he_type_eval_beside(void *context, Atom ***errors) {
+    HeTypeEvalApplication *application = context;
+    *errors = application->beside;
+    return application->beside_count;
 }
 
 static bool he_type_mentions_undefined(Atom *type) {
@@ -33229,6 +33465,8 @@ static bool check_function_applicable(
         .accepted = accepted ? he_type_eval_accepted : NULL,
         .receive = dtt ? he_type_eval_receive : NULL,
         .unfinished = dtt ? he_type_eval_unfinished : NULL,
+        .beside_errors = language == CETTA_LANGUAGE_HE
+            ? he_type_eval_beside : NULL,
         .argument_errors = language == CETTA_LANGUAGE_HE
             ? he_type_eval_argument_errors : NULL,
         .unfinished_first = dtt ? &unfinished_first : NULL,
@@ -33298,6 +33536,92 @@ static bool check_function_applicable(
         eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
     return result == HE_TYPE_APPLICABLE;
 }
+
+/* HE's typed call of if, whose declaration (: if (-> Bool Atom Atom $t)) is
+ * HE's stdlib's: the call as written, its condition substituted, is checked
+ * against each declared signature of its arity before the condition runs,
+ * and the condition is evaluated at the formal of the signature that
+ * applies.  A written condition whose type is not Bool is refused at the
+ * call (BadArgType), and a value that is not Bool at the value (BadType).
+ * Where no signature of the call's arity applies, their errors are the
+ * call's answers, published to `os`, and *refused is set.  Returns the
+ * condition's formal; NULL where the condition is evaluated as before (no
+ * signature of this arity, or a formal with variables). */
+static Atom *he_if_condition_formal(Space *s, Arena *a, Atom *call,
+                                    Atom *condition, Atom *expected, int fuel,
+                                    const Bindings *env, OutcomeSet *os,
+                                    bool *refused) {
+    *refused = false;
+    if (eval_current_language_id() != CETTA_LANGUAGE_HE ||
+        eval_failure_values() || !call || call->kind != ATOM_EXPR ||
+        call->expr.len < 3u || call->expr.len > 4u || !condition)
+        return NULL;
+    CettaExprLen nargs = call->expr.len - 1u;
+    /* A condition that calls a head with one signature of its arity, whose
+     * range is the formal, over atoms: the condition's own check, run first
+     * as it is evaluated, gives every error this one would, and nothing runs
+     * before either.  The call's range must then meet any type. */
+    Atom *signature = NULL;
+    uint32_t signatures = he_head_arity_signatures(s,
+        atom_head_symbol_id(call), nargs, &signature);
+    if (signatures == 1u && condition->kind == ATOM_EXPR &&
+        condition->expr.len > 1u &&
+        condition->expr.elems[0]->kind == ATOM_SYMBOL) {
+        Atom *parameter = signature->expr.elems[1];
+        Atom *result = signature->expr.elems[signature->expr.len - 1u];
+        bool atoms = !atom_has_vars(parameter) &&
+            (result->kind == ATOM_VAR ||
+             atom_is_symbol_id(result, g_builtin_syms.undefined_type));
+        for (CettaExprIndex i = 1u; atoms && i < condition->expr.len; i++)
+            atoms = condition->expr.elems[i]->kind != ATOM_EXPR;
+        Atom *range = atoms ? he_call_declared_range(s, condition) : NULL;
+        if (range && atom_eq(range, parameter))
+            return atom_deep_copy(a, parameter);
+    }
+    Atom *elems[4];
+    for (CettaExprIndex i = 0u; i < call->expr.len; i++)
+        elems[i] = call->expr.elems[i];
+    elems[1] = condition;
+    Atom *checked = atom_expr(a, elems, call->expr.len);
+    Atom **types = NULL;
+    uint32_t count = eval_get_atom_types_profiled(s, a, call->expr.elems[0],
+                                                  &types);
+    Atom *formal = NULL;
+    bool applied = false;
+    ApplicabilityErrors all_errors;
+    applicability_errors_init(&all_errors);
+    for (uint32_t i = 0u; checked && i < count && !applied; i++) {
+        if (!types[i] || !is_function_type(types[i]) ||
+            get_function_arg_count(types[i]) != nargs)
+            continue;
+        Atom *fresh = cetta_instantiate_frame_syntax(a, types[i]);
+        ApplicabilityErrors errors;
+        applicability_errors_init(&errors);
+        ApplicabilityTypes contracts;
+        applicability_types_init(&contracts);
+        applied = check_function_applicable(checked, fresh,
+            expected ? expected : atom_undefined_type(a), s, a, fuel,
+            signatures > 1u, &errors, &contracts, NULL);
+        applicability_types_free(&contracts);
+        if (applied) {
+            Atom *parameter = fresh->expr.elems[1];
+            formal = atom_has_vars(parameter) ? NULL : parameter;
+        }
+        for (uint32_t j = 0u; !applied && j < errors.len; j++)
+            applicability_errors_push(&all_errors, errors.items[j]);
+        applicability_errors_free(&errors);
+    }
+    free(types);
+    if (!applied && signatures && checked) {
+        for (uint32_t i = 0u; i < all_errors.len; i++)
+            ai_publish_error(a, os, ai_type_diagnostic(a, all_errors.items[i]),
+                             env);
+        *refused = true;
+    }
+    applicability_errors_free(&all_errors);
+    return formal;
+}
+
 
 /* ── Forward declarations ───────────────────────────────────────────────── */
 
@@ -78292,6 +78616,9 @@ static bool he_machine_argument_formals(void *context, Space *space,
 static bool he_machine_cast_argument(void *context, Space *space, Arena *arena,
     Atom *value, Atom *formal, bool peer, OutcomeSet *errors);
 static bool he_typed_intrinsic(SymbolId head);
+static bool he_open_operation_plain(void *context, Space *space, Atom *expr);
+static bool he_open_value_typed(void *context, Space *space, Atom *value);
+static bool he_open_term_reaches_rows(void *context, Space *space, Atom *term);
 
 static PettaMachineHostMode petta_eval_machine_classify_host(
     void *context, Space *space, Atom *expression) {
@@ -84235,9 +84562,29 @@ static bool petta_eval_machine_apply_ready_values(
          * and evaluates its arguments either way. */
         if (he_typed_intrinsic(atom_symbol_current_id(head))) {
             Atom *call = cetta_invocation_materialize(arena, invocation);
-            return call && he_canonical_call_try(space, arena, call,
-                atom_undefined_type(arena), eval_context->fuel, environment,
-                true, outcomes);
+            OutcomeSet answers;
+            outcome_set_init(&answers);
+            if (!call || !he_canonical_call_try(space, arena, call,
+                    atom_undefined_type(arena), eval_context->fuel,
+                    environment, true, &answers)) {
+                outcome_set_free(&answers);
+                return false;
+            }
+            /* The call's answers are an evaluated expression's, which HE
+             * selects (check_alternatives): its errors drop where another
+             * answer of it passes. */
+            bool passed = false;
+            for (CettaCount i = 0u; !passed && i < answers.len; i++)
+                passed = !atom_is_error(
+                    outcome_atom_materialize(arena, &answers.items[i]));
+            for (CettaCount i = 0u; i < answers.len; i++) {
+                if (passed && !eval_failure_values() && atom_is_error(
+                        outcome_atom_materialize(arena, &answers.items[i])))
+                    continue;
+                outcome_set_add_existing(outcomes, &answers.items[i]);
+            }
+            outcome_set_free(&answers);
+            return true;
         }
     }
     if (eval_current_language_id() == CETTA_LANGUAGE_PETTA) {
@@ -99785,6 +100132,8 @@ static CettaOpenEquationHost petta_eval_open_compile_host(
         .declared_builtin_protocol = language == CETTA_LANGUAGE_PETTA,
         .case_switches_on_empty = language == CETTA_LANGUAGE_HE,
         .typed_operations = language == CETTA_LANGUAGE_HE,
+        .he_operation_plain = language == CETTA_LANGUAGE_HE
+            ? he_open_operation_plain : NULL,
     };
     return host;
 }
@@ -100429,6 +100778,8 @@ static CettaOpenEquationRuntime petta_eval_open_runtime(
         .function_registered = petta_eval_open_function_registered,
         .unmatched_call_is_value = he,
         .value_reducible = he ? he_open_row_reducible : NULL,
+        .he_value_typed = he ? he_open_value_typed : NULL,
+        .he_term_reaches_rows = he ? he_open_term_reaches_rows : NULL,
         .withdraws_on_error = he && !raises,
         .withdraws_reducible_collections =
             he && !raises && g_he_shared_execution_rereads,
@@ -100715,6 +101066,10 @@ static void bind_publish_value(Arena *a, Atom *atom, Atom *first,
 }
 
 #include "eval_he_execution.inc"
+
+bool eval_he_value_typed(Space *space, Atom *value) {
+    return he_open_value_typed(NULL, space, value);
+}
 #include "eval_he_canonical.inc"
 #include "eval_he_retained.inc"
 #include "eval_work.inc"
@@ -100799,6 +101154,18 @@ static void he_library_answer(Space *s, Arena *a,
     if (call.policy == CETTA_SEQUENCE_HE_LIBRARY_VALUE && value && demand) {
         Bindings empty;
         bindings_init(&empty);
+        /* An element the list's own evaluation left as a tuple (no type
+         * declares its head) is read by HE as that tuple, which evaluates
+         * to itself uncast (interpret_tuple), whatever rows declare it
+         * whole; the evaluated mark it carries here is no answer of this
+         * call's. */
+        SymbolId head = value->kind == ATOM_EXPR ? atom_head_symbol_id(value)
+                                                 : SYMBOL_ID_NONE;
+        if (atom_is_he_evaluated(value) &&
+            (head == SYMBOL_ID_NONE || !space_head_declares_type(s, head))) {
+            outcome_set_add(os, value, &empty);
+            return;
+        }
         eval_for_caller(s, a, demand, value, fuel, &empty, true, os);
         return;
     }
@@ -104118,6 +104485,13 @@ static __attribute__((noinline)) MettaDispatchResult metta_sequence_dispatch(
     *tail_next = (next_atom); return METTA_DISPATCH_TAIL; \
 } while (0)
     (void)tail_next;
+    /* HE checks a typed call against the type it is evaluated at before
+     * the operation runs, its arguments and then its declared range (an
+     * Expression range meets only Expression): cdr-atom reached at Number
+     * is refused whole. */
+    if (language_id == CETTA_LANGUAGE_HE && *expected &&
+        he_call_range_refuses(s, a, *call, *expected, fuel, empty, os))
+        return METTA_DISPATCH_HANDLED;
     /* ── superpose ─────────────────────────────────────────────────────── */
     if (head_id == g_builtin_syms.superpose) {
         if (nargs != 1) {
@@ -105274,6 +105648,13 @@ static __attribute__((noinline)) MettaDispatchResult metta_conditional_dispatch(
             he_canonical_control_schedule(s, a, (*call), (*expected), cond_expr,
                 fuel, CURRENT_ENV, preserve_bindings, eval_gc_query_closed, false, os))
             return METTA_DISPATCH_HANDLED;
+        bool if_refused = false;
+        Atom *if_formal = language_id == CETTA_LANGUAGE_HE
+            ? he_if_condition_formal(s, a, (*call), cond_expr, (*expected),
+                                     fuel, CURRENT_ENV, os, &if_refused)
+            : NULL;
+        if (if_refused)
+            return METTA_DISPATCH_HANDLED;
         /* The generic branch consumer can remain suspended across both
          * condition evaluation and non-singleton branch evaluation.  Its
          * derived pointers are not recoverable from C stack maps, so declare
@@ -105290,7 +105671,11 @@ static __attribute__((noinline)) MettaDispatchResult metta_conditional_dispatch(
             &condition_suspension, caller_root, os, &conds,
             condition_roots,
             sizeof(condition_roots) / sizeof(condition_roots[0]));
-        metta_eval_bind(s, a, condition_roots[0], fuel, &conds);
+        if (if_formal)
+            metta_eval_bind_typed(s, a, if_formal, condition_roots[0], fuel,
+                                  &conds);
+        else
+            metta_eval_bind(s, a, condition_roots[0], fuel, &conds);
         then_br = condition_roots[1];
         else_br = condition_roots[2];
 
@@ -105439,17 +105824,22 @@ static __attribute__((noinline)) MettaDispatchResult metta_conditional_dispatch(
                 continue;
             }
 
-            Atom **actual_types = NULL;
-            uint32_t ntypes =
-                eval_get_atom_types_profiled(s, a, cond, &actual_types);
-            cond = condition_roots[3];
-            then_br = condition_roots[1];
-            else_br = condition_roots[2];
-            bool rejected = eval_if_condition_rejected(
-                s, a, (*call), cond, actual_types, ntypes, os, cond_env);
-            free(actual_types);
-            if (rejected)
-                continue;
+            /* A condition evaluated at its formal was cast there
+             * (he_if_condition_formal): any other value matches no if
+             * equation, and the call stays as it is. */
+            if (!if_formal) {
+                Atom **actual_types = NULL;
+                uint32_t ntypes =
+                    eval_get_atom_types_profiled(s, a, cond, &actual_types);
+                cond = condition_roots[3];
+                then_br = condition_roots[1];
+                else_br = condition_roots[2];
+                bool rejected = eval_if_condition_rejected(
+                    s, a, (*call), cond, actual_types, ntypes, os, cond_env);
+                free(actual_types);
+                if (rejected)
+                    continue;
+            }
 
             Atom **elems = arena_alloc(a, sizeof(Atom *) * (nargs + 1));
             elems[0] = (*call)->expr.elems[0];
@@ -107124,6 +107514,12 @@ static void he_complete_prepared_answer(Space *s, Arena *a, Atom *answer,
         !space_head_call_untyped(s, atom_symbol_current_id(answer->expr.elems[0]),
                                  answer->expr.len - 1u)) {
         he_answer_evaluated_into(s, a, answer, expected, true, true, env, outcomes);
+        return;
+    }
+    /* An expression HE does not evaluate as a tuple, one rows type whole,
+     * is cast by those rows (he_value_is_tuple). */
+    if (answer->kind == ATOM_EXPR && !he_value_is_tuple(s, answer)) {
+        type_cast_outcomes(s, a, answer, expected, env, outcomes);
         return;
     }
     outcome_set_add_prefixed(a, outcomes, answer, env, NULL, true);

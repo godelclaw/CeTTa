@@ -83,6 +83,9 @@ typedef struct {
      * type as a wildcard, so the operands share a type without a query; the
      * source program token pins the declarations the fact was read from. */
     uint8_t undefined_type_operands;
+    /* HE: a typed operation, whose operands' declared types its runs check
+     * (prepared_pure_he_operands_typed). */
+    bool he_typed_operation;
 } PreparedPureNode;
 
 typedef struct {
@@ -961,8 +964,12 @@ struct CettaPreparedPureProgram {
     CettaPreparedPureSourceView source_view;
     bool has_native_calls;
     /* HE: an arithmetic or comparison over an argument the program computes
-     * (prepared_pure_add_node). */
+     * (prepared_pure_add_node), and a node that answers nothing. */
     bool he_typed_operation_computes;
+    bool he_holds_zero;
+    /* HE: the program applies a typed operation (prepared_pure_add_node),
+     * whose operands' declared types its runs check. */
+    bool he_typed_operations;
 
     Arena gc_survivor;
     bool gc_survivor_ready;
@@ -3292,6 +3299,8 @@ static bool prepared_pure_add_node(
          node.head == g_builtin_syms.op_gt || node.head == g_builtin_syms.op_le ||
          node.head == g_builtin_syms.op_ge || node.head == g_builtin_syms.op_eq ||
          node.head == g_builtin_syms.numeric_eq)) {
+        program->he_typed_operations = true;
+        program->nodes[program->node_len - 1u].he_typed_operation = true;
         for (uint32_t i = 0u; i < child_count; i++) {
             PreparedPureNodeKind kind = program->nodes[children[i]].kind;
             program->he_typed_operation_computes |=
@@ -3304,6 +3313,16 @@ static bool prepared_pure_add_node(
         return prepared_pure_reject(program,
             "an HE typed operation over a computed argument beside a native call",
             NULL);
+    /* HE casts each argument of a typed operation as it returns: where a
+     * later argument can answer nothing, an earlier one's error is still
+     * the call's answer, which a program that ends empty there would lose. */
+    if (eval_current_language_id &&
+        eval_current_language_id() == CETTA_LANGUAGE_HE)
+        program->he_holds_zero |= node.kind == PREPARED_PURE_ZERO;
+    if (program->he_holds_zero && program->he_typed_operation_computes)
+        return prepared_pure_reject(program,
+            "an HE typed operation over a computed argument beside an "
+            "answer of none", NULL);
     return true;
 }
 
@@ -10494,6 +10513,38 @@ prepared_pure_observed_equality_mismatch(Atom *left, Atom *right,
 /* Execute the generated register arm directly.  Dialect dispatch is absent by
  * construction: instruction and result layout were emitted from the active
  * execution-contract presentation when the program was compiled. */
+/* HE checks a typed operation's operands at its formals: as written, and
+ * as each computed one returns (prepared_pure_add_node).  A value whose
+ * type is declared may be refused there, or fix the operation's type
+ * variable, which applying the operation to it does not show, whether the
+ * program computed it or received it.  The evaluator runs such an
+ * application. */
+static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_he_values_typed(
+    const CettaPreparedPureProgram *program, Atom *const *operands,
+    uint32_t count) {
+    /* A grounded value's type is its own, which no declaration changes. */
+    for (uint32_t i = 0u; i < count; i++)
+        if (operands[i] && (operands[i]->kind == ATOM_SYMBOL ||
+                            operands[i]->kind == ATOM_EXPR) &&
+            eval_he_value_typed(program->space, operands[i]))
+            return true;
+    return false;
+}
+
+static bool prepared_pure_he_operands_typed(
+    const CettaPreparedPureProgram *program, SymbolId head,
+    Atom *const *operands, uint32_t count) {
+    if (!program || !program->he_typed_operations ||
+        !(head == g_builtin_syms.op_plus || head == g_builtin_syms.op_minus ||
+          head == g_builtin_syms.op_mul || head == g_builtin_syms.op_div ||
+          head == g_builtin_syms.op_mod || head == g_builtin_syms.op_lt ||
+          head == g_builtin_syms.op_gt || head == g_builtin_syms.op_le ||
+          head == g_builtin_syms.op_ge || head == g_builtin_syms.op_eq ||
+          head == g_builtin_syms.numeric_eq))
+        return false;
+    return prepared_pure_he_values_typed(program, operands, count);
+}
+
 static Atom *prepared_pure_execute_register(
     const CettaPreparedPureProgram *program, Arena *arena,
     CettaGsltRegisterInstruction instruction,
@@ -10984,6 +11035,10 @@ static bool prepared_pure_eval_dynamic_register_value(
         if (program->dynamic_value_len !=
             (size_t)frame->value_base + arity)
             return false;
+        if (prepared_pure_he_operands_typed(program,
+                atom_symbol_current_id(head),
+                &program->dynamic_values[frame->value_base], arity))
+            return false;
         Atom *result = is_register
             ? prepared_pure_execute_register(
                   program, arena, instruction, result_kind, 0u,
@@ -11363,6 +11418,9 @@ static Atom *prepared_pure_inline_value(
         if (i == 0u && prepared_pure_intrinsic_absorbed(program, node, operands[0]))
             return operands[0];
     }
+    if (node->he_typed_operation &&
+        prepared_pure_he_values_typed(program, operands, node->child_count))
+        return NULL;
     if (node->kind == PREPARED_PURE_BUILD) {
         Atom *built = program->construct_value(
             arena, operands, node->child_count);
@@ -18094,6 +18152,11 @@ static PREPARED_PURE_ALWAYS_INLINE Atom *prepared_pure_ready_register(
         if (scalar.kind == CETTA_PLAIN_SCALAR_FLOAT)
             return atom_float(arena, scalar.as.floating);
     }
+    /* Past the scalars: an HE typed operation over a value whose type is
+     * declared is the evaluator's (prepared_pure_he_operands_typed). */
+    if (node->he_typed_operation &&
+        prepared_pure_he_values_typed(program, values, count))
+        return NULL;
     Atom *value = prepared_pure_execute_register(
         program, arena, node->instruction, node->result_kind,
         node->undefined_type_operands, values, count);
@@ -20526,6 +20589,15 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
                 decline = "empty instruction outside optional execution";
                 goto declined;
             }
+            /* HE casts each argument of a typed operation as it returns: an
+             * argument that answers nothing after one the operation does not
+             * take leaves that one's error, which this program does not
+             * check before it ends.  Its empty answer is the evaluator's. */
+            if (program->he_typed_operation_computes) {
+                decline = "an HE typed operation's earlier argument may "
+                          "answer an error";
+                goto declined;
+            }
             program->optional_empty = true;
             program->code_frame_len = 0u;
             program->slot_len = 0u;
@@ -20672,7 +20744,9 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
                                 values, count, outcome, entered, completion);
                         goto residual;
                     }
-                } else {
+                } else if (!(node->he_typed_operation &&
+                             prepared_pure_he_values_typed(program, values,
+                                                           count))) {
                     value = prepared_pure_execute_intrinsic(
                         program, arena, node->intrinsic_instruction, node->atom,
                         values, count);
@@ -21237,6 +21311,13 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
             decline = "the program answers nothing here";
             goto declined;
         case PREPARED_PURE_CODE_FAIL:
+            /* An answer of none, as an empty one: under HE it may leave a
+             * typed operation's earlier argument's error. */
+            if (program->he_typed_operation_computes) {
+                decline = "an HE typed operation's earlier argument may "
+                          "answer an error";
+                goto declined;
+            }
             goto empty;
         default:
             decline = "unknown code instruction";

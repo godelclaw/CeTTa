@@ -234,3 +234,83 @@
 !(collapse (+ (switch-many 1) 1))
 !(collapse (+ (case (superpose (1 2)) ((1 (id-str "bad")) (2 5))) 1))
 !(collapse (+ (let-many 1) 1))
+; A tuple answer is not cast: HE evaluates an expression whose head has no
+; function type as a tuple and returns it as it is.
+(= (r3-x) (1 2))
+(= (r3-x) 1)
+(= (r3-w) "w")
+(: r3-a Number)
+!(collapse (== (r3-x) 1))
+!(collapse (== (r3-x) (r3-w)))
+!(collapse (== (let $v (r3-a r3-a) $v) 1))
+; A written argument's own typing, before anything runs: a signature of
+; another arity is IncorrectNumberOfArguments, a computed head is read by its
+; expression's types, and a head that also has a value type keeps the tuple
+; typing beside its application's errors.
+(= (r3-eff) (let $_ (add-atom &self r3-fired) 1))
+(= (r3-word) "first")
+(: r3-give (-> (-> Number Number)))
+(: r3-id-num (-> Number Number))
+(= (r3-id-num $x) $x)
+(: r3-get-fn (-> (-> Number Number)))
+(= (r3-get-fn) r3-id-num)
+(: r3-g Number)
+(: r3-g (-> Number Number))
+(: r3-q (-> $t Number))
+!(collapse (+ (r3-eff) (+ 1)))
+!(collapse (+ (r3-eff) (+)))
+!(collapse (match &self r3-fired yes))
+!(collapse (+ (r3-word) (+ 1)))
+!(collapse (+ (r3-word) ((r3-give) True)))
+!(collapse (+ (r3-word) (r3-id-num 1 2)))
+!(collapse (+ (r3-word) ((r3-get-fn) "bad")))
+!(collapse (+ (r3-word) (r3-g "bad")))
+!(collapse (+ 1 (r3-g "bad")))
+!(collapse (if (< 1 (+ "x" 2)) yes no))
+!(collapse (== (r3-word) (r3-q (+ "x" 2))))
+; A library operation evaluated at a type meets it by its declared range
+; before it runs: cdr-atom's Expression does not meet Number.
+(= (r3-cdr) (cdr-atom (a + 2 3)))
+(= (r3-cdr-eff) (cdr-atom (a add-atom &self r3-hit)))
+!(collapse (+ (r3-cdr) 1))
+!(collapse (+ (car-atom ((cdr-atom (a + 2 3)) b)) 1))
+!(collapse (+ (r3-cdr-eff) 1))
+!(collapse (match &self r3-hit yes))
+; if is HE's typed call (: if (-> Bool Atom Atom $t)): its written condition
+; is checked against Bool before it runs, and its value cast at Bool.
+(= (r3-num) 3)
+(= (r3-both) (superpose (True 3)))
+(: r3-tnum (-> Number))
+(= (r3-tnum) 3)
+!(collapse (if (r3-num) yes no))
+!(collapse (if (r3-tnum) yes no))
+!(collapse (if (+ 1 2) yes no))
+!(collapse (if "s" yes no))
+!(collapse (if (r3-both) yes no))
+!(collapse (let $c (r3-num) (if $c yes no)))
+; An effect its value's demand refuses does not run: add-atom's range (->)
+; does not meet Number.
+(= (r3-tick) (add-atom &self r3-ticked))
+!(collapse (+ 1 (r3-tick)))
+!(collapse (match &self r3-ticked yes))
+; An error a function answers is its call's answer, also where the call's
+; value is bound and returned, and where it is built into another.
+(= (r3-pe $x) (let $v (/ $x 0) (Pair $v $v)))
+(= (r3-pf $x) (let $v (/ $x 0) $v))
+(= (r3-div $x) (/ $x 0))
+!(collapse (r3-pe 1))
+!(collapse (r3-pf 1))
+!(collapse (r3-div 1))
+; Error's type is a function type: comparing a value with the symbol fixes
+; == at that type, which a number does not meet; if-error reads the shape.
+!(collapse (== (car-atom (1 2)) Error))
+!(collapse (if-error (1 2) yes no))
+!(collapse (if-error (Error x y) yes no))
+; An untyped function's answer that a row types whole meets the type its
+; caller expects by that row in HE-fixed; Rust HE main returns it as a
+; tuple, unchecked.
+(= (r3-myid $x) $x)
+(= (r3-eq-id $x $y) (== (r3-myid $x) (r3-myid $y)))
+(= (r3-add-id $x) (+ (r3-myid $x) 1))
+!(collapse (r3-eq-id (foo 1) 42))
+!(collapse (r3-add-id (foo 1)))

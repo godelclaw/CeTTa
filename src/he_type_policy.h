@@ -148,6 +148,12 @@ typedef struct {
      * when every typing of it is one: they end the argument's branch, as the
      * call's errors. The array belongs to the application arena. */
     uint32_t (*argument_errors)(void *context, Atom ***errors);
+    /* Optional: after an `infer`, the argument's typings that are errors
+     * beside the types it found (HE's get_atom_types gives a head with a
+     * value type as well as function types its tuple typing and its
+     * application's errors): each error ends a branch of its own, after the
+     * types.  The array belongs to the application arena. */
+    uint32_t (*beside_errors)(void *context, Atom ***errors);
     /* Optional profile-owned normalization of an instantiated domain or
      * codomain before refinement. False retains an incomplete judgment;
      * it must not be turned into a type refutation. */

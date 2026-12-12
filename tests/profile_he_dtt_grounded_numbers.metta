@@ -2,7 +2,9 @@
 ; where it is read or unified with an equal float, a float is printed in
 ; Rust's shortest form, an integer power is taken by repeated squaring,
 ; an arithmetic call or comparison on a non-number stays as written, a
-; non-number index is refused, a float index is truncated, and a space is
+; non-number an argument computes is refused at the operation's formal
+; (BadType at the value), a non-number index is refused, a float index is
+; truncated, and a space is
 ; typed SpaceType. The dependent-types edition types get-type
 ; (-> Atom Atom).
 !(collapse (+ 9223372036854775807 1))

@@ -84,6 +84,9 @@ typedef struct HeCanonicalFrame {
     int fuel;
     bool preserve_bindings;
     bool typed;
+    /* A control frame's if condition was evaluated at its formal
+     * (he_if_condition_formal), which cast each answer. */
+    bool condition_cast;
     bool selected;
     bool has_functions;
     bool has_non_functions;
@@ -1947,11 +1950,29 @@ static void he_canonical_resume_control_in(HeCanonicalFrame *frame,
          * An observation, bind! and an assertion read the answers alone. */
         bool keeps_bindings = !atoms_only || head == g_builtin_syms.case_text ||
             head == g_builtin_syms.switch_text || head == g_builtin_syms.nop;
+        /* if is HE's typed call (he_if_condition_formal): its written
+         * condition is checked first and evaluated at its formal. */
+        Atom *formal = NULL;
+        if (head == g_builtin_syms.if_text) {
+            bool refused = false;
+            formal = he_if_condition_formal(frame->space, a, frame->atom,
+                frame->live[0], frame->type, frame->fuel, &frame->env,
+                frame->target, &refused);
+            if (refused) {
+                he_canonical_pop();
+                return;
+            }
+        }
         HeCanonicalFrame *source = he_canonical_push(
             atoms_only ? HE_CANONICAL_EVALUATE : HE_CANONICAL_BIND,
             frame->space, a,
-            frame->live[0], NULL, frame->fuel, NULL, keeps_bindings,
+            frame->live[0], formal, frame->fuel, NULL, keeps_bindings,
             &frame->child);
+        /* Evaluated at the formal as a typed call's argument is
+         * (he_canonical_argument_schedule): each answer cast there. */
+        if (source && formal)
+            source->typed = true;
+        frame->condition_cast = formal != NULL;
 #ifdef CETTA_HE_LAZY_MUTATION_SOURCE_WHOLE
         /* Fault injection: the source is evaluated in full first. */
         if (source && false) {
@@ -2223,12 +2244,18 @@ static void he_canonical_resume_control_in(HeCanonicalFrame *frame,
                 bindings_builder_free(&refined);
         } else {
             frame->index++;
-            Atom **types = NULL;
-            uint32_t count = eval_get_atom_types_profiled(frame->space, a, value, &types);
-            bool rejected = eval_if_condition_rejected(
-                frame->space, a, frame->atom, value, types, count,
-                &frame->paths, &source->env);
-            free(types);
+            /* A condition cast at its formal leaves any other value to
+             * match no if equation: the call stays as it is. */
+            bool rejected = false;
+            if (!frame->condition_cast) {
+                Atom **types = NULL;
+                uint32_t count = eval_get_atom_types_profiled(frame->space, a,
+                                                              value, &types);
+                rejected = eval_if_condition_rejected(
+                    frame->space, a, frame->atom, value, types, count,
+                    &frame->paths, &source->env);
+                free(types);
+            }
             if (!rejected)
                 outcome_set_add(&frame->paths,
                     he_canonical_if_call(a, frame->atom, value), &source->env);

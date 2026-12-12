@@ -2689,6 +2689,14 @@ static bool prepared_native_saved_publish(void *context, const CettaOwnedReturn 
 }
 
 static void test_prepared_native_continuation(void) {
+    /* The native machinery under the dialect whose operations apply to the
+     * values their arguments compute; HE's typed operation over a native's
+     * answer is checked below to stay with the evaluator. */
+    CettaLibraryContext *context = calloc(1u, sizeof(*context));
+    assert(context);
+    cetta_library_context_init_for_language_profile(context,
+        CETTA_LANGUAGE_PETTA, NULL);
+    eval_set_library_context(context);
     Arena source;
     arena_init(&source);
     TermUniverse universe;
@@ -2763,6 +2771,25 @@ static void test_prepared_native_continuation(void) {
     assert(space_admit_atom(&space, &source, parse(&source,
         "(= (native-loop $n $sum) (if (> $n 0) (native-loop (- $n 1) "
         "(+ $sum (__cetta_lib_json_parse_v1 $n))) $sum))")));
+    /* HE casts a native's answer at the operation's formal, which a
+     * refusal after the native ran could not hand over: such a program is
+     * not prepared, and the evaluator runs it. */
+    {
+        CettaLibraryContext *he = calloc(1u, sizeof(*he));
+        assert(he);
+        cetta_library_context_init_for_language_profile(he,
+            CETTA_LANGUAGE_HE, NULL);
+        eval_set_library_context(he);
+        assert(!cetta_prepared_pure_program_compile_closed_answers(
+            &space, parse(&source, "(native-loop 17 0)"), CETTA_GSLT_PURE_CALL_EAGER,
+            atom_bool, atom_expr, cetta_prepared_pure_constructs_expression_always,
+            NULL, NULL, NULL, NULL, &view, true, true,
+            (CettaMatchDecisionSemanticIdentity){
+                .compiler_identity = cetta_match_decision_compiler_identity()}, NULL));
+        eval_set_library_context(context);
+        cetta_library_context_free(he);
+        free(he);
+    }
     for (unsigned series = 0u; series < 2u; series++) {
         unsigned iterations = series ? 257u : 17u;
         char call[64];
@@ -2914,7 +2941,10 @@ static void test_prepared_native_continuation(void) {
     space_free(&space);
     term_universe_free(&universe);
     arena_free(&source);
-    puts("PASS: prepared native continuations preserve tagged data, frontiers, zero, control and replacement without replay");
+    cetta_library_context_free(context);
+    eval_set_library_context(NULL);
+    free(context);
+    puts("PASS: prepared native continuations preserve tagged data, frontiers, zero, control and replacement without replay; HE leaves a typed operation over a native's answer to the evaluator");
 }
 
 

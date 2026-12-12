@@ -122,7 +122,13 @@
   ; Admission arrays borrow namespace IDs during source qualification and are
   ; freed before the search episode begins. They are not persistent caches.
   (holder src/eval_he_execution.inc HeExecutionAdmission.heads transient)
+  (holder src/eval_he_execution.inc HeAritySignatures.head compare-only-cache)
+  (holder src/eval_he_execution.inc HeCastMemo.head compare-only-cache)
   (holder src/eval_he_execution.inc HeHeadFacts.head compare-only-cache)
+  (holder src/eval_he_execution.inc HeRangeMemo.head compare-only-cache)
+  ; A walk's heads in progress, dropped when the walk returns.
+  (holder src/eval_he_execution.inc HeRowReach.heads transient)
+  (holder src/eval_he_execution.inc HeRowReachMemo.head compare-only-cache)
   ; Fixed type names, interned once per symbol table.
   (holder src/eval_he_execution.inc HeLiteralTypeIds.* owned-vocabulary)
   (holder src/eval_he_execution.inc HeReturnMemo.head compare-only-cache)
@@ -130,7 +136,6 @@
   (holder src/eval_he_execution.inc HeSingleAnswerScope.heads transient)
   (holder src/eval_he_execution.inc HeStreamHeadDecision.head compare-only-cache)
   (holder src/eval_he_execution.inc HeSymbolCallability.symbol compare-only-cache)
-  (holder src/eval_he_execution.inc static:he_cast_let_star:.id owned-vocabulary)
   (holder src/eval_outcome_kernel.inc static:cetta_eval_outcome_kernel_call:.kinds owned-vocabulary)
   (holder src/eval_owned_execution.inc EvalOwnedHead.head transient)
   ; Prime's standard-head verdicts are compared by head with the library rows
@@ -581,7 +586,6 @@
   (holder src/eval.c anonymous[table,table_instance_id,head].head unresolved)
   (holder src/eval.c static:petta_eval_transform_collect:.transform unresolved)
   (holder src/eval_he_execution.inc HeCastAssumption.head unresolved)
-  (holder src/eval_he_execution.inc HeCastMemo.head unresolved)
   (holder src/eval_he_execution.inc HeDispatchMemo.head unresolved)
   (holder src/eval_he_execution.inc HeReturnAssumption.head unresolved)
   (holder src/eval_he_execution.inc HeTypedReach.heads unresolved)
