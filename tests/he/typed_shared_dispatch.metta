@@ -242,6 +242,10 @@
 (: r3-a Number)
 !(collapse (== (r3-x) 1))
 !(collapse (== (r3-x) (r3-w)))
+; A let answers its value as it is, its evaluated mark kept (CeTTa's decision,
+; test-he-value-marks), so a typed demand casts the tuple, as it does one a
+; parameter returns; HE, evaluating the let's instance again, returns it
+; uncast.  Main casts no marked value.
 !(collapse (== (let $v (r3-a r3-a) $v) 1))
 ; A written argument's own typing, before anything runs: a signature of
 ; another arity is IncorrectNumberOfArguments, a computed head is read by its
@@ -314,3 +318,70 @@
 (= (r3-add-id $x) (+ (r3-myid $x) 1))
 !(collapse (r3-eq-id (foo 1) 42))
 !(collapse (r3-add-id (foo 1)))
+; A refusal inside a run that reads a space's rows is not answered by running
+; the run again: the row's code, which adds an atom, runs once.
+(r4-row (let $_ (add-atom &self r4-seen) "bad"))
+(= (r4-both) "bad")
+(= (r4-both) 2)
+(= (r4-s $x) (== $x (r4-both)))
+!(collapse (r4-s (match &self (r4-row $y) $y)))
+!(collapse (match &self r4-seen yes))
+; An order or a division checks each argument at Number as it returns, so an
+; argument after it that answers nothing does not hide its error.
+(= (r4-word) "w")
+(= (r4-none) (empty))
+!(collapse (< (r4-word) (r4-none)))
+!(collapse (/ (r4-word) (if True (empty) 1)))
+; if checks its call as written: a condition whose head is typed beside its
+; function type, by a value type or by a row typing the call whole, is
+; refused by every typing of it.
+(: r5-pred Number)
+(: r5-pred (-> Number Bool))
+(= (r5-pred $x) True)
+!(collapse (if (r5-pred "x") yes no))
+(: r5-rp (-> Number Bool))
+(: (r5-rp "x") String)
+(= (r5-rp $x) True)
+!(collapse (if (r5-rp "x") yes no))
+; A library operation checks its written arguments before it runs, then its
+; range at the type it is evaluated at; a range that is a variable is the
+; type the arguments give it.
+(= (r5-union) (union-atom 1 (b)))
+!(collapse (+ 1 (r5-union)))
+!(collapse (car-atom 1))
+!(collapse (map-atom 1 $x $x))
+!(bind! &r5-state (new-state "hi"))
+(= (r5-get) (get-state &r5-state))
+!(collapse (+ 1 (r5-get)))
+!(collapse (nop))
+!(collapse (nop 1 2))
+; With no function typing applicable, a head typed beside it answers its
+; tuple's answers and the function typings' errors beside them.
+(: r5-g Number)
+(: r5-g (-> Number Number))
+(= (r5-g $x) $x)
+(: r5-take-pair (-> (Number String) Number))
+(= (r5-take-pair $p) 1)
+(= (r5-h) (r5-take-pair (r5-g "bad")))
+!(collapse (r5-take-pair (r5-g "bad")))
+!(collapse (r5-h))
+; A tuple returned through a parameter is cast by its typing; one car-atom
+; answers is evaluated again at the demand, as a tuple, uncast.
+(: r5-bar ValueType)
+(= (r5-myid $x) $x)
+!(collapse (+ (r5-myid (1 2)) 1))
+!(collapse (+ (r5-myid (r5-bar 1)) 1))
+(: r5-foo ValueType)
+(: (r5-foo 1) String)
+(= (r5-car $l) (+ (car-atom $l) 1))
+!(collapse (r5-car ((r5-foo 1) 2)))
+; Expressions a row types whole are compared at their types.
+(: (r5-fa 1) A)
+(: (r5-fb 1) B)
+(= (r5-eq) (== (r5-fa 1) (r5-fb 1)))
+!(collapse (r5-eq))
+; A head declared with a value type beside the library's signature is not
+; refused by the signature's range alone.
+(: cdr-atom Number)
+(= (r5-cdr) (cdr-atom (a b)))
+!(collapse (+ 1 (r5-cdr)))

@@ -450,6 +450,12 @@ typedef struct {
      * reads a collected value so. */
     bool (*collected_value_reducible)(void *context, Space *space,
                                       Atom *value);
+    /* A run admitted free of effects (completion_streams_successes): a
+     * value a space's row gives a match's template that the language would
+     * evaluate further, whose code may have effects, which a run evaluated
+     * again would run twice.  The machine declines before any instance of
+     * such a match runs. */
+    bool (*row_value_reducible)(void *context, Space *space, Atom *value);
     /* The aggregate of a call of one of HE's library collection functions
      * whose library equation is in force (`unique` and the like), or
      * SYMBOL_ID_NONE: the machine runs the call as that definition, with

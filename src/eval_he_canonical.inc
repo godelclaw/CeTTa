@@ -2829,10 +2829,13 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
         }
         if (!frame->selected && frame->has_functions) {
             he_dtt_keep_unfinished_errors(&all_errors);
-            if (!frame->has_non_functions || eval_type_check_auto_enabled())
-                for (uint32_t i = 0u; i < all_errors.len; i++)
-                    ai_publish_error(a, frame->target,
-                        ai_type_diagnostic(a, all_errors.items[i]), &frame->env);
+            /* With no function typing applicable, HE answers the tuple
+             * branch and the function typings' errors beside it
+             * (interpret_expression); its metta keeps the errors only where
+             * the tuple branch answers none but errors. */
+            for (uint32_t i = 0u; i < all_errors.len; i++)
+                ai_publish_error(a, frame->target,
+                    ai_type_diagnostic(a, all_errors.items[i]), &frame->env);
             if (!frame->has_non_functions) {
                 applicability_errors_free(&all_errors);
                 he_canonical_pop();

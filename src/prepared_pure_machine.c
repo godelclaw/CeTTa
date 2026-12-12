@@ -86,6 +86,11 @@ typedef struct {
     /* HE: a typed operation, whose operands' declared types its runs check
      * (prepared_pure_he_operands_typed). */
     bool he_typed_operation;
+    /* HE: an equality, which applies to operands of any kind, so their
+     * declared types are read before it runs.  An arithmetic or order
+     * operation refuses a symbol or an expression itself, which hands the
+     * run to the evaluator, where HE's check of the operands is made. */
+    bool he_checks_values;
 } PreparedPureNode;
 
 typedef struct {
@@ -3301,6 +3306,9 @@ static bool prepared_pure_add_node(
          node.head == g_builtin_syms.numeric_eq)) {
         program->he_typed_operations = true;
         program->nodes[program->node_len - 1u].he_typed_operation = true;
+        program->nodes[program->node_len - 1u].he_checks_values =
+            node.head == g_builtin_syms.op_eq ||
+            node.head == g_builtin_syms.numeric_eq;
         for (uint32_t i = 0u; i < child_count; i++) {
             PreparedPureNodeKind kind = program->nodes[children[i]].kind;
             program->he_typed_operation_computes |=
@@ -10529,6 +10537,15 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_he_values_typed(
             eval_he_value_typed(program->space, operands[i]))
             return true;
     return false;
+}
+
+/* prepared_pure_he_values_typed out of the code loop: only an equality
+ * reaches it (he_checks_values), and keeping its body out of the loop keeps
+ * the loop's own code as it was for the operations that never need it. */
+static __attribute__((noinline, cold)) bool prepared_pure_he_equality_typed(
+    const CettaPreparedPureProgram *program, Atom *const *operands,
+    uint32_t count) {
+    return prepared_pure_he_values_typed(program, operands, count);
 }
 
 static bool prepared_pure_he_operands_typed(
@@ -18154,8 +18171,8 @@ static PREPARED_PURE_ALWAYS_INLINE Atom *prepared_pure_ready_register(
     }
     /* Past the scalars: an HE typed operation over a value whose type is
      * declared is the evaluator's (prepared_pure_he_operands_typed). */
-    if (node->he_typed_operation &&
-        prepared_pure_he_values_typed(program, values, count))
+    if (__builtin_expect(node->he_checks_values, 0) &&
+        prepared_pure_he_equality_typed(program, values, count))
         return NULL;
     Atom *value = prepared_pure_execute_register(
         program, arena, node->instruction, node->result_kind,
@@ -20593,7 +20610,7 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
              * argument that answers nothing after one the operation does not
              * take leaves that one's error, which this program does not
              * check before it ends.  Its empty answer is the evaluator's. */
-            if (program->he_typed_operation_computes) {
+            if (__builtin_expect(program->he_typed_operation_computes, 0)) {
                 decline = "an HE typed operation's earlier argument may "
                           "answer an error";
                 goto declined;
@@ -20744,9 +20761,9 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
                                 values, count, outcome, entered, completion);
                         goto residual;
                     }
-                } else if (!(node->he_typed_operation &&
-                             prepared_pure_he_values_typed(program, values,
-                                                           count))) {
+                } else if (!(__builtin_expect(node->he_checks_values, 0) &&
+                             prepared_pure_he_equality_typed(program, values,
+                                                             count))) {
                     value = prepared_pure_execute_intrinsic(
                         program, arena, node->intrinsic_instruction, node->atom,
                         values, count);
@@ -21313,7 +21330,7 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
         case PREPARED_PURE_CODE_FAIL:
             /* An answer of none, as an empty one: under HE it may leave a
              * typed operation's earlier argument's error. */
-            if (program->he_typed_operation_computes) {
+            if (__builtin_expect(program->he_typed_operation_computes, 0)) {
                 decline = "an HE typed operation's earlier argument may "
                           "answer an error";
                 goto declined;

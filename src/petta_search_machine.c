@@ -14453,7 +14453,13 @@ static bool petta_push_evaluated_expression_range_planned(
             petta_plan_computation(plan).control.operation != CETTA_CONTROL_CONSTRUCT &&
             machine->host.normal_data_value(machine->host.context,
                 machine->space, &machine->heap, resolved)) {
-            ready_elements[index] = resolved;
+            /* HE evaluates the term and answers it marked at every node
+             * (he_normal_value): passed whole, it is passed so marked. */
+            ready_elements[index] = resolved->kind == ATOM_EXPR
+                ? atom_he_evaluated_deep_copy(&machine->heap, resolved)
+                : resolved;
+            if (!ready_elements[index])
+                return false;
             continue;
         }
         ready_elements[index] = petta_fresh_variable(machine);
@@ -26529,7 +26535,7 @@ bool petta_machine_host_admits_native_collection(const PettaMachineHost *host) {
         !host->analysis && !host->externalize_equation_choices &&
         !host->begin_relation_call && !host->record_equation_use &&
         !host->match_rows && !host->match_instances &&
-        !host->collected_value_reducible;
+        !host->collected_value_reducible && !host->row_value_reducible;
 }
 
 static bool petta_machine_native_collect_admitted(PettaMachineImpl *machine) {
@@ -30564,9 +30570,39 @@ petta_machine_start_match_conjunction_leg(
  * completes producers (HE) publishes a match's results normalized together;
  * that can change them only when some instance does not evaluate to itself,
  * so only then are they completed as one producer. */
+/* Whether a row gave the template `body` a value the host would evaluate
+ * further, read where the template holds a variable in `instance`. */
+static bool petta_machine_row_values_reducible(PettaMachineImpl *machine,
+                                               const Atom *body, Atom *instance) {
+    if (!body || !instance)
+        return false;
+    if (body->kind == ATOM_VAR)
+        return instance->kind != ATOM_VAR &&
+            machine->host.row_value_reducible(machine->host.context,
+                                              machine->space, instance);
+    if (body->kind != ATOM_EXPR || instance->kind != ATOM_EXPR ||
+        body->expr.len != instance->expr.len)
+        return false;
+    for (CettaExprIndex index = 0u; index < body->expr.len; index++)
+        if (petta_machine_row_values_reducible(machine, body->expr.elems[index],
+                                               instance->expr.elems[index]))
+            return true;
+    return false;
+}
+
 static bool petta_machine_start_match_alternatives(
     PettaMachineImpl *machine, Atom *choices, Atom *body, Atom *expected,
     uint32_t barrier, PettaMachineStep *failure) {
+    /* A run admitted free of effects is evaluated again where it meets an
+     * error: it declines before a row's code runs (row_value_reducible). */
+    for (CettaExprIndex index = 0u; machine->host.row_value_reducible &&
+         index < choices->expr.len; index++) {
+        if (petta_machine_row_values_reducible(machine, body,
+                                               choices->expr.elems[index])) {
+            *failure = PETTA_MACHINE_STEP_DECLINED;
+            return false;
+        }
+    }
     bool values = false;
     if (machine->host.eager_argument_faults) {
         /* A variable, or a ground term that evaluates to itself. */

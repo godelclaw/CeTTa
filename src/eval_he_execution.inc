@@ -2705,9 +2705,17 @@ static HeHeadFacts he_head_facts(Space *space, SymbolId head) {
     return facts;
 }
 
-static bool he_head_mixed(Space *space, SymbolId head) {
+/* Whether a call of `head` can have typings beside its application's: a
+ * head with function types that also has a value type (a tuple typing) or
+ * rows typing its calls whole. */
+static bool he_head_typings_beside(Space *space, SymbolId head) {
     HeHeadFacts facts = he_head_facts(space, head);
-    return facts.function_typed && facts.value_typed;
+    return facts.function_typed &&
+        (facts.value_typed || !facts.no_expression_rows);
+}
+
+static bool he_head_value_typed(Space *space, SymbolId head) {
+    return he_head_facts(space, head).value_typed;
 }
 
 /* Where a form hands its selected branch back to be evaluated at the type
@@ -3114,25 +3122,24 @@ static bool he_value_static_type(Space *space, Arena *arena, Atom *value,
 /* Whether HE's evaluation returns `value` as it is, without a cast at the
  * type expected of it: an expression whose head no function type declares,
  * which HE evaluates as a tuple (interpret_tuple).  A value of a head that rows
- * declare whole, (: (foo 1) T), is cast as the value a variable holds is,
- * by those rows (type_cast); where the evaluation builds such an
- * expression the reading leaves the call to the canonical evaluator
- * (he_cast_reading).  Rust HE main, which he-compat keeps, matches no row
- * against such a tuple; its dependent-types edition does. */
+ * declare whole, (: (foo 1) T), is cast by them where HE marks it as
+ * evaluated as written; where the evaluation builds such an expression the
+ * reading leaves the call to the canonical evaluator (he_cast_reading). */
 static bool he_value_is_tuple(Space *space, const Atom *value) {
     if (!value || value->kind != ATOM_EXPR)
+        return false;
+    /* A value HE marks as evaluated as written is cast by its types (rows,
+     * a tuple typing: HE-fixed's type_cast of an evaluated atom); one a
+     * reduction built is interpreted again, as a tuple.  Rust HE main
+     * casts neither; its dependent-types edition does as HE-fixed. */
+    if (atom_is_he_evaluated(value) &&
+        !(active_profile_uses_rust_he_compat_semantics() &&
+          !eval_current_profile_enables_dependent_telescope()))
         return false;
     SymbolId head = atom_head_symbol_id(value);
     if (head == SYMBOL_ID_NONE)
         return true;
-    HeHeadFacts facts = he_head_facts(space, head);
-    /* Rust HE main returns a tuple as its evaluation leaves it, whatever
-     * rows type it whole (interpret_tuple, then metta_call); its
-     * dependent-types edition matches them as HE-fixed does. */
-    if (active_profile_uses_rust_he_compat_semantics() &&
-        !eval_current_profile_enables_dependent_telescope())
-        return !facts.function_typed;
-    return !facts.function_typed && facts.no_expression_rows;
+    return !he_head_facts(space, head).function_typed;
 }
 
 /* The type HE's cast of `value` at a type variable binds it to: its first
@@ -3328,8 +3335,8 @@ static bool he_open_operation_plain(void *context, Space *space, Atom *expr) {
 
 /* The range a call of `head` with `arity` arguments declares, where it
  * declares one function type of that arity whose range the check reads (a
- * closed type other than %Undefined% and Atom); NULL otherwise.  Kept per
- * program revision and authority, the range copied into the slot. */
+ * type other than a variable, %Undefined% and Atom); NULL otherwise.  Kept
+ * per program revision and authority, the range copied into the slot. */
 typedef struct {
     SpaceProgramToken program;
     uint64_t authority;
@@ -3361,7 +3368,7 @@ static Atom *he_call_declared_range(Space *space, Atom *call) {
     Atom *range = NULL;
     int found = he_cast_head_range(&analysis, call->expr.elems[0], arity,
                                    &range);
-    if (found <= 0 || !range || atom_has_vars(range) ||
+    if (found <= 0 || !range || range->kind == ATOM_VAR ||
         atom_is_symbol_id(range, g_builtin_syms.undefined_type) ||
         atom_is_symbol_id(range, g_builtin_syms.atom))
         range = NULL;
@@ -3393,7 +3400,7 @@ typedef struct {
     bool arena_ready;
 } HeAritySignatures;
 
-static _Thread_local HeAritySignatures g_he_arity_signatures[8];
+static _Thread_local HeAritySignatures g_he_arity_signatures[64];
 
 static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
                                          CettaExprLen arity, Atom **single) {
@@ -3401,8 +3408,8 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
     if (head == SYMBOL_ID_NONE)
         return 0u;
     uint64_t authority = he_execution_authority_generation();
-    HeAritySignatures *slot =
-        &g_he_arity_signatures[((size_t)head * 7u + arity) & 7u];
+    HeAritySignatures *slot = &g_he_arity_signatures[
+        (((size_t)head * UINT64_C(0x9E3779B97F4A7C15)) >> 58) ^ (arity & 63u)];
     if (!(authority && slot->authority == authority && slot->head == head &&
           slot->arity == arity && slot->program.space == space &&
           space_program_token_is_current(slot->program))) {
@@ -3444,34 +3451,71 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
  * reads the arguments before the range (check_if_function_type_is_applicable).
  * The evaluator's own dispatch of a library operation reads it before the
  * operation runs. */
+static bool he_atom_has_var_id(const Atom *atom, VarId id) {
+    if (!atom)
+        return false;
+    if (atom->kind == ATOM_VAR)
+        return var_id_eq(atom->var_id, id);
+    if (atom->kind != ATOM_EXPR)
+        return false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (he_atom_has_var_id(atom->expr.elems[i], id))
+            return true;
+    return false;
+}
+
 static bool he_call_range_refuses(Space *space, Arena *arena, Atom *call,
                                   Atom *expected, int fuel,
                                   const Bindings *env, OutcomeSet *os) {
-    /* A type that is a symbol is as the check compares it; a type
-     * expression may be one its evaluation computes (he-dtt's (If $b Nat
-     * String)), which the typed call's own check reads. */
     if (!space || !call || call->kind != ATOM_EXPR || call->expr.len == 0u ||
-        !expected || expected->kind != ATOM_SYMBOL ||
+        !expected || atom_has_vars(expected) ||
         atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
         atom_is_symbol_id(expected, g_builtin_syms.atom))
         return false;
+    SymbolId head = atom_head_symbol_id(call);
     Atom *range = he_call_declared_range(space, call);
-    if (!range || atom_eq(range, expected))
-        return false;
-    BindingsBuilder builder;
-    Bindings empty;
-    bindings_init(&empty);
-    if (!bindings_builder_init(&builder, &empty))
-        return false;
-    bool meets = he_type_refine_builder(range, expected, &builder, arena);
-    bindings_builder_free(&builder);
-    if (meets)
-        return false;
     Atom *signature = NULL;
-    if (he_head_arity_signatures(space, atom_head_symbol_id(call),
-                                 call->expr.len - 1u, &signature) != 1u ||
-        !signature)
+    if (range) {
+        if (atom_eq(range, expected))
+            return false;
+        BindingsBuilder builder;
+        Bindings empty;
+        bindings_init(&empty);
+        if (!bindings_builder_init(&builder, &empty))
+            return false;
+        bool meets = he_type_refine_builder(range, expected, &builder, arena);
+        bindings_builder_free(&builder);
+        if (meets)
+            return false;
+        if (he_head_arity_signatures(space, head, call->expr.len - 1u,
+                                     &signature) != 1u || !signature)
+            return false;
+    } else {
+        /* A range that is a variable the domain binds is the type the
+         * arguments give it (get-state's (-> (StateMonad $t) $t)); one the
+         * domain does not bind meets every type. */
+        if (head == SYMBOL_ID_NONE ||
+            he_head_arity_signatures(space, head, call->expr.len - 1u,
+                                     &signature) != 1u || !signature)
+            return false;
+        Atom *declared = signature->expr.elems[signature->expr.len - 1u];
+        bool bound = false;
+        for (CettaExprIndex i = 1u; declared->kind == ATOM_VAR && !bound &&
+             i + 1u < signature->expr.len; i++)
+            bound = he_atom_has_var_id(signature->expr.elems[i],
+                                       declared->var_id);
+        if (!bound)
+            return false;
+    }
+    /* A head typed beside its function type, by a value type or by rows
+     * that type its calls whole, has those typings too: its range alone
+     * does not refuse the call. */
+    HeHeadFacts facts = he_head_facts(space, head);
+    if (facts.value_typed || !facts.no_expression_rows)
         return false;
+    /* Where the comparison of the two does not meet, the full check
+     * decides: it binds the range's variables by the arguments, and reads
+     * a type its evaluation computes (he-dtt). */
     Atom *fresh = cetta_instantiate_frame_syntax(arena, signature);
     ApplicabilityErrors errors;
     applicability_errors_init(&errors);
@@ -3486,6 +3530,68 @@ static bool he_call_range_refuses(Space *space, Arena *arena, Atom *call,
     bool refused = !applies && errors.len;
     applicability_errors_free(&errors);
     return refused;
+}
+
+/* Whether HE's check of a library operation's call refuses its written
+ * arguments, which it reads before the operation runs
+ * (check_if_function_type_is_applicable): an argument that is no expression
+ * where the signature takes an Expression is refused, and the full check
+ * publishes the call's errors, arguments before range.  Other arguments the
+ * operation's own evaluation checks. */
+static bool he_call_arguments_refused(Space *space, Arena *arena, Atom *call,
+                                      Atom *expected, int fuel,
+                                      const Bindings *env, OutcomeSet *os) {
+    SymbolId head = atom_head_symbol_id(call);
+    if (head == SYMBOL_ID_NONE ||
+        !symbol_id_is_builtin_for(head, CETTA_LANGUAGE_HE))
+        return false;
+    bool atomic = false;
+    for (CettaExprIndex i = 1u; !atomic && i < call->expr.len; i++)
+        atomic = call->expr.elems[i]->kind != ATOM_EXPR &&
+            call->expr.elems[i]->kind != ATOM_VAR;
+    Atom *signature = NULL;
+    if (!atomic ||
+        he_head_arity_signatures(space, head, call->expr.len - 1u,
+                                 &signature) != 1u || !signature)
+        return false;
+    bool refused_kind = false;
+    for (CettaExprIndex i = 1u; !refused_kind && i < call->expr.len; i++)
+        refused_kind = atom_is_symbol_id(signature->expr.elems[i],
+                                         g_builtin_syms.expression) &&
+            call->expr.elems[i]->kind != ATOM_EXPR &&
+            call->expr.elems[i]->kind != ATOM_VAR;
+    if (!refused_kind)
+        return false;
+    HeHeadFacts facts = he_head_facts(space, head);
+    if (facts.value_typed || !facts.no_expression_rows)
+        return false;
+    Atom *fresh = cetta_instantiate_frame_syntax(arena, signature);
+    ApplicabilityErrors errors;
+    applicability_errors_init(&errors);
+    ApplicabilityTypes contracts;
+    applicability_types_init(&contracts);
+    bool applies = check_function_applicable(call, fresh,
+        expected ? expected : atom_undefined_type(arena), space, arena, fuel,
+        false, &errors, &contracts, NULL);
+    applicability_types_free(&contracts);
+    for (uint32_t i = 0u; !applies && i < errors.len; i++)
+        ai_publish_error(arena, os, ai_type_diagnostic(arena, errors.items[i]),
+                         env);
+    bool refused = !applies && errors.len;
+    applicability_errors_free(&errors);
+    return refused;
+}
+
+/* HE's check of a library operation's call before it runs: its written
+ * arguments, then its range at the type it is evaluated at. */
+static bool he_call_refuses(Space *space, Arena *arena, Atom *call,
+                            Atom *expected, int fuel, const Bindings *env,
+                            OutcomeSet *os) {
+    if (!space || !call || call->kind != ATOM_EXPR || call->expr.len == 0u)
+        return false;
+    return he_call_arguments_refused(space, arena, call, expected, fuel, env,
+                                     os) ||
+        he_call_range_refuses(space, arena, call, expected, fuel, env, os);
 }
 
 /* Heads whose bodies are being walked (he_term_reaches_rows). */

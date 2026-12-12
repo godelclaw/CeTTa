@@ -4540,8 +4540,12 @@ static bool oem_emit_goals(OemCompile *compile, uint32_t index);
  * operation's own refusal. */
 static bool oem_he_checks_before(const OemCompile *compile,
                                  const OemNode *node, uint32_t index) {
+    /* A primitive, a condition, or a pure operation applied to its
+     * arguments' values (whose element 0 is the head, a literal). */
+    bool applied = node->kind == OEM_N_APPLY &&
+        node->host_fast == (uint8_t)OEM_HOST_PURE;
     if (!compile->host || !compile->host->typed_operations ||
-        (node->kind != OEM_N_PRIM && node->kind != OEM_N_IF) ||
+        (node->kind != OEM_N_PRIM && node->kind != OEM_N_IF && !applied) ||
         (!oem_he_arithmetic(node->op) &&
          (!oem_is_test(node->op) || node->op == g_builtin_syms.op_eq)))
         return false;
@@ -11291,9 +11295,17 @@ static inline __attribute__((always_inline)) OemRun oem_match_step_mode(
                                                        step->pattern, space, row, 0u)
                     : cursor->runtime.value_reducible(
                           cursor->runtime.context, space, row))
+            {
+                /* A run that withdraws on an error is evaluated again from
+                 * its source: it withdraws before the rows' code runs, as it
+                 * does before a host goal that may reach them. */
+                if (cursor->runtime.withdraws_on_error) {
+                    cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN;
+                    return OEM_RUN_HANDOFF;
+                }
                 return oem_match_fallback_host(cursor, program, locals,
-                                               local_count, cont, depth,
-                                               step);
+                                               local_count, cont, depth, step);
+            }
         }
     }
     /* A conjunction's rows complete before any template runs.  Its legs run
