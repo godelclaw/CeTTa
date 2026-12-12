@@ -444,10 +444,9 @@ typedef struct {
      * language would evaluate further (an expression the program can
      * reduce, or a variable).  NULL: no row is checked. */
     bool (*value_reducible)(void *context, Space *space, Atom *row);
-    /* HE: whether a value's type is declared (a symbol's, a head's, or rows
-     * declaring an expression whole), which an equality's type then is:
-     * the region compares only values whose types their kinds settle. */
-    bool (*he_value_typed)(void *context, Space *space, Atom *value);
+    /* HE compares two computed values directly where their kinds settle
+     * equality or one has no type to constrain the other. */
+    bool (*he_equality_needs_check)(Space *space, Atom *left, Atom *right);
     /* HE: whether evaluating a term may evaluate a space's rows, which may
      * hold code with effects.  A run that withdraws on an error gives the
      * host no such goal: it withdraws first, so its replay repeats

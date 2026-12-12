@@ -3307,7 +3307,7 @@ static bool prepared_pure_add_node(
         program->he_typed_operations = true;
         program->nodes[program->node_len - 1u].he_typed_operation = true;
         program->nodes[program->node_len - 1u].he_checks_values =
-            node.head == g_builtin_syms.op_eq ||
+            (node.head == g_builtin_syms.op_eq && !node.undefined_type_operands) ||
             node.head == g_builtin_syms.numeric_eq;
         for (uint32_t i = 0u; i < child_count; i++) {
             PreparedPureNodeKind kind = program->nodes[children[i]].kind;
@@ -4835,8 +4835,7 @@ static bool prepared_pure_compile_template_in_source(
     return ok;
 }
 
-/* The operands of a register over typed structural operands that are
- * literal symbols typed %Undefined% by the program's declarations. */
+/* Literal operands that the program types as %Undefined%. */
 static uint8_t prepared_pure_undefined_type_operands(
     const CettaPreparedPureProgram *program,
     CettaGsltRegisterInstruction instruction,
@@ -4851,8 +4850,12 @@ static uint8_t prepared_pure_undefined_type_operands(
     uint8_t operands = 0u;
     for (uint32_t i = 0u; i < arity; i++) {
         const PreparedPureNode *child = &program->nodes[children[i]];
+        /* In HE the empty list is always %Undefined%. Its peer can
+         * neither make the equality fail nor require type inference. */
         if (child->kind == PREPARED_PURE_LITERAL &&
-            eval_symbol_type_undefined(program->space, child->atom))
+            (eval_symbol_type_undefined(program->space, child->atom) ||
+             (child->atom && child->atom->kind == ATOM_EXPR && !child->atom->expr.len &&
+              eval_current_language_id && eval_current_language_id() == CETTA_LANGUAGE_HE)))
             operands |= (uint8_t)(1u << i);
     }
     return operands;
@@ -10539,12 +10542,13 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_he_values_typed(
     return false;
 }
 
-/* prepared_pure_he_values_typed out of the code loop: only an equality
- * reaches it (he_checks_values), and keeping its body out of the loop keeps
- * the loop's own code as it was for the operations that never need it. */
-static __attribute__((noinline, cold)) bool prepared_pure_he_equality_typed(
-    const CettaPreparedPureProgram *program, Atom *const *operands,
-    uint32_t count) {
+/* Keep the fallback out of the register loop. Only equality needs
+ * it there. The other callers can also pass arithmetic operations. */
+static __attribute__((noinline, cold)) bool prepared_pure_he_check_values(
+    const CettaPreparedPureProgram *program, SymbolId head,
+    Atom *const *operands, uint32_t count) {
+    if (head == g_builtin_syms.op_eq && count == 2u)
+        return eval_he_equality_needs_check(program->space, operands[0], operands[1]);
     return prepared_pure_he_values_typed(program, operands, count);
 }
 
@@ -10559,7 +10563,7 @@ static bool prepared_pure_he_operands_typed(
           head == g_builtin_syms.op_ge || head == g_builtin_syms.op_eq ||
           head == g_builtin_syms.numeric_eq))
         return false;
-    return prepared_pure_he_values_typed(program, operands, count);
+    return prepared_pure_he_check_values(program, head, operands, count);
 }
 
 static Atom *prepared_pure_execute_register(
@@ -11436,7 +11440,7 @@ static Atom *prepared_pure_inline_value(
             return operands[0];
     }
     if (node->he_typed_operation &&
-        prepared_pure_he_values_typed(program, operands, node->child_count))
+        prepared_pure_he_check_values(program, node->head, operands, node->child_count))
         return NULL;
     if (node->kind == PREPARED_PURE_BUILD) {
         Atom *built = program->construct_value(
@@ -18172,7 +18176,7 @@ static PREPARED_PURE_ALWAYS_INLINE Atom *prepared_pure_ready_register(
     /* Past the scalars: an HE typed operation over a value whose type is
      * declared is the evaluator's (prepared_pure_he_operands_typed). */
     if (__builtin_expect(node->he_checks_values, 0) &&
-        prepared_pure_he_equality_typed(program, values, count))
+        prepared_pure_he_check_values(program, node->head, values, count))
         return NULL;
     Atom *value = prepared_pure_execute_register(
         program, arena, node->instruction, node->result_kind,
@@ -20762,8 +20766,8 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
                         goto residual;
                     }
                 } else if (!(__builtin_expect(node->he_checks_values, 0) &&
-                             prepared_pure_he_equality_typed(program, values,
-                                                             count))) {
+                             prepared_pure_he_check_values(program, node->head,
+                                                           values, count))) {
                     value = prepared_pure_execute_intrinsic(
                         program, arena, node->intrinsic_instruction, node->atom,
                         values, count);

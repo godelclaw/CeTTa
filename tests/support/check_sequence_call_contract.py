@@ -105,6 +105,36 @@ def cases(petta, modern):
     return entries
 
 
+def projected_data_cases(profile):
+    # A sequence operation can return an expression which would compute
+    # if read again. Consumers must observe the returned data.
+    if profile == 'he-extended':
+        yield 'constructed-size', """!(size (cons-atom + (1 2)))
+!(bind! &st (new-state (cdr-atom (x + 1 2))))
+!(size (get-state &st))
+""", (0, '[3]\n[()]\n[2]\n', '')
+    if profile != 'prime':
+        return
+    yield 'projected-size', """(= (boom) (1 2 3 4))
+!(size (cdr-atom (x + 1 2)))
+!(size (cdr-atom (x empty)))
+!(size (cdr-atom (x new-space)))
+!(size (cdr-atom (x boom)))
+""", (0, '[3]\n[1]\n[1]\n[1]\n', '')
+    for op, answer in (
+        ('space-len', '(Error (space-len (cdr-atom (x boom))) '
+                      'space-len expects a space as its argument)'),
+        ('count-atoms', '(count-atoms (cdr-atom (x boom)))'),
+        ('step!', '(Error (step! (cdr-atom (x boom))) '
+                  'step! expects a space as its first argument)'),
+    ):
+        source = f"""(= (boom) (let () (add-atom &self fired) &self))
+!(collapse ({op} (cdr-atom (x boom))))
+!(collapse (match &self fired hit))
+"""
+        yield 'projected-' + op, source, (0, f'[({answer})]\n[()]\n', '')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cetta', type=Path)
@@ -113,7 +143,8 @@ def main():
     binary = args.cetta.resolve()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=False)
-    profiles = [('petta', ['--lang', 'petta'], True, False),
+    profiles = [('prime', ['--lang', 'prime'], False, False),
+                ('petta', ['--lang', 'petta'], True, False),
                 ('petta-extended', ['--lang', 'petta', '--profile', 'extended'], True, False),
                 ('petta11', ['--lang', 'petta@1.1'], True, True),
                 ('he', ['--lang', 'he'], False, False),
@@ -121,7 +152,9 @@ def main():
                 ('he-extended', ['--lang', 'he', '--profile', 'extended'], False, False)]
     rows = []
     for profile, options, petta, modern in profiles:
-        for name, source, expected in cases(petta, modern):
+        entries = [] if profile == 'prime' else cases(petta, modern)
+        entries.extend(projected_data_cases(profile))
+        for name, source, expected in entries:
             path = args.out / (profile + '-' + name + '.metta')
             path.write_text(source)
             for machine, reference in [('0', '1'), ('1', '0'), ('1', '1')]:

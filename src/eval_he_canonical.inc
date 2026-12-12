@@ -1710,12 +1710,23 @@ static void he_canonical_resume_state(HeCanonicalFrame *frame) {
     Arena *a = frame->arena;
     if (!frame->phase) {
         frame->phase = 1u;
-        Atom *formal = he_state_reference_formal(frame->space, a, frame->atom);
-        HeCanonicalFrame *bind = he_canonical_push(HE_CANONICAL_BIND, frame->space, a,
-            expr_arg(frame->atom, 0u), formal, frame->fuel, NULL, true, &frame->child);
-        if (bind && formal)
-            bind->typed = true;
-        return;
+        /* The single literal answer has no child environment. Preserve
+         * every evaluation step under a fuel limit. */
+        Atom *ref = expr_arg(frame->atom, 0u);
+        Atom *known = frame->fuel < 0 && !eval_failure_values()
+            ? he_known_state_reference(frame->space, ref) : NULL;
+        if (known) {
+            Bindings empty;
+            bindings_init(&empty);
+            outcome_set_add(&frame->child, known, &empty);
+        } else {
+            Atom *formal = he_state_reference_formal(frame->space, a, frame->atom);
+            HeCanonicalFrame *bind = he_canonical_push(HE_CANONICAL_BIND, frame->space, a,
+                ref, formal, frame->fuel, NULL, true, &frame->child);
+            if (bind && formal)
+                bind->typed = true;
+            return;
+        }
     }
     if (frame->phase == 2u) {
         Outcome *reference = &frame->child.items[frame->index];

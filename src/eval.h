@@ -596,13 +596,15 @@ bool eval_petta_head_is_function(Space *space, SymbolId head)
    allocated and must be freed by the caller; atoms live in `a`. */
 uint32_t eval_get_atom_types_profiled(Space *s, Arena *a, Atom *atom,
                                       Atom ***out_types);
+/* Whether a symbol or expression may require a declared or tuple
+ * typing beyond the operand kinds the machine can decide. */
+bool eval_he_value_typed(Space *space, Atom *value);
+/* An equality needs the full HE check when a declaration or tuple
+ * typing on one side could exclude the other. */
+bool eval_he_equality_needs_check(Space *space, Atom *left, Atom *right);
 /* The same profile-aware judgment without publishing the subject or result in
    the persistent memo.  Use for nursery-owned machine values whose identities
    are intentionally shorter-lived than the evaluation episode. */
-/* HE: whether `value`'s type is declared, which a typed operation casting
- * it at its formal reads (a declared symbol other than a truth value, or an
- * expression HE does not evaluate as a tuple). */
-bool eval_he_value_typed(Space *space, Atom *value);
 uint32_t eval_get_atom_types_profiled_transient(
     Space *s, Arena *a, Atom *atom, Atom ***out_types);
 /* Whether `atom` is a symbol whose types, as the transient judgment reports

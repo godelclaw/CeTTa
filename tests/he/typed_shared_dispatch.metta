@@ -380,6 +380,39 @@
 (: (r5-fb 1) B)
 (= (r5-eq) (== (r5-fa 1) (r5-fb 1)))
 !(collapse (r5-eq))
+; The same equality can compare a typed tuple with () but must still
+; check a typed peer. Exercise both operand orders.
+(= (r8-eq $xs $other) (== $xs $other))
+(= (r8-empty $xs) (if (== $xs ()) empty-list nonempty-list))
+!(r8-empty (1 2))
+!(r8-empty ())
+!(collapse (r8-eq (1 2) ()))
+!(collapse (r8-eq () (1 2)))
+!(collapse (r8-eq (1 2) 42))
+!(collapse (r8-eq 42 (1 2)))
+!(collapse (r8-eq (1 2) (a b)))
+!(collapse (r8-eq True (1 2)))
+(= (r8-sum $xs $acc) (if (== $xs ()) $acc
+    (r8-sum (cdr-atom $xs) (+ $acc (car-atom $xs)))))
+!(r8-sum (1 2 3) 0)
+!(if (== (size-atom (3 4)) 2) yes no)
+!(collapse (if (== (size-atom 1) 0) yes no))
+; The written argument check still precedes every state update.
+!(bind! &r8-st (new-state 1))
+(= (r8-pick) &r8-st)
+!(collapse (change-state! &r8-st (+ (get-state &r8-st) 1)))
+!(collapse (change-state! &r8-st (+ "bad" 1)))
+!(get-state &r8-st)
+!(bind! &r8-st2 (new-state "text"))
+!(collapse (change-state! &r8-st2 (+ (get-state &r8-st) 1)))
+!(get-state &r8-st2)
+!(collapse (change-state! (r8-pick) "bad"))
+!(get-state &r8-st)
+!(+ (get-state (r8-pick)) 3)
+; A second equation invalidates the singleton state reference.
+!(bind! &r8-extra (new-state 7))
+(= (r8-pick) &r8-extra)
+!(collapse (get-state (r8-pick)))
 ; A head declared with a value type beside the library's signature is not
 ; refused by the signature's range alone.
 (: cdr-atom Number)

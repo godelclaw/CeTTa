@@ -10031,13 +10031,11 @@ static inline __attribute__((always_inline)) OemRun oem_host_arithmetic(
      * arguments: a run without effects is withdrawn to be evaluated again.
      * So is an equality over a value whose type is declared, which the
      * other value must meet as HE casts it: its kind does not settle that. */
-    if (he && (oem_he_equality_classes_differ(cursor, step->op, args, 2u) ||
-               (step->op == g_builtin_syms.op_eq &&
-                cursor->runtime.he_value_typed &&
-                (cursor->runtime.he_value_typed(cursor->runtime.context,
-                                                program->space, args[0]) ||
-                 cursor->runtime.he_value_typed(cursor->runtime.context,
-                                                program->space, args[1]))))) {
+    if (he && !emptiness &&
+        (oem_he_equality_classes_differ(cursor, step->op, args, 2u) ||
+         (step->op == g_builtin_syms.op_eq &&
+          cursor->runtime.he_equality_needs_check &&
+          cursor->runtime.he_equality_needs_check(program->space, args[0], args[1])))) {
         cursor->handoff = cursor->runtime.withdraws_on_error
             ? CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN
             : CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
@@ -12101,16 +12099,13 @@ static __attribute__((noinline)) OemRun oem_host_step(
      * declared: HE casts the other at the type the first fixes, which the
      * host's check of the values does not (oem_host_arithmetic). */
     if (!cursor->host_written && !type_guard && goal &&
-        cursor->runtime.he_value_typed && goal->kind == ATOM_EXPR &&
+        cursor->runtime.he_equality_needs_check && goal->kind == ATOM_EXPR &&
         goal->expr.len == 3u &&
         atom_is_symbol_id(goal->expr.elems[0], g_builtin_syms.op_eq)) {
         Atom *left = oem_resolve_mode(cursor, goal->expr.elems[1], true);
         Atom *right = oem_resolve_mode(cursor, goal->expr.elems[2], true);
         if (!left || !right ||
-            cursor->runtime.he_value_typed(cursor->runtime.context,
-                                           program->space, left) ||
-            cursor->runtime.he_value_typed(cursor->runtime.context,
-                                           program->space, right)) {
+            cursor->runtime.he_equality_needs_check(program->space, left, right)) {
             cursor->handoff = cursor->runtime.withdraws_on_error
                 ? CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN
                 : CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
