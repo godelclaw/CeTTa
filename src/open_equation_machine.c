@@ -1602,35 +1602,26 @@ static bool oem_is_test(SymbolId head) {
            head == g_builtin_syms.op_eq;
 }
 
-static bool oem_he_arithmetic(SymbolId head) {
-    return head == g_builtin_syms.op_plus || head == g_builtin_syms.op_minus ||
-           head == g_builtin_syms.op_mul || head == g_builtin_syms.op_div ||
-           head == g_builtin_syms.op_mod;
-}
-
-/* Under HE's typed operations (CettaOpenEquationHost.typed_operations): an
- * arithmetic or comparison with an argument the region would evaluate.
- * An argument that is itself such an operation over no evaluated argument
- * answers a number or its own error, which HE's cast at Number passes. */
-static bool oem_he_typed_operands_computed(const OemCompile *compile,
-                                           const Atom *expr) {
+/* Under HE's typed operations (CettaOpenEquationHost.typed_operations): a
+ * comparison with an argument the region would evaluate.  HE checks a
+ * comparison's written arguments before it evaluates any, then casts each
+ * value it evaluates at its formal; the region would evaluate the arguments
+ * into holes and give the host the comparison over their values, which keeps
+ * neither reading, so the host takes such a comparison as written.
+ * Arithmetic and a condition's comparison stay the region's: a refusal there
+ * withdraws a run without effects, which the host evaluates again, and a run
+ * with effects does not take them (he_compiled_admitted). */
+static bool oem_he_comparison_computes(const OemCompile *compile,
+                                       const Atom *expr) {
     if (!compile->host || !compile->host->typed_operations || !expr ||
         expr->kind != ATOM_EXPR || expr->expr.len != 3u ||
-        expr->expr.elems[0]->kind != ATOM_SYMBOL)
+        expr->expr.elems[0]->kind != ATOM_SYMBOL ||
+        !oem_is_test(atom_symbol_current_id(expr->expr.elems[0])))
         return false;
-    SymbolId head = atom_symbol_current_id(expr->expr.elems[0]);
-    if (!oem_he_arithmetic(head) && !oem_is_test(head))
-        return false;
-    for (CettaExprIndex i = 1u; i < 3u; i++) {
-        const Atom *operand = expr->expr.elems[i];
-        if (operand->kind != ATOM_EXPR || operand->expr.len == 0u)
-            continue;
-        if (operand->expr.len == 3u &&
-            oem_he_arithmetic(atom_head_symbol_id(operand)) &&
-            !oem_he_typed_operands_computed(compile, operand))
-            continue;
-        return true;
-    }
+    for (CettaExprIndex i = 1u; i < 3u; i++)
+        if (expr->expr.elems[i]->kind == ATOM_EXPR &&
+            expr->expr.elems[i]->expr.len != 0u)
+            return true;
     return false;
 }
 
@@ -3625,9 +3616,9 @@ static bool oem_build_value_native(OemCompile *compile, Atom *expr,
         (plan->computation.control.operation == CETTA_CONTROL_SEQUENCE_MANY && expr->expr.len == 3u))
         return oem_build_bindings(compile, expr, plan, depth, false, out);
     bool symbol_head = expr->expr.elems[0]->kind == ATOM_SYMBOL;
-    if (symbol_head && oem_he_typed_operands_computed(compile, expr))
+    if (symbol_head && oem_he_comparison_computes(compile, expr))
         return oem_build_host(compile, expr, plan, depth,
-                              "HE types the operation's evaluated arguments", out);
+                              "HE types the comparison's evaluated arguments", out);
     if (symbol_head && expr->expr.len == 4u &&
         atom_symbol_current_id(expr->expr.elems[0]) == g_builtin_syms.match)
         return oem_build_match(compile, expr, plan, depth, false, out);
@@ -4033,7 +4024,6 @@ static bool oem_build_tail_native(OemCompile *compile, Atom *expr,
             test->expr.elems[0]->kind == ATOM_SYMBOL &&
             oem_is_test(atom_symbol_current_id(test->expr.elems[0])) && test_plan &&
             test_plan->role == PETTA_PLAN_STATIC_CALL &&
-            !oem_he_typed_operands_computed(compile, test) &&
             !petta_semantics_existence_view(
                 test, compile->host ? compile->host->reify_head
                                     : SYMBOL_ID_NONE, NULL);
@@ -9947,8 +9937,12 @@ static inline __attribute__((always_inline)) OemRun oem_host_arithmetic(
         return OEM_RUN_HANDOFF;
     }
     Atom *head = program->templates[step->value].literal;
+    /* HE's argument type error, which the host raises over the written
+     * arguments: a run without effects is withdrawn to be evaluated again. */
     if (he && oem_he_equality_classes_differ(cursor, step->op, args, 2u)) {
-        cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
+        cursor->handoff = cursor->runtime.withdraws_on_error
+            ? CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN
+            : CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
         return OEM_RUN_HANDOFF;
     }
     CettaPlainScalar scalar;
@@ -9972,8 +9966,19 @@ static inline __attribute__((always_inline)) OemRun oem_host_arithmetic(
     }
     CettaCallOutcome outcome;
     if (!grounded_call(&cursor->region, head, args, 2u, &outcome)) {
-        cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
-        return OEM_RUN_HANDOFF;
+        /* Values HE's typed operation does not take, which its check
+         * answers: a run without effects is withdrawn to be evaluated
+         * again; one with effects takes the check here. */
+        if (he && cursor->runtime.withdraws_on_error) {
+            cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_WITHDRAWN;
+            return OEM_RUN_HANDOFF;
+        }
+        if (!he || !cursor->runtime.grounded_call ||
+            !cursor->runtime.grounded_call(cursor->runtime.context,
+                program->space, &cursor->region, head, args, 2u, &outcome)) {
+            cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
+            return OEM_RUN_HANDOFF;
+        }
     }
     if (outcome.kind == CETTA_CALL_RAISED)
         return oem_publish_raise(cursor, outcome.term, value_out);
@@ -11661,9 +11666,16 @@ static __attribute__((noinline)) OemRun oem_host_with_continuation(
     oem_forget_answer_vars(cursor);
     if (!goal || !destination)
         return OEM_RUN_HANDOFF;
+    /* Under HE's reading an error answer replaces the evaluation that reads
+     * it, which the cursor's accept does (withdraw or raise); a terminal
+     * transfer from a continuation would bind it into that continuation's
+     * output instead.  A goal with no continuation left is the run's
+     * answer, which nothing reads. */
+    bool he_errors = cursor->runtime.withdraws_on_error ||
+        cursor->runtime.raises_he_errors;
     bool terminal = !resume ? cursor->frame_len == 0u
-        : oem_host_returns_only(cursor, resume->program, resume->pc,
-                                resume->parent);
+        : !he_errors && oem_host_returns_only(cursor, resume->program,
+                                              resume->pc, resume->parent);
     if (terminal && resume && !oem_host_return_stores(
             cursor, resume->program, resume->pc, resume->locals,
             resume->parent))

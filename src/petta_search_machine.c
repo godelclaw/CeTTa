@@ -482,6 +482,14 @@ typedef struct {
     /* A call the host evaluates as written (he_argument_formals): the
      * machine applies no operation to its arguments as values. */
     bool host_evaluates : 1;
+    /* An operation the host typed before its arguments ran, each computed
+     * argument cast as it returned (he_argument_formals): it applies to the
+     * values as they are, without a second check of them. */
+    bool arguments_cast : 1;
+    /* An argument return that casts one answer of its argument into the
+     * argument's batch (petta_machine_cast_answer) instead of returning
+     * from the call. */
+    bool cast_yields : 1;
     /* Cold scope receipts share existing resume/commit goal kinds. */
     uint8_t open_scope_kind;
 } PettaGoal;
@@ -1950,13 +1958,13 @@ static bool petta_machine_builtin_equations(
 
 /* A grounded operation's outcome (grounded_call); false when the
  * operation is not allowed here or declines its arguments. */
-static bool petta_machine_grounded_call(
+static bool petta_machine_grounded_call_checked(
         PettaMachineImpl *machine, Atom *head,
         Atom **arguments, uint32_t argument_count,
-        CettaCallOutcome *outcome) {
+        CettaCallOutcome *outcome, bool arguments_cast) {
     if (!machine || !petta_machine_builtin_allowed(machine, head))
         return false;
-    if (machine->host.grounded_call)
+    if (machine->host.grounded_call && !arguments_cast)
         return machine->host.grounded_call(machine->host.context,
             machine->space, &machine->heap, head, arguments,
             argument_count, outcome);
@@ -1973,6 +1981,14 @@ static bool petta_machine_grounded_call(
             return false;
     }
     return true;
+}
+
+static bool petta_machine_grounded_call(
+        PettaMachineImpl *machine, Atom *head,
+        Atom **arguments, uint32_t argument_count,
+        CettaCallOutcome *outcome) {
+    return petta_machine_grounded_call_checked(machine, head, arguments,
+        argument_count, outcome, false);
 }
 
 static bool petta_machine_declared_grounded(PettaMachineImpl *machine, SymbolId head) {
@@ -10712,7 +10728,9 @@ static CettaContinuationStatus petta_continuation_trace(
                 &writer, (goal->first_operand_resolved ? 1u : 0u) |
                     (goal->binding_pattern ? 2u : 0u) |
                     (goal->completed_constructor ? 4u : 0u) |
-                    (goal->host_evaluates ? 8u : 0u)) &&
+                    (goal->host_evaluates ? 8u : 0u) |
+                    (goal->arguments_cast ? 16u : 0u) |
+                    (goal->cast_yields ? 32u : 0u)) &&
             petta_continuation_trace_u8(
                 &writer, goal->result_matched ? 1u : 0u) &&
             petta_continuation_trace_u8(
@@ -14202,6 +14220,8 @@ static inline bool petta_push_call_preparation(
     return true;
 }
 
+static bool petta_machine_push_completion(PettaMachineImpl *machine,
+        Atom *source, Atom **expected, uint32_t barrier, bool stream);
 /* Lower admitted operand computations to one continuation. The adapter owns
  * readiness, the active range and error policy. The worklist owns their
  * written order and retains each source's lexical frame until it executes.
@@ -14212,7 +14232,7 @@ static bool petta_push_argument_sequence(
         const uint8_t *needs_evaluation, CettaExprIndex first,
         CettaExprIndex end, const PettaGoal *continuation,
         const PettaGoal *activation, bool check_errors,
-        Atom *const *formals) {
+        Atom *const *formals, const uint8_t *batches) {
     const PettaEquationTemplate *frame = activation ? activation->activation_template : NULL;
     CettaFrameIdentity epoch = activation ? activation->activation_epoch : CETTA_FRAME_IDENTITY_NONE;
     uint32_t first_entry = activation ? activation->activation_first_entry : 0u;
@@ -14231,21 +14251,44 @@ static bool petta_push_argument_sequence(
          * after the computation and before the next argument's. */
         Atom *formal = formals && needs_evaluation[argument]
             ? formals[argument] : NULL;
+        Atom *destination = ready[argument];
         if (formal && (preparation & CETTA_CALL_PREP_CHECK_RETURN)) {
+            /* HE reads an argument's answers as one batch: a cast error
+             * drops where another answer of the same argument passes, and an
+             * argument none of whose answers passes answers the call with
+             * their errors.  Each answer of one that can have several is cast
+             * inside the argument's completion, whose survivors the return
+             * check then reads. */
+            bool batch = batches && batches[argument];
             if (!petta_goal_push(machine, &(PettaGoal){
                     .kind = PETTA_GOAL_ARGUMENT_RETURN,
                     .barrier = continuation->barrier, .first = ready[argument],
-                    .second = continuation->second, .third = formal,
+                    .second = continuation->second,
+                    .third = batch ? NULL : formal,
                     .choice_index = return_height,
                 }))
                 return false;
+            if (batch) {
+                Atom *answers = ready[argument];
+                destination = petta_fresh_variable(machine);
+                if (!destination ||
+                    !petta_machine_push_completion(machine,
+                        expression->expr.elems[argument], &answers,
+                        continuation->barrier, true) ||
+                    !petta_goal_push(machine, &(PettaGoal){
+                        .kind = PETTA_GOAL_ARGUMENT_RETURN,
+                        .barrier = continuation->barrier, .first = destination,
+                        .second = answers, .third = formal, .cast_yields = true,
+                    }))
+                    return false;
+            }
             preparation &= (CettaCallPreparationPlan)~CETTA_CALL_PREP_CHECK_RETURN;
         }
         PettaGoal computation = {
             .kind = cetta_frame_identity_is_none(epoch)
                 ? PETTA_GOAL_SOLVE : PETTA_GOAL_SOLVE_ACTIVATION,
             .barrier = continuation->barrier,
-            .first = expression->expr.elems[argument], .second = ready[argument],
+            .first = expression->expr.elems[argument], .second = destination,
             .plan = petta_plan_child(continuation->plan, argument),
             .activation_template = frame, .activation_epoch = epoch,
             .activation_first_entry = first_entry,
@@ -14422,29 +14465,37 @@ static bool petta_push_evaluated_expression_range_planned(
      * arguments as written and gives each computed one its formal, or
      * leaves the call, as written, to its own evaluation. */
     Atom *inline_formals[9];
+    uint8_t inline_batches[9];
     Atom **formals = NULL;
+    uint8_t *batches = NULL;
     bool computes = false;
     for (CettaExprIndex index = 0u; written && index < length; index++)
         computes |= needs_evaluation[index] != 0u;
     if (computes) {
-        Atom *call = atom_expr(&machine->heap, written, length);
         formals = length <= 9u
             ? inline_formals
             : arena_alloc(&machine->heap, sizeof(*formals) * (size_t)length);
-        if (!call || !formals)
+        batches = length <= 9u
+            ? inline_batches
+            : arena_alloc(&machine->heap, sizeof(*batches) * (size_t)length);
+        if (!formals || !batches)
             return false;
         memset(formals, 0, sizeof(*formals) * (size_t)length);
+        memset(batches, 0, sizeof(*batches) * (size_t)length);
         bool defer = false;
         if (!machine->host.he_argument_formals(machine->host.context,
-                machine->space, &machine->heap, call, ready_elements,
-                needs_evaluation, formals, &defer))
+                machine->space, &machine->heap, written, length,
+                ready_elements, needs_evaluation, formals, batches, &defer)) {
             formals = NULL;
-        else if (defer)
-            return petta_goal_push(machine, &(PettaGoal){
+            batches = NULL;
+        } else if (defer) {
+            Atom *call = atom_expr(&machine->heap, written, length);
+            return call && petta_goal_push(machine, &(PettaGoal){
                 .kind = PETTA_GOAL_HOST_READY, .barrier = barrier,
                 .first = call, .second = expected, .plan = plan,
                 .host_evaluates = true,
             });
+        }
     }
     Atom *ready = atom_expr(&machine->heap, ready_elements, length);
     if (!ready)
@@ -14454,8 +14505,9 @@ static bool petta_push_evaluated_expression_range_planned(
         &(PettaGoal){ .kind = final_kind, .barrier = barrier,
             .first = ready, .second = expected, .plan = plan,
             .completed_constructor = machine->host.failure_values &&
-                final_kind == PETTA_GOAL_UNIFY },
-        NULL, machine->host.eager_argument_faults, formals);
+                final_kind == PETTA_GOAL_UNIFY,
+            .arguments_cast = formals != NULL },
+        NULL, machine->host.eager_argument_faults, formals, batches);
 }
 
 static bool petta_machine_schedule_named_state(
@@ -23838,25 +23890,89 @@ static bool petta_machine_cast_argument(PettaMachineImpl *machine,
         ? petta_machine_apply_bindings(machine, environment,
               &machine->heap, goal->third)
         : goal->third;
-    OutcomeSet *errors = value && formal ? cetta_malloc(sizeof(*errors)) : NULL;
+    if (!value || !formal) {
+        *failure = PETTA_MACHINE_STEP_CAPACITY;
+        return false;
+    }
+    OutcomeSet refused;
+    outcome_set_init_with_owner(&refused, &machine->heap);
+    if (!machine->host.he_cast_argument(machine->host.context, machine->space,
+            &machine->heap, value, formal, peer, &refused)) {
+        outcome_set_free(&refused);
+        *failure = PETTA_MACHINE_STEP_CAPACITY;
+        return false;
+    }
+    if (refused.len == 0u) {
+        outcome_set_free(&refused);
+        return true;
+    }
+    /* The outcome choice owns its set; the passing case allocates none. */
+    OutcomeSet *errors = cetta_malloc(sizeof(*errors));
+    if (errors) {
+        outcome_set_init_with_owner(errors, &machine->heap);
+        for (CettaCount i = 0u; i < refused.len; i++)
+            outcome_set_add(errors, refused.items[i].atom, &refused.items[i].env);
+    }
+    outcome_set_free(&refused);
     if (!errors) {
         *failure = PETTA_MACHINE_STEP_CAPACITY;
         return false;
     }
-    outcome_set_init_with_owner(errors, &machine->heap);
-    if (!machine->host.he_cast_argument(machine->host.context, machine->space,
-            &machine->heap, value, formal, peer, errors)) {
-        outcome_set_free(errors);
-        free(errors);
+    machine->goal_len = goal->choice_index;
+    return petta_machine_start_outcome_choice(machine, errors, goal->second,
+                                              goal->barrier);
+}
+
+/* One answer of a typed call's argument, cast at its formal into the
+ * argument's batch (petta_push_argument_sequence): a value that passes is
+ * the batch's answer, and one that does not answers with the cast's errors,
+ * which the batch drops where another answer passes.  An error answer is
+ * the batch's as it is. */
+static bool petta_machine_cast_answer(PettaMachineImpl *machine,
+                                      const PettaGoal *goal,
+                                      PettaMachineStep *failure) {
+    const Bindings *environment = search_context_bindings(&machine->search);
+    Atom *value = petta_machine_apply_bindings(machine, environment,
+        &machine->heap, goal->first);
+    bool peer = goal->third->kind == ATOM_VAR;
+    Atom *formal = peer
+        ? petta_machine_apply_bindings(machine, environment,
+              &machine->heap, goal->third)
+        : goal->third;
+    if (!value || !formal) {
         *failure = PETTA_MACHINE_STEP_CAPACITY;
         return false;
     }
-    if (errors->len == 0u) {
-        outcome_set_free(errors);
-        free(errors);
-        return true;
+    if (atom_is_error(value))
+        return petta_machine_unify(machine, value, goal->second);
+    OutcomeSet refused;
+    outcome_set_init_with_owner(&refused, &machine->heap);
+    if (!machine->host.he_cast_argument(machine->host.context, machine->space,
+            &machine->heap, value, formal, peer, &refused)) {
+        outcome_set_free(&refused);
+        *failure = PETTA_MACHINE_STEP_CAPACITY;
+        return false;
     }
-    machine->goal_len = goal->choice_index;
+    if (refused.len == 0u) {
+        outcome_set_free(&refused);
+        return petta_machine_unify(machine, value, goal->second);
+    }
+    if (refused.len == 1u) {
+        Atom *error = refused.items[0].atom;
+        outcome_set_free(&refused);
+        return petta_machine_unify(machine, error, goal->second);
+    }
+    OutcomeSet *errors = cetta_malloc(sizeof(*errors));
+    if (errors) {
+        outcome_set_init_with_owner(errors, &machine->heap);
+        for (CettaCount i = 0u; i < refused.len; i++)
+            outcome_set_add(errors, refused.items[i].atom, &refused.items[i].env);
+    }
+    outcome_set_free(&refused);
+    if (!errors) {
+        *failure = PETTA_MACHINE_STEP_CAPACITY;
+        return false;
+    }
     return petta_machine_start_outcome_choice(machine, errors, goal->second,
                                               goal->barrier);
 }
@@ -31672,8 +31788,8 @@ static bool petta_machine_try_ready_grounded_slots(
     }
 
     CettaCallOutcome outcome;
-    if (!petta_machine_grounded_call(
-            machine, head, arguments, (uint32_t)nargs, &outcome))
+    if (!petta_machine_grounded_call_checked(machine, head, arguments,
+            (uint32_t)nargs, &outcome, goal->arguments_cast))
         return false;
     *handled_out = true;
     machine->stats.pure_grounded_slot_frame_entries++;
@@ -32891,7 +33007,7 @@ petta_machine_push_activation_arguments(
             needs_evaluation, 1u, length,
             &(PettaGoal){ .kind = ready_kind, .barrier = goal->barrier,
                 .first = ready, .second = goal->second, .plan = goal->plan },
-            goal, false, NULL))
+            goal, false, NULL, NULL))
         return PETTA_ACTIVATION_CALL_VIEW_CAPACITY;
     if (ready_kind == PETTA_GOAL_CALL_READY) {
         machine->stats.relation_slot_frame_entries++;
@@ -41577,6 +41693,8 @@ static bool petta_machine_dispatch_goal(
     if (goal.kind == PETTA_GOAL_ARGUMENT_RETURN) {
         if (machine->host.failure_values)
             return true; /* Active raises never reach a value continuation. */
+        if (goal.cast_yields)
+            return petta_machine_cast_answer(machine, &goal, failure);
         /* Only an error argument changes the call; that is read at the
          * value's root, so a completed argument is not substituted whole. */
         bool argument_error = true;
@@ -44218,12 +44336,19 @@ static bool petta_machine_dispatch_goal(
          * it pure (for example a PeTTa definition of `//`). */
         CettaCallOutcome outcome;
         if (direct &&
-            petta_machine_grounded_call(
+            petta_machine_grounded_call_checked(
                 machine, head,
                 first->expr.elems + 1u,
-                (uint32_t)(first->expr.len - 1u), &outcome)) {
+                (uint32_t)(first->expr.len - 1u), &outcome,
+                goal.arguments_cast)) {
             return petta_machine_deliver_native_return(machine, outcome,
                 second, goal.barrier, false, false, failure);
+        }
+        /* Values a cast operation does not reduce leave its call as it is,
+         * HE's NotReducible: the call over them is its value. */
+        if (direct && goal.arguments_cast) {
+            Atom *value = petta_machine_completed_data(machine, first, failure);
+            return value && petta_machine_unify(machine, value, second);
         }
         bool admitted = false;
         if (!petta_machine_try_admit_atom(

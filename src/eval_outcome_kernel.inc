@@ -292,9 +292,15 @@ bool cetta_eval_outcome_kernel_call(CettaLibraryContext *context, Space *space,
     OutcomeKernelEnvelope *envelope =
         count && outcome_kernel_get(context, arguments[0], &found) ? &found : NULL;
     if (id == g_builtin_syms.lib_outcome_kind && count == 1u) {
-        /* Interned once: a kind is asked for on every bind. */
-        static SymbolId kinds[4];
-        if (kinds[0] == SYMBOL_ID_NONE) {
+        /* Interned once per symbol table: a kind is asked for on every
+         * bind. */
+        static _Thread_local const SymbolTable *kinds_table = NULL;
+        static _Thread_local uint64_t kinds_instance = 0u;
+        static _Thread_local SymbolId kinds[4];
+        uint64_t instance = symbol_table_instance_id(g_symbols);
+        if (kinds_table != g_symbols || kinds_instance != instance) {
+            kinds_table = g_symbols;
+            kinds_instance = instance;
             kinds[1] = symbol_intern_cstr(g_symbols, "value");
             kinds[2] = symbol_intern_cstr(g_symbols, "raised");
             kinds[3] = symbol_intern_cstr(g_symbols, "incomplete");

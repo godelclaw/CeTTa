@@ -960,6 +960,9 @@ struct CettaPreparedPureProgram {
      * memo state so adding a source observer does not perturb their layout. */
     CettaPreparedPureSourceView source_view;
     bool has_native_calls;
+    /* HE: an arithmetic or comparison over an argument the program computes
+     * (prepared_pure_add_node). */
+    bool he_typed_operation_computes;
 
     Arena gc_survivor;
     bool gc_survivor_ready;
@@ -3273,6 +3276,34 @@ static bool prepared_pure_add_node(
     program->has_native_calls |= node.kind == PREPARED_PURE_INTRINSIC &&
         node.intrinsic_instruction ==
             CETTA_GSLT_PREPARED_PURE_INTRINSIC_LIBRARY_VALUE_DISPATCH;
+    /* HE checks a typed operation's written arguments before it evaluates
+     * any, and casts each value it evaluates at its formal; this program
+     * applies the operation to the values it computed.  A refusal declines
+     * the run, which is then evaluated again, unless a native call has
+     * started in it, after which the refusal is handed over those values:
+     * in HE a program does not hold both. */
+    if (eval_current_language_id &&
+        eval_current_language_id() == CETTA_LANGUAGE_HE &&
+        (node.kind == PREPARED_PURE_REGISTER ||
+         node.kind == PREPARED_PURE_INTRINSIC) &&
+        (node.head == g_builtin_syms.op_plus || node.head == g_builtin_syms.op_minus ||
+         node.head == g_builtin_syms.op_mul || node.head == g_builtin_syms.op_div ||
+         node.head == g_builtin_syms.op_mod || node.head == g_builtin_syms.op_lt ||
+         node.head == g_builtin_syms.op_gt || node.head == g_builtin_syms.op_le ||
+         node.head == g_builtin_syms.op_ge || node.head == g_builtin_syms.op_eq ||
+         node.head == g_builtin_syms.numeric_eq)) {
+        for (uint32_t i = 0u; i < child_count; i++) {
+            PreparedPureNodeKind kind = program->nodes[children[i]].kind;
+            program->he_typed_operation_computes |=
+                kind != PREPARED_PURE_LITERAL &&
+                kind != PREPARED_PURE_ENTRY_ARGUMENT &&
+                kind != PREPARED_PURE_SLOT;
+        }
+    }
+    if (program->has_native_calls && program->he_typed_operation_computes)
+        return prepared_pure_reject(program,
+            "an HE typed operation over a computed argument beside a native call",
+            NULL);
     return true;
 }
 
@@ -10405,6 +10436,14 @@ static bool prepared_pure_operands_share_type(
         program->space, arena, left, &left_types);
     uint32_t right_count = eval_get_atom_types_profiled_transient(
         program->space, arena, right, &right_types);
+    /* An operand with several types is read by one of them, the one the
+     * evaluator's typed call fixes: not a question of whether some pair
+     * meets, which is left to the evaluator. */
+    if (left_count > 1u || right_count > 1u) {
+        free(right_types);
+        free(left_types);
+        return false;
+    }
     bool compatible = left_count == 0u || right_count == 0u;
     for (uint32_t i = 0u; !compatible && i < left_count; i++) {
         for (uint32_t j = 0u; !compatible && j < right_count; j++) {

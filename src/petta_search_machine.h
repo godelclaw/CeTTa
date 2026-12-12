@@ -606,17 +606,19 @@ typedef struct {
         const Bindings *environment, OutcomeSet *outcomes,
         CettaCallOutcome *end);
     /* A typed call whose arguments `computed` marks the machine is about
-     * to evaluate, read before any of them runs: `call` is the call as
-     * written, its other arguments `ready` values.  False where the host
-     * types no such call.  Otherwise *defer leaves the call, as written,
-     * to the host's evaluation, or formals[i] is what argument i's value is
-     * cast at once it returns (he_cast_argument): a type, a variable
-     * holding another argument's value, whose type it is, or NULL for no
-     * cast.  Optional. */
+     * to evaluate, read before any of them runs: `written` holds the call's
+     * `length` elements as written, `ready` its other arguments' values.
+     * False where the host types no such call.  Otherwise *defer leaves the
+     * call, as written, to the host's evaluation, or formals[i] is what
+     * argument i's value is cast at once it returns (he_cast_argument): a
+     * type, a variable holding another argument's value, whose type it is,
+     * or NULL for no cast; and batches[i] whether that argument may give
+     * more than one answer, which the cast then reads as one batch.
+     * Optional. */
     bool (*he_argument_formals)(
-        void *context, Space *space, Arena *arena, Atom *call,
-        Atom *const *ready, const uint8_t *computed, Atom **formals,
-        bool *defer);
+        void *context, Space *space, Arena *arena, Atom *const *written,
+        CettaExprLen length, Atom *const *ready, const uint8_t *computed,
+        Atom **formals, uint8_t *batches, bool *defer);
     /* The cast of an argument's value at its formal: adds nothing where it
      * passes, otherwise the errors that answer the call.  With `peer`,
      * `formal` is the value whose type the formal is.  Required with

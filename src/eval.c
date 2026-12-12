@@ -32697,6 +32697,92 @@ static uint32_t he_type_eval_call_types(void *context, Arena *arena, Atom *call,
         : space_he_call_types(application->space, arena, call, signature, types);
 }
 
+/* Within a written argument's own typing (he_application_error_typings):
+ * how many such typings are open. */
+static _Thread_local uint32_t g_he_application_typing_depth;
+
+/* Rust HE main's checker of a written argument's own typing names, in a
+ * BadArgType of it, the formal as declared, a type variable unbound
+ * (types.rs check_arg_types); its interpreter's check of a call, and
+ * HE-fixed's, name it as the arguments before bound it. */
+static Atom *he_application_error_declared_formal(Arena *a, Atom *subject,
+                                                  Atom *type, Atom *error) {
+    if (!active_profile_uses_rust_he_compat_semantics() || !error ||
+        error->kind != ATOM_EXPR || error->expr.len != 3u ||
+        !atom_eq(error->expr.elems[1], subject))
+        return error;
+    Atom *reason = error->expr.elems[2];
+    if (reason->kind != ATOM_EXPR || reason->expr.len != 4u ||
+        !atom_is_symbol_named(reason->expr.elems[0], "BadArgType") ||
+        reason->expr.elems[1]->kind != ATOM_GROUNDED ||
+        reason->expr.elems[1]->ground.gkind != GV_INT)
+        return error;
+    int64_t index = reason->expr.elems[1]->ground.ival;
+    if (index < 1 || index > (int64_t)type->expr.len - 2)
+        return error;
+    Atom *declared = type->expr.elems[index];
+    if (declared->kind != ATOM_VAR || atom_eq(declared, reason->expr.elems[2]))
+        return error;
+    Atom *parts[4] = {reason->expr.elems[0], reason->expr.elems[1], declared,
+                      reason->expr.elems[3]};
+    Atom *named = atom_expr(a, parts, 4u);
+    return named ? atom_expr3(a, error->expr.elems[0], subject, named) : error;
+}
+
+/* The typings HE's checker gives `subject`, a written application of a head
+ * whose function types of its arity none applies (types.rs
+ * get_application_types): each check's errors, in their order, in
+ * *errors.  Where `as_types`, Rust HE main's reading of such a typing
+ * where it is an argument within another written application: its
+ * function type (AtomType::as_atom), which then meets the formal there.
+ * Zero where the subject is no such application. */
+static uint32_t he_application_error_typings(Space *s, Arena *a, Atom *subject,
+                                             bool as_types, Atom ***errors) {
+    *errors = NULL;
+    if (!subject || subject->kind != ATOM_EXPR || subject->expr.len < 2u ||
+        subject->expr.elems[0]->kind != ATOM_SYMBOL ||
+        g_he_application_typing_depth >= 64u)
+        return 0u;
+    CettaExprLen nargs = subject->expr.len - 1u;
+    Atom **types = NULL;
+    uint32_t count = eval_get_atom_types_profiled(s, a, subject->expr.elems[0],
+                                                  &types);
+    ApplicabilityErrors found;
+    applicability_errors_init(&found);
+    bool applicable = false;
+    uint32_t functions = 0u;
+    g_he_application_typing_depth++;
+    for (uint32_t i = 0u; i < count && !applicable; i++) {
+        if (!is_function_type(types[i]) ||
+            get_function_arg_count(types[i]) != nargs)
+            continue;
+        functions++;
+        Atom *fresh = cetta_instantiate_frame_syntax(a, types[i]);
+        ApplicabilityErrors errors;
+        applicability_errors_init(&errors);
+        applicable = check_function_applicable(subject, fresh,
+            atom_undefined_type(a), s, a, eval_get_default_fuel(), false,
+            &errors, NULL, NULL);
+        for (uint32_t j = 0u; !applicable && j < errors.len; j++)
+            applicability_errors_push(&found, as_types ? fresh
+                : he_application_error_declared_formal(a, subject, fresh,
+                                                       errors.items[j]));
+        applicability_errors_free(&errors);
+    }
+    g_he_application_typing_depth--;
+    free(types);
+    uint32_t total = applicable || !functions ? 0u : found.len;
+    if (total) {
+        *errors = arena_alloc(a, sizeof(Atom *) * total);
+        if (*errors)
+            memcpy(*errors, found.items, sizeof(Atom *) * total);
+        else
+            total = 0u;
+    }
+    applicability_errors_free(&found);
+    return total;
+}
+
 static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) {
     HeTypeEvalApplication *application = context;
     /* Applicability is a source preflight, not evaluation. Under AI a
@@ -32707,9 +32793,37 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
         *types = NULL;
         return 0u;
     }
-    if (!application->dtt)
-        return prime_runtime_classify(application->space, application->arena,
-                                      subject, types);
+    if (!application->dtt) {
+        uint32_t count = prime_runtime_classify(application->space,
+            application->arena, subject, types);
+        application->only_errors = NULL;
+        application->only_errors_count = 0u;
+        if (count || eval_current_language_id() != CETTA_LANGUAGE_HE)
+            return count;
+        /* A written argument none of whose typings is valid: its errors are
+         * the call's (interpreter.rs check_if_function_type_is_applicable,
+         * into_atom_or_error).  Rust HE main reads one within another
+         * written argument by its function type instead. */
+        bool main = active_profile_uses_rust_he_compat_semantics();
+        if (main && g_he_application_typing_depth) {
+            free(*types);
+            *types = NULL;
+            Atom **read = NULL;
+            uint32_t found = he_application_error_typings(application->space,
+                application->arena, subject, true, &read);
+            if (found) {
+                *types = cetta_malloc(sizeof(Atom *) * found);
+                if (!*types)
+                    return 0u;
+                memcpy(*types, read, sizeof(Atom *) * found);
+            }
+            return found;
+        }
+        application->only_errors_count = he_application_error_typings(
+            application->space, application->arena, subject, false,
+            &application->only_errors);
+        return 0u;
+    }
     space_he_dtt_unfinished_reset();
     uint32_t count = prime_runtime_classify(application->space, application->arena,
                                             subject, types);
@@ -33115,7 +33229,8 @@ static bool check_function_applicable(
         .accepted = accepted ? he_type_eval_accepted : NULL,
         .receive = dtt ? he_type_eval_receive : NULL,
         .unfinished = dtt ? he_type_eval_unfinished : NULL,
-        .argument_errors = dtt ? he_type_eval_argument_errors : NULL,
+        .argument_errors = language == CETTA_LANGUAGE_HE
+            ? he_type_eval_argument_errors : NULL,
         .unfinished_first = dtt ? &unfinished_first : NULL,
         .first_applicable = language == CETTA_LANGUAGE_HE,
         .depth_first_errors = language == CETTA_LANGUAGE_HE,
@@ -43676,6 +43791,18 @@ failed:
     return NULL;
 }
 
+/* he: the type the answers of the match being run are evaluated at, the
+ * type the match itself is evaluated at (HE-fixed #1154); none in Rust HE
+ * main, which he-compat keeps.  An answer's own evaluation sees none, so a
+ * match within it reads its own. */
+static _Thread_local Atom *g_he_match_answer_type;
+
+static Atom *he_match_answer_type_take(void) {
+    Atom *type = g_he_match_answer_type;
+    g_he_match_answer_type = NULL;
+    return type;
+}
+
 static void match_result_eval_for_caller(
     Space *space, Arena *arena, Atom *body, int fuel,
     const Bindings *matched, bool preserve_bindings, OutcomeSet *outcomes) {
@@ -43699,8 +43826,10 @@ static void match_result_eval_for_caller(
     const Bindings *continuation_env = preserve_bindings ||
         eval_current_language_id() == CETTA_LANGUAGE_PRIME ||
         eval_current_language_id() == CETTA_LANGUAGE_HE ? &returned : &empty;
-    eval_for_caller(space, arena, NULL, result, fuel,
+    Atom *type = he_match_answer_type_take();
+    eval_for_caller(space, arena, type, result, fuel,
                     continuation_env, preserve_bindings, outcomes);
+    g_he_match_answer_type = type;
     bindings_free(&returned);
 }
 
@@ -47059,12 +47188,14 @@ handle_match_kernel(Space *s, Arena *a, Atom *atom, Atom *type, int fuel,
                 if (stream_result != SPACE_MATCH_PULL_VISIT_DECLINED) {
                     Bindings no_row;
                     bindings_init(&no_row);
+                    Atom *answer_type = he_match_answer_type_take();
                     for (CettaCount ci = 0u; ci < collected.len; ci++)
                         eval_for_caller(
-                            s, a, NULL, collected.items[ci].atom, fuel,
+                            s, a, answer_type, collected.items[ci].atom, fuel,
                             preserve_bindings ? &collected.items[ci].env
                                               : &no_row,
                             preserve_bindings, os);
+                    g_he_match_answer_type = answer_type;
                     outcome_set_free(&collected);
                     if (stream_result == SPACE_MATCH_PULL_VISIT_TERMINATED) {
                 ai_publish_error(a,
@@ -52655,6 +52786,29 @@ int match_space_custom(Atom *space_atom, Atom *other, Arena *a) {
     if (!space)
         return -1;
     return match_space_holds_match(space, other, a);
+}
+
+/* The type an HE form evaluates the branch it selects at, for each of
+ * several answers of its source as for one: the type the form is evaluated
+ * at, which he_body_leaves_demand has already made %Undefined% where Rust
+ * HE main evaluates the branch with none.  Other languages give none. */
+static Atom *he_branch_type(CettaLanguageId language, Atom *expected) {
+    return language == CETTA_LANGUAGE_HE ? expected : NULL;
+}
+
+/* Whether what `form` hands back runs with no expected type: in Rust HE
+ * main, which he-compat keeps, the forms whose range is %Undefined% (let,
+ * let*, case, switch, match, unify, superpose) evaluate it with none.
+ * HE-fixed #1154 evaluates it at the type the form is expected at, as every
+ * profile does if's branches (he_canonical_undefined_range_demand). */
+static bool he_body_leaves_demand(Atom *form) {
+    if (!active_profile_uses_rust_he_compat_semantics() || eval_he_dtt_active())
+        return false;
+    SymbolId head = atom_head_symbol_id(form);
+    return head == g_builtin_syms.let || head == g_builtin_syms.let_star ||
+        head == g_builtin_syms.case_text || head == g_builtin_syms.switch_text ||
+        head == g_builtin_syms.match || head == g_builtin_syms.unify ||
+        head == g_builtin_syms.superpose;
 }
 
 /* The type a call's result is checked against: its codomain, but none for
@@ -78132,8 +78286,9 @@ static bool he_dispatch_apply_ready(Space *space, Arena *arena,
     const CettaInvocation *invocation, Atom *signature, int fuel,
     const Bindings *environment, OutcomeSet *outcomes, CettaCallOutcome *end);
 static bool he_machine_argument_formals(void *context, Space *space,
-    Arena *arena, Atom *call, Atom *const *ready, const uint8_t *computed,
-    Atom **formals, bool *defer);
+    Arena *arena, Atom *const *written, CettaExprLen length,
+    Atom *const *ready, const uint8_t *computed, Atom **formals,
+    uint8_t *batches, bool *defer);
 static bool he_machine_cast_argument(void *context, Space *space, Arena *arena,
     Atom *value, Atom *formal, bool peer, OutcomeSet *errors);
 static bool he_typed_intrinsic(SymbolId head);
@@ -100615,18 +100770,38 @@ static bool he_dispatch_host_read_outcomes(Space *s, Arena *a, Atom *invocation,
     return handled;
 }
 
+/* The type car-atom's answer is evaluated at: its range %Undefined% leaves it
+ * to the type the call is evaluated at (HE-fixed #1154); Rust HE main, which
+ * he-compat keeps, evaluates it with none.  cdr-atom's range Expression is
+ * read as none in every profile. */
+static Atom *he_car_atom_demand(Atom *expected) {
+    if (!expected || atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(expected, g_builtin_syms.atom) ||
+        (active_profile_uses_rust_he_compat_semantics() && !eval_he_dtt_active()))
+        return NULL;
+    return expected;
+}
+
 /* The answer of an operation HE's library defines by an equation whose
  * result type is %Undefined%: HE evaluates it where it is answered, so a
  * value that could evaluate further is evaluated; in other languages, and
  * for a value HE would not evaluate further, it is the answer as it is. */
 /* car-atom and cdr-atom declare %Undefined% and Expression, so HE evaluates
  * their answer once more (Expression is read as %Undefined% there; only an
- * Atom range keeps an answer as data).  An inert answer evaluates to itself:
- * a constructor normal form is answered with the marks that evaluation sets,
- * and any other inert value is evaluated, which sets them. */
+ * Atom range keeps an answer as data), at `demand` where one applies
+ * (he_car_atom_demand).  An inert answer evaluates to itself: a constructor
+ * normal form is answered with the marks that evaluation sets, and any other
+ * inert value is evaluated, which sets them. */
 static void he_library_answer(Space *s, Arena *a,
                               CettaSequenceProjectionCall call,
-                              Atom *value, int fuel, OutcomeSet *os) {
+                              Atom *value, Atom *demand, int fuel,
+                              OutcomeSet *os) {
+    if (call.policy == CETTA_SEQUENCE_HE_LIBRARY_VALUE && value && demand) {
+        Bindings empty;
+        bindings_init(&empty);
+        eval_for_caller(s, a, demand, value, fuel, &empty, true, os);
+        return;
+    }
     if (call.policy == CETTA_SEQUENCE_HE_LIBRARY_VALUE && value &&
         !he_stream_value_inert(s, value)) {
         metta_eval_bind(s, a, value, fuel, os);
@@ -103590,7 +103765,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_case_dispatch(
                                 CASE_TAIL(body);
                             return METTA_DISPATCH_HANDLED;
                         }
-                        eval_for_current_caller(s, a, NULL, body, fuel, env,
+                        eval_for_current_caller(s, a,
+                            he_branch_type(language_id, *expected), body, fuel, env,
                             CURRENT_ENV, preserve_bindings, os);
                     }
                     bindings_builder_free(&matched);
@@ -103674,7 +103850,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_case_dispatch(
                             const Bindings *bb = bindings_builder_bindings(&b);
                             Atom *result =
                                 bindings_apply_if_vars(bb, a, branch->expr.elems[1]);
-                            eval_for_current_caller(s, a, NULL, result, fuel, bb,
+                            eval_for_current_caller(s, a,
+                                he_branch_type(language_id, *expected), result, fuel, bb,
                                                     CURRENT_ENV,
                                                     preserve_bindings, os);
                             bindings_builder_free(&b);
@@ -103794,7 +103971,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_case_dispatch(
                                 const Bindings *bb = bindings_builder_bindings(&b);
                                 Atom *result =
                                     bindings_apply_if_vars(bb, a, branch->expr.elems[1]);
-                                eval_for_current_caller(s, a, NULL, result, fuel, bb,
+                                eval_for_current_caller(s, a,
+                                    he_branch_type(language_id, *expected), result, fuel, bb,
                                                         CURRENT_ENV,
                                                         preserve_bindings, os);
                                 bindings_builder_free(&b);
@@ -104371,7 +104549,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_sequence_dispatch(
         if (atom_sequence_view(e, &e_elems, &e_len) && e_len > 0) {
             Atom *hd = held ? atom_prime_held_wrap(a, e_elems[0]) : e_elems[0];
             if (language_id == CETTA_LANGUAGE_HE) {
-                he_library_answer(s, a, projection, hd, fuel, os);
+                he_library_answer(s, a, projection, hd,
+                                  he_car_atom_demand(*expected), fuel, os);
             } else {
                 CettaCount first = os->len;
                 outcome_set_add(os, hd, empty);
@@ -104403,7 +104582,7 @@ static __attribute__((noinline)) MettaDispatchResult metta_sequence_dispatch(
                 tl = atom_he_evaluated_copy(a, tl);
             Atom *ans = held ? atom_prime_held_wrap(a, tl) : tl;
             if (language_id == CETTA_LANGUAGE_HE) {
-                he_library_answer(s, a, projection, ans, fuel, os);
+                he_library_answer(s, a, projection, ans, NULL, fuel, os);
             } else {
                 CettaCount first = os->len;
                 outcome_set_add(os, ans, empty);
@@ -105943,7 +106122,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_let_dispatch(
                     bindings_builder_free(&b);
                     continue;
                 }
-                eval_for_current_caller(s, a, NULL,
+                eval_for_current_caller(s, a,
+                    he_branch_type(language_id, *expected),
                                         subst, fuel, empty,
                                         branch_outer, preserve_bindings, os);
                 branch_outer_env_finish(&branch_outer_owned, branch_outer);
@@ -105994,7 +106174,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_let_dispatch(
                         bindings_builder_free(&b);
                         continue;
                     }
-                    eval_for_current_caller(s, a, NULL,
+                    eval_for_current_caller(s, a,
+                        he_branch_type(language_id, *expected),
                                             subst, fuel, empty,
                                             branch_outer, preserve_bindings, os);
                     branch_outer_env_finish(&branch_outer_owned, branch_outer);
@@ -107424,6 +107605,13 @@ tail_call: ;
         return;
     }
 
+    /* A form whose range is %Undefined% meets any type, and in Rust HE main,
+     * which he-compat keeps, what it hands back runs with no type
+     * (he_body_leaves_demand). */
+    if (language_id == CETTA_LANGUAGE_HE && etype &&
+        !atom_is_symbol_id(etype, g_builtin_syms.undefined_type) &&
+        he_body_leaves_demand(atom))
+        etype = atom_undefined_type(a);
     if (language_id == CETTA_LANGUAGE_HE && atom_is_he_evaluated(atom)) {
         OutcomeSet answered;
         outcome_set_init(&answered);
@@ -109745,7 +109933,8 @@ petta_lowered_to_shared_form:
             sequence ? e_len : 0u);
         if (view.result == CETTA_SEQUENCE_PROJECT_ELEMENT)
             he_library_answer(s, a, call,
-                cetta_sequence_projection_materialize(a, &view), fuel, os);
+                cetta_sequence_projection_materialize(a, &view),
+                he_car_atom_demand(etype), fuel, os);
         else
             ai_publish_error(a, os,
                 atom_error(a, atom,
@@ -109766,7 +109955,7 @@ petta_lowered_to_shared_form:
             sequence ? e_len : 0u);
         if (view.result == CETTA_SEQUENCE_PROJECT_SUFFIX)
             he_library_answer(s, a, call,
-                cetta_sequence_projection_materialize(a, &view), fuel, os);
+                cetta_sequence_projection_materialize(a, &view), NULL, fuel, os);
         else
             ai_publish_error(a, os,
                 atom_error(a, atom,
@@ -109811,7 +110000,16 @@ petta_lowered_to_shared_form:
         atom = bindings_apply_if_vars(CURRENT_ENV, a, atom);
     OutcomeSet match_results;
     outcome_set_init(&match_results);
-    if (handle_match(s, a, atom, etype, fuel, preserve_bindings, &match_results)) {
+    Atom *outer_match_type = g_he_match_answer_type;
+    g_he_match_answer_type = language_id == CETTA_LANGUAGE_HE && etype &&
+        !atom_is_symbol_id(etype, g_builtin_syms.undefined_type) &&
+        !atom_is_symbol_id(etype, g_builtin_syms.atom) &&
+        (!active_profile_uses_rust_he_compat_semantics() || eval_he_dtt_active())
+        ? etype : NULL;
+    bool matched = handle_match(s, a, atom, etype, fuel, preserve_bindings,
+                                &match_results);
+    g_he_match_answer_type = outer_match_type;
+    if (matched) {
         outcome_set_append_prefixed(a, os, &match_results,
                                     match_reads_environment
                                         ? CURRENT_ENV : NULL,

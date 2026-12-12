@@ -58,6 +58,9 @@ typedef struct {
     /* Whether some equation body lacks the shape under which the compiled
      * machine, raising HE's errors, keeps HE's order (he_body_raise_shaped). */
     bool raise_unshaped;
+    /* Whether some equation body applies a typed operation to an argument it
+     * evaluates (he_typed_operation_computes). */
+    bool typed_operations_compute;
     /* Whether a typed call runs at the host's dispatch boundary
      * (he_dispatch_host_mode). */
     bool typed_dispatch;
@@ -132,6 +135,8 @@ typedef struct {
     bool collected_fresh;
     /* Some body lacks the shape he_body_raise_shaped describes. */
     bool raise_unshaped;
+    /* Some body applies a typed operation to an argument it evaluates. */
+    bool typed_operations_compute;
     /* A typed call in the closure runs at the dispatch boundary. */
     bool typed_dispatch;
     HeRawFlowFlags raw_flow;
@@ -177,6 +182,7 @@ static void he_closure_decision_record(Space *space, SymbolId head,
         .match_bindings_escape = admitted && admission->match_bindings_escape,
         .collected_fresh = admitted && admission->collected_fresh,
         .raise_unshaped = admitted && admission->raise_unshaped,
+        .typed_operations_compute = admitted && admission->typed_operations_compute,
         .typed_dispatch = admitted && admission->typed_dispatch,
         .raw_flow = admitted ? admission->raw_flow : (HeRawFlowFlags){0},
         .token = space_program_token(space), .authority = authority};
@@ -1035,6 +1041,33 @@ static bool he_body_raise_shaped(Space *space, const Atom *body) {
         he_raise_forms_admitted(body, 0u);
 }
 
+/* Whether `term` applies arithmetic, an order or an equality to an argument
+ * that is itself evaluated (an expression).  HE checks the operation's
+ * written arguments before it evaluates any and casts each value at its
+ * formal (he_machine_argument_formals); the compiled machine evaluates the
+ * arguments and applies the operation to their values, which agrees with HE
+ * on every answer but a refusal.  Where errors withdraw the run, a refusal
+ * hands the run back whole; where they raise, the refusal would raise the
+ * operation's own error, so such a closure stays with the shared machine. */
+static bool he_typed_operation_computes(const Atom *term, uint32_t depth) {
+    if (!term || term->kind != ATOM_EXPR || term->expr.len == 0u)
+        return false;
+    if (depth >= 256u)
+        return true;
+    SymbolId id = atom_head_symbol_id(term);
+    if (id == g_builtin_syms.quote)
+        return false;
+    if (term->expr.len == 3u && he_typed_intrinsic(id))
+        for (CettaExprIndex index = 1u; index < 3u; index++)
+            if (term->expr.elems[index]->kind == ATOM_EXPR &&
+                term->expr.elems[index]->expr.len)
+                return true;
+    for (CettaExprIndex index = 0u; index < term->expr.len; index++)
+        if (he_typed_operation_computes(term->expr.elems[index], depth + 1u))
+            return true;
+    return false;
+}
+
 /* HE's library collection functions: `unique` collects its argument and
  * keeps each value's first occurrence, and `union`, `intersection` and
  * `subtraction` collect both arguments and combine them.  Each takes its
@@ -1835,6 +1868,8 @@ static bool he_execution_source_admitted(HeExecutionAdmission *admission,
                     decided->match_bindings_escape;
                 admission->collected_fresh |= decided->collected_fresh;
                 admission->raise_unshaped |= decided->raise_unshaped;
+                admission->typed_operations_compute |=
+                    decided->typed_operations_compute;
                 admission->typed_dispatch |= decided->typed_dispatch;
                 he_raw_flow_merge(&admission->raw_flow, &decided->raw_flow);
             }
@@ -1881,6 +1916,9 @@ static bool he_execution_source_admitted(HeExecutionAdmission *admission,
                         !he_body_raise_shaped(admission->space,
                                               occurrence.rhs))
                         admission->raise_unshaped = true;
+                    if (!admission->typed_operations_compute &&
+                        he_typed_operation_computes(occurrence.rhs, 0u))
+                        admission->typed_operations_compute = true;
                     he_raw_flow_body(admission->space, occurrence.rhs, true,
                                      &admission->raw_flow);
                 }
@@ -2557,11 +2595,11 @@ static HeExpectedCast he_cast_join(HeExpectedCast left, HeExpectedCast right) {
     return left == right ? left : HE_CAST_DECLINE;
 }
 
-/* The range of the one function type of `arity` parameters that the
- * operator `op` has, as the evaluator types it (a native's included): 1
- * with *range set, 0 where it has no type, -1 otherwise. */
-static int he_cast_head_range(HeCastAnalysis *analysis, Atom *op,
-                              CettaExprLen arity, Atom **range) {
+/* The one function type of `arity` parameters that the operator `op` has,
+ * as the evaluator types it (a native's included): 1 with *arrow set, 0
+ * where it has no type, -1 otherwise. */
+static int he_cast_head_arrow(HeCastAnalysis *analysis, Atom *op,
+                              CettaExprLen arity, Atom **arrow) {
     Atom **types = NULL;
     uint32_t count = eval_get_atom_types_profiled(
         analysis->space, analysis->arena, op, &types);
@@ -2580,7 +2618,7 @@ static int he_cast_head_range(HeCastAnalysis *analysis, Atom *op,
             type->expr.len == (CettaExprLen)(arity + 2u) &&
             atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow)) {
             if (found) { found = -1; break; }
-            *range = type->expr.elems[type->expr.len - 1u];
+            *arrow = type;
             found = 1;
         }
     }
@@ -2588,11 +2626,126 @@ static int he_cast_head_range(HeCastAnalysis *analysis, Atom *op,
     return found != 0 ? found : (declared ? -1 : 0);
 }
 
+/* The range of that function type (he_cast_head_arrow). */
+static int he_cast_head_range(HeCastAnalysis *analysis, Atom *op,
+                              CettaExprLen arity, Atom **range) {
+    Atom *arrow = NULL;
+    int found = he_cast_head_arrow(analysis, op, arity, &arrow);
+    if (found > 0)
+        *range = arrow->expr.elems[arrow->expr.len - 1u];
+    return found;
+}
+
 static HeExpectedCast he_cast_head(HeCastAnalysis *analysis, SymbolId head,
                                    CettaExprLen arity, uint32_t depth);
 
-static HeExpectedCast he_cast_body(HeCastAnalysis *analysis, const Atom *body,
-                                   uint32_t depth) {
+/* What the typing of a head's calls reads of the program: whether a type is
+ * declared for it, whether it has equations, and whether no row declares an
+ * expression it heads whole.  Kept per program revision and execution
+ * authority (he_execution_authority_generation). */
+typedef struct {
+    SpaceProgramToken program;
+    uint64_t authority;
+    SymbolId head;
+    bool declares_type;
+    bool has_equations;
+    bool no_expression_rows;
+} HeHeadFacts;
+
+static _Thread_local HeHeadFacts g_he_head_facts[64];
+
+static HeHeadFacts he_head_facts(Space *space, SymbolId head) {
+    uint64_t authority = he_execution_authority_generation();
+    HeHeadFacts *slot = &g_he_head_facts[((size_t)head * 2654435761u) & 63u];
+    if (authority && slot->authority == authority && slot->head == head &&
+        slot->program.space == space &&
+        space_program_token_is_current(slot->program))
+        return *slot;
+    HeHeadFacts facts = {.program = space_program_token(space),
+        .authority = authority, .head = head,
+        .declares_type = space_head_declares_type(space, head),
+        .has_equations = eval_space_has_equations(space, head),
+        .no_expression_rows = space_type_rows_type_no_expression_of(space, head)};
+    *slot = facts;
+    return facts;
+}
+
+/* Where a form hands its selected branch back to be evaluated at the type
+ * its caller expects (if, case, switch, superpose, match, unify, let, let*),
+ * the branch is read where it is evaluated at E, whether the form is where
+ * E is expected (`direct`) or is an untyped head's body evaluated there; in
+ * Rust HE main, which he-compat keeps, only if's branches are. */
+static HeExpectedCast he_cast_reading(HeCastAnalysis *analysis,
+                                      const Atom *term, uint32_t depth,
+                                      bool direct);
+static HeExpectedCast he_expected_cast_at(Space *space, Atom *call,
+                                          Atom *expected, bool open_expected);
+
+static HeExpectedCast he_cast_alternatives(HeCastAnalysis *analysis,
+    const Atom *alternatives, bool branches, uint32_t depth) {
+    if (!alternatives || alternatives->kind != ATOM_EXPR)
+        return HE_CAST_DECLINE;
+    HeExpectedCast result = HE_CAST_NEUTRAL;
+    for (CettaExprIndex i = 0u; result != HE_CAST_DECLINE &&
+            i < alternatives->expr.len; i++) {
+        const Atom *alternative = alternatives->expr.elems[i];
+        if (branches) {
+            if (alternative->kind != ATOM_EXPR || alternative->expr.len != 2u)
+                return HE_CAST_DECLINE;
+            alternative = alternative->expr.elems[1];
+        }
+        result = he_cast_join(result,
+            he_cast_reading(analysis, alternative, depth + 1u, true));
+    }
+    return result;
+}
+
+static bool he_cast_var_occurs(const Atom *atom, VarId id, uint32_t depth) {
+    if (!atom || depth >= 64u)
+        return depth >= 64u;
+    if (atom->kind == ATOM_VAR)
+        return var_id_eq(atom->var_id, id);
+    if (atom->kind != ATOM_EXPR)
+        return false;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++)
+        if (he_cast_var_occurs(atom->expr.elems[i], id, depth + 1u))
+            return true;
+    return false;
+}
+
+/* Whether `branch` holds a variable that `pattern` binds. */
+static bool he_cast_binds_into(const Atom *pattern, const Atom *branch,
+                               uint32_t depth) {
+    if (!branch || depth >= 64u)
+        return depth >= 64u;
+    if (branch->kind == ATOM_VAR)
+        return he_cast_var_occurs(pattern, branch->var_id, 0u);
+    if (branch->kind != ATOM_EXPR)
+        return false;
+    for (CettaExprIndex i = 0u; i < branch->expr.len; i++)
+        if (he_cast_binds_into(pattern, branch->expr.elems[i], depth + 1u))
+            return true;
+    return false;
+}
+
+static bool he_cast_let_star(SymbolId head) {
+    static _Thread_local SymbolTable *table = NULL;
+    static _Thread_local uint64_t table_instance_id = 0u;
+    static _Thread_local SymbolId id = SYMBOL_ID_NONE;
+    if (!g_symbols)
+        return false;
+    uint64_t instance = symbol_table_instance_id(g_symbols);
+    if (table != g_symbols || table_instance_id != instance) {
+        table = g_symbols;
+        table_instance_id = instance;
+        id = symbol_intern_cstr(g_symbols, "let*");
+    }
+    return head != SYMBOL_ID_NONE && head == id;
+}
+
+static HeExpectedCast he_cast_reading(HeCastAnalysis *analysis,
+                                      const Atom *body, uint32_t depth,
+                                      bool direct) {
     if (!body || depth >= 64u || ++analysis->steps > 4096u)
         return HE_CAST_DECLINE;
     if (body->kind != ATOM_EXPR || body->expr.len == 0u) {
@@ -2609,10 +2762,52 @@ static HeExpectedCast he_cast_body(HeCastAnalysis *analysis, const Atom *body,
     if (head == SYMBOL_ID_NONE)
         return HE_CAST_DECLINE;
     CettaExprLen arity = body->expr.len - 1u;
+    Atom *const *parts = body->expr.elems;
     if (head == g_builtin_syms.if_text && arity == 3u)
         return he_cast_join(
-            he_cast_body(analysis, body->expr.elems[2], depth + 1u),
-            he_cast_body(analysis, body->expr.elems[3], depth + 1u));
+            he_cast_reading(analysis, parts[2], depth + 1u, true),
+            he_cast_reading(analysis, parts[3], depth + 1u, true));
+    bool hands_back =
+        ((head == g_builtin_syms.case_text || head == g_builtin_syms.switch_text) &&
+         arity == 2u) ||
+        (head == g_builtin_syms.superpose && arity == 1u) ||
+        (head == g_builtin_syms.match && arity == 3u) ||
+        (head == g_builtin_syms.unify && arity == 4u) ||
+        (head == g_builtin_syms.let && arity == 3u) ||
+        (arity == 2u && he_cast_let_star(head));
+    if (hands_back) {
+        if (!analysis->undefined_checked)
+            return HE_CAST_NONE;
+        if (head == g_builtin_syms.case_text || head == g_builtin_syms.switch_text)
+            return he_cast_alternatives(analysis, parts[2], true, depth);
+        if (head == g_builtin_syms.superpose)
+            return he_cast_alternatives(analysis, parts[1], false, depth);
+        /* A variable its pattern binds holds an atom as matched, which HE
+         * evaluates where the branch is, at E: a typed call there meets E
+         * by its own check, not by a cast of what it reduces to. */
+        if (analysis->expected &&
+            (head == g_builtin_syms.match || head == g_builtin_syms.unify) &&
+            he_cast_binds_into(parts[2], parts[3], 0u))
+            return HE_CAST_DECLINE;
+        if (head == g_builtin_syms.unify)
+            return he_cast_join(
+                he_cast_reading(analysis, parts[3], depth + 1u, true),
+                he_cast_reading(analysis, parts[4], depth + 1u, true));
+        return he_cast_reading(analysis, parts[arity], depth + 1u, true);
+    }
+    /* A program's function no type declares (the indexed check first: the
+     * type query below is the expensive one). */
+    HeHeadFacts facts = he_head_facts(analysis->space, head);
+    bool untyped_function = !is_grounded_op(head) && !symbol_id_is_builtin(head) &&
+        !facts.declares_type && facts.has_equations;
+    /* Its call is read through its equations at E: the outermost reading
+     * by the memo kept per head and E, one within a reading under that
+     * reading's assumptions, which a recursive call meets. */
+    if (untyped_function)
+        return direct && depth == 0u
+            ? he_expected_cast_at(analysis->space, (Atom *)body,
+                                  analysis->expected, analysis->open_expected)
+            : he_cast_head(analysis, head, arity, depth + 1u);
     Atom *range = NULL;
     int declared = he_cast_head_range(analysis, body->expr.elems[0], arity,
                                       &range);
@@ -2640,9 +2835,19 @@ static HeExpectedCast he_cast_body(HeCastAnalysis *analysis, const Atom *body,
             ? HE_CAST_NEUTRAL : HE_CAST_DECLINE;
     }
     if (eval_space_has_equations(analysis->space, head))
-        return he_cast_head(analysis, head, arity, depth + 1u);
-    /* An undeclared constructor: a value HE checks at E. */
+        return direct
+            ? he_expected_cast_at(analysis->space, (Atom *)body,
+                                  analysis->expected, analysis->open_expected)
+            : he_cast_head(analysis, head, arity, depth + 1u);
+    /* An undeclared constructor: HE evaluates its fields and returns it
+     * uncast (interpret_tuple); the machine's cast passes it as well. */
     return HE_CAST_AT_EXPECTED;
+}
+
+/* An untyped head's body, read at E. */
+static HeExpectedCast he_cast_body(HeCastAnalysis *analysis, const Atom *body,
+                                   uint32_t depth) {
+    return he_cast_reading(analysis, body, depth, false);
 }
 
 /* An untyped head's results at E: the join over its equations' bodies, a
@@ -2765,56 +2970,10 @@ static HeExpectedCast he_expected_cast(Space *space, Atom *call,
 
 /* How the answers of `operand`, an argument the machine evaluates for an
  * operation that expects it at E, meet E, as the canonical evaluator
- * evaluates an argument there: an untyped head's results again at E
- * (he_expected_cast_at); `if`'s branches at E; in HE-fixed, let's body,
- * match's template, case's and switch's branch bodies and superpose's
- * alternatives at E as well (#1154, he_canonical_undefined_range_demand),
- * which Rust HE main, kept by he-compat, evaluates with no type; any other
- * expression as he_cast_body reads it. */
+ * evaluates an argument there (he_cast_reading at E). */
 static HeExpectedCast he_operand_reading(HeCastAnalysis *analysis,
                                          const Atom *operand, uint32_t depth) {
-    if (!operand || depth >= 64u || ++analysis->steps > 4096u)
-        return HE_CAST_DECLINE;
-    if (operand->kind != ATOM_EXPR || operand->expr.len == 0u)
-        return he_cast_body(analysis, operand, depth);
-    SymbolId head = atom_head_symbol_id(operand);
-    CettaExprLen arity = operand->expr.len - 1u;
-    Atom *const *parts = operand->expr.elems;
-    if (head == g_builtin_syms.if_text && arity == 3u)
-        return he_cast_join(he_operand_reading(analysis, parts[2], depth + 1u),
-                            he_operand_reading(analysis, parts[3], depth + 1u));
-    bool body_at_expected = analysis->undefined_checked;
-    if ((head == g_builtin_syms.let || head == g_builtin_syms.match) &&
-        arity == 3u)
-        return body_at_expected
-            ? he_operand_reading(analysis, parts[3], depth + 1u) : HE_CAST_NONE;
-    if ((head == g_builtin_syms.case_text || head == g_builtin_syms.switch_text ||
-         head == g_builtin_syms.superpose) &&
-        arity == (head == g_builtin_syms.superpose ? 1u : 2u)) {
-        if (!body_at_expected)
-            return HE_CAST_NONE;
-        const Atom *alternatives = parts[arity];
-        if (alternatives->kind != ATOM_EXPR)
-            return HE_CAST_DECLINE;
-        HeExpectedCast result = HE_CAST_NEUTRAL;
-        for (CettaExprIndex i = 0u; result != HE_CAST_DECLINE &&
-                i < alternatives->expr.len; i++) {
-            const Atom *alternative = alternatives->expr.elems[i];
-            if (head != g_builtin_syms.superpose) {
-                if (alternative->kind != ATOM_EXPR || alternative->expr.len != 2u)
-                    return HE_CAST_DECLINE;
-                alternative = alternative->expr.elems[1];
-            }
-            result = he_cast_join(result,
-                he_operand_reading(analysis, alternative, depth + 1u));
-        }
-        return result;
-    }
-    if (head != SYMBOL_ID_NONE && eval_space_has_equations(analysis->space, head) &&
-        !space_head_declares_type(analysis->space, head))
-        return he_expected_cast_at(analysis->space, (Atom *)operand,
-                                   analysis->expected, analysis->open_expected);
-    return he_cast_body(analysis, operand, depth);
+    return he_cast_reading(analysis, operand, depth, true);
 }
 
 static HeExpectedCast he_operand_reading_at(Space *space, Arena *arena,
@@ -2880,10 +3039,16 @@ static bool he_value_static_type(Space *space, Arena *arena, Atom *value,
         *type = he_literal_type_atom(arena, ids->boolean);
         return *type != NULL;
     } else {
+        /* A symbol's types are its declarations; an expression's are also
+         * the rows declaring it whole, (: (foo 1) T). */
         SymbolId head = value->kind == ATOM_SYMBOL
             ? atom_symbol_current_id(value) : atom_head_symbol_id(value);
-        if (head != SYMBOL_ID_NONE && !space_head_declares_type(space, head))
-            return true;
+        if (head != SYMBOL_ID_NONE) {
+            HeHeadFacts facts = he_head_facts(space, head);
+            if (!facts.declares_type &&
+                (value->kind == ATOM_SYMBOL || facts.no_expression_rows))
+                return true;
+        }
     }
     Atom **types = NULL;
     uint32_t count = eval_get_atom_types_profiled(space, arena, value, &types);
@@ -2895,28 +3060,134 @@ static bool he_value_static_type(Space *space, Arena *arena, Atom *value,
     return one || count == 0u;
 }
 
+/* Whether HE's evaluation returns `value` as it is, without a cast at the
+ * type expected of it: an expression whose head no type declares, which HE
+ * evaluates as a tuple (interpret_tuple), whatever rows declare it whole. */
+static bool he_value_is_tuple(Space *space, const Atom *value) {
+    if (!value || value->kind != ATOM_EXPR)
+        return false;
+    SymbolId head = atom_head_symbol_id(value);
+    return head == SYMBOL_ID_NONE || !he_head_facts(space, head).declares_type;
+}
+
+/* The type HE's cast of `value` at a type variable binds it to: its first
+ * type (type_cast_outcomes returns on the first that matches); NULL for a
+ * variable, a tuple, or %Undefined%, which bind nothing. */
+static void he_value_cast_type(Space *space, Arena *arena, Atom *value,
+                               Atom **type) {
+    *type = NULL;
+    if (!value || value->kind == ATOM_VAR || he_value_is_tuple(space, value))
+        return;
+    if (value->kind == ATOM_SYMBOL && !is_true_atom(value) &&
+        !is_false_atom(value) &&
+        !he_head_facts(space, atom_symbol_current_id(value)).declares_type)
+        return;
+    if (he_value_static_type(space, arena, value, type) && *type)
+        return;
+    Atom **types = NULL;
+    uint32_t count = eval_get_atom_types_profiled(space, arena, value, &types);
+    if (count && types[0] && types[0]->kind != ATOM_VAR &&
+        !atom_is_symbol_id(types[0], g_builtin_syms.undefined_type))
+        *type = types[0];
+    free(types);
+}
+
+static bool he_operand_static_type_at(Space *space, Arena *arena,
+                                      Atom *operand, Atom **type,
+                                      uint32_t depth);
+
+/* Whether the written arguments of `operand`, an application of a head
+ * typed by `arrow`, pass HE's check of them as far as their kinds and their
+ * own applications settle it.  HE types a call's written arguments before
+ * any of them runs, and the type of a written application is its range
+ * only where its own written arguments fit; one that does not fit is the
+ * call's answer, its innermost BadArgType.  A position HE does not check
+ * holds anything: one whose formal is Atom or %Undefined%, or a metatype
+ * the argument's own kind meets.  In he-dtt a let is typed by its bound
+ * value (#1148), which this reading leaves to the canonical call.  False
+ * where an argument may not fit. */
+static bool he_operand_arguments_fit(Space *space, Arena *arena,
+                                     Atom *operand, Atom *arrow,
+                                     uint32_t depth) {
+    CettaExprLen arity = operand->expr.len - 1u;
+    Atom *inline_actual[8] = {NULL};
+    if (arity > 8u)
+        return false;
+    for (CettaExprIndex i = 1u; i <= arity; i++) {
+        Atom *formal = arrow->expr.elems[i];
+        Atom *argument = operand->expr.elems[i];
+        if (atom_is_symbol_id(formal, g_builtin_syms.undefined_type) ||
+            atom_is_symbol_id(formal, g_builtin_syms.atom))
+            continue;
+        if (atom_is_meta_type(formal)) {
+            if (!atom_meta_type_accepts(arena, formal, argument))
+                return false;
+            continue;
+        }
+        if (argument->kind == ATOM_VAR)
+            continue;
+        Atom *actual = NULL;
+        bool known = argument->kind == ATOM_EXPR
+            ? he_operand_static_type_at(space, arena, argument, &actual,
+                                        depth + 1u)
+            : he_value_static_type(space, arena, argument, &actual);
+        if (!known)
+            return false;
+        if (!actual)
+            continue;
+        if (formal->kind == ATOM_VAR) {
+            /* A type variable takes the first type it meets. */
+            for (CettaExprIndex j = 1u; j < i; j++)
+                if (inline_actual[j - 1u] &&
+                    atom_eq(arrow->expr.elems[j], formal) &&
+                    !atom_eq(inline_actual[j - 1u], actual))
+                    return false;
+            inline_actual[i - 1u] = actual;
+            continue;
+        }
+        if (atom_has_vars(formal) || !atom_eq(actual, formal))
+            return false;
+    }
+    return true;
+}
+
 /* The type HE's check reads for `operand`, an argument the machine
- * evaluates: its head's declared range.  NULL where that binds nothing (an
- * untyped head; if, let, match, case, switch and superpose, whose ranges
- * are a variable or %Undefined%; a %Undefined% or Atom range); false where
- * the range is no single closed type this reading checks. */
-static bool he_operand_static_type(Space *space, Arena *arena, Atom *operand,
-                                   Atom **type) {
+ * evaluates: its head's declared range, once its own written arguments
+ * pass that check (he_operand_arguments_fit).  NULL where that binds
+ * nothing (an untyped head, whose arguments HE does not check; if, let,
+ * match, case, switch and superpose, whose ranges are a variable or
+ * %Undefined%; a %Undefined% or Atom range); false where the range is no
+ * single closed type this reading checks, or an argument may not fit. */
+static bool he_operand_static_type_at(Space *space, Arena *arena,
+                                      Atom *operand, Atom **type,
+                                      uint32_t depth) {
     *type = NULL;
     SymbolId head = atom_head_symbol_id(operand);
-    if (head == SYMBOL_ID_NONE)
+    if (head == SYMBOL_ID_NONE || depth >= 16u)
+        return false;
+    /* Rows declaring such a call whole, (: (f 1) T), are read by HE's
+     * check before the call's own application: left to the canonical call. */
+    HeHeadFacts facts = he_head_facts(space, head);
+    if (!facts.no_expression_rows)
+        return false;
+    if (!facts.declares_type)
+        return true;
+    if (eval_he_dtt_active() &&
+        (head == g_builtin_syms.let || head == g_builtin_syms.let_star))
+        return false;
+    HeCastAnalysis analysis = {.space = space, .arena = arena};
+    Atom *arrow = NULL;
+    int declared = he_cast_head_arrow(&analysis, operand->expr.elems[0],
+                                      operand->expr.len - 1u, &arrow);
+    if (declared <= 0)
+        return declared == 0;
+    if (!he_operand_arguments_fit(space, arena, operand, arrow, depth))
         return false;
     if (head == g_builtin_syms.if_text || head == g_builtin_syms.let ||
         head == g_builtin_syms.match || head == g_builtin_syms.case_text ||
-        head == g_builtin_syms.switch_text || head == g_builtin_syms.superpose ||
-        !space_head_declares_type(space, head))
+        head == g_builtin_syms.switch_text || head == g_builtin_syms.superpose)
         return true;
-    HeCastAnalysis analysis = {.space = space, .arena = arena};
-    Atom *range = NULL;
-    int declared = he_cast_head_range(&analysis, operand->expr.elems[0],
-                                      operand->expr.len - 1u, &range);
-    if (declared <= 0)
-        return declared == 0;
+    Atom *range = arrow->expr.elems[arrow->expr.len - 1u];
     if (atom_is_symbol_id(range, g_builtin_syms.undefined_type) ||
         atom_is_symbol_id(range, g_builtin_syms.atom))
         return true;
@@ -2924,6 +3195,11 @@ static bool he_operand_static_type(Space *space, Arena *arena, Atom *operand,
         return false;
     *type = range;
     return true;
+}
+
+static bool he_operand_static_type(Space *space, Arena *arena, Atom *operand,
+                                   Atom **type) {
+    return he_operand_static_type_at(space, arena, operand, type, 0u);
 }
 
 /* HE's typed call over the shared machine (interpreter.rs
@@ -2939,14 +3215,16 @@ static bool he_operand_static_type(Space *space, Arena *arena, Atom *operand,
  * (he_operand_reading), which leaves the call, as written, to the canonical
  * evaluator.  False for a call this reading does not type. */
 static bool he_machine_argument_formals(void *context, Space *space,
-    Arena *arena, Atom *call, Atom *const *ready, const uint8_t *computed,
-    Atom **formals, bool *defer) {
+    Arena *arena, Atom *const *call, CettaExprLen length,
+    Atom *const *ready, const uint8_t *computed, Atom **formals,
+    uint8_t *batches, bool *defer) {
     (void)context;
     *defer = false;
-    if (!space || !call || call->kind != ATOM_EXPR || call->expr.len < 2u)
+    if (!space || !call || length < 2u || !call[0] ||
+        call[0]->kind != ATOM_SYMBOL)
         return false;
-    SymbolId head = atom_head_symbol_id(call);
-    CettaExprLen arity = call->expr.len - 1u;
+    SymbolId head = atom_symbol_current_id(call[0]);
+    CettaExprLen arity = length - 1u;
     Atom *signature = he_dispatch_signature(space, head, arity);
     if (signature) {
         /* A typed call the classification made strict (he_dispatch_host_mode):
@@ -2957,6 +3235,7 @@ static bool he_machine_argument_formals(void *context, Space *space,
             Atom *formal = signature->expr.elems[i];
             formals[i] = casts && computed[i] && he_value_checked_formal(formal)
                 ? formal : NULL;
+            batches[i] = formals[i] && he_term_may_branch(space, call[i], 0u);
         }
         return true;
     }
@@ -2971,8 +3250,16 @@ static bool he_machine_argument_formals(void *context, Space *space,
     }
     Atom *types[3] = {NULL, NULL, NULL};
     for (CettaExprIndex i = 1u; i <= arity; i++) {
+        /* A number meets arithmetic's Number as it is. */
+        if (typing == HE_INTRINSIC_NUMBERS && !computed[i] &&
+            ready[i]->kind == ATOM_GROUNDED &&
+            (ready[i]->ground.gkind == GV_INT ||
+             ready[i]->ground.gkind == GV_FLOAT ||
+             ready[i]->ground.gkind == GV_BIGINT ||
+             ready[i]->ground.gkind == GV_RATIONAL))
+            continue;
         bool typed = computed[i]
-            ? he_operand_static_type(space, arena, call->expr.elems[i], &types[i])
+            ? he_operand_static_type(space, arena, call[i], &types[i])
             : he_value_static_type(space, arena, ready[i], &types[i]);
         if (!typed) {
             *defer = true;
@@ -3004,12 +3291,13 @@ static bool he_machine_argument_formals(void *context, Space *space,
             continue;
         bool peer = !formal && i == 2u && computed[1];
         HeExpectedCast reading = he_operand_reading_at(space, arena,
-            call->expr.elems[i], formal, !formal && !peer);
+            call[i], formal, !formal && !peer);
         if (reading != HE_CAST_AT_EXPECTED && reading != HE_CAST_NEUTRAL) {
             *defer = true;
             return true;
         }
         formals[i] = formal ? formal : peer ? ready[1] : NULL;
+        batches[i] = formals[i] && he_term_may_branch(space, call[i], 0u);
     }
     return true;
 }
@@ -3022,9 +3310,13 @@ static bool he_machine_cast_argument(void *context, Space *space, Arena *arena,
     (void)context;
     if (!value || !formal || !errors)
         return false;
-    if (peer && (!he_value_static_type(space, arena, formal, &formal) || !formal))
-        return true;
+    if (peer) {
+        he_value_cast_type(space, arena, formal, &formal);
+        if (!formal)
+            return true;
+    }
     if (value->kind == ATOM_VAR || atom_is_error(value) ||
+        he_value_is_tuple(space, value) ||
         (he_value_checked_formal(formal) &&
          he_value_fits_literal_formal(value, formal)))
         return true;
@@ -3308,7 +3600,8 @@ static bool he_compiled_admitted(Space *space, Arena *arena, SymbolId head,
         he_closure_decision_find(space, head, false, false);
     if (decided)
         return decided->admitted && !decided->native_resource_operations &&
-            !(raises && decided->raise_unshaped) &&
+            !(raises && (decided->raise_unshaped ||
+                         decided->typed_operations_compute)) &&
             !decided->fresh_variables && !decided->match_bindings_escape &&
             !decided->collected_fresh &&
             !(decided->queries && decided->structured_binder);
@@ -3328,7 +3621,8 @@ static bool he_compiled_admitted(Space *space, Arena *arena, SymbolId head,
     free(admission.heads);
     atom_visit_set_free(&admission.queued);
     return admitted && !admission.native_resource_operations &&
-        !(raises && admission.raise_unshaped) &&
+        !(raises && (admission.raise_unshaped ||
+                     admission.typed_operations_compute)) &&
         !admission.fresh_variables &&
         !admission.match_bindings_escape && !admission.collected_fresh &&
         !(admission.queries && admission.structured_binder);

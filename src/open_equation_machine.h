@@ -152,9 +152,8 @@ typedef struct {
     bool case_switches_on_empty;
     /* HE's typed operations: arithmetic and comparison check their
      * arguments as written, then cast each one they evaluate at its formal
-     * before the next (interpret_args).  The region applies an operation
-     * to values it computed into holes, which keeps neither reading, so an
-     * operation over an argument it would compute stays with the host. */
+     * before the next (interpret_args).  A comparison the region would give
+     * the host over arguments it computed goes to the host as written. */
     bool typed_operations;
 } CettaOpenEquationHost;
 

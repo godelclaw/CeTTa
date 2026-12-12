@@ -36098,6 +36098,7 @@ test-he-typed-shared-dispatch: $(BIN) tests/he/typed_shared_dispatch.metta \
 	case "$$lane" in *he-compat*) \
 		expected=tests/he/typed_shared_dispatch.compat.expected;; esac; \
 	for route in "" "CETTA_PREPARED_PURE_REFERENCE=1" \
+			"CETTA_OPEN_EQUATIONS_REFERENCE=1" \
 			"CETTA_HE_CANONICAL_EXECUTION=0" "CETTA_HE_SHARED_EXECUTION=0" \
 			"CETTA_HE_COMPLETED_DELIVERY=0" "CETTA_GC=1 CETTA_GC_BUDGET_MB=1"; do \
 		python3 tests/support/compare_answers.py --lang he \
