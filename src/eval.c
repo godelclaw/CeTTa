@@ -104771,6 +104771,7 @@ static __attribute__((noinline)) MettaDispatchResult metta_sequence_dispatch(
      * Expression range meets only Expression): cdr-atom reached at Number
      * is refused whole. */
     if (language_id == CETTA_LANGUAGE_HE &&
+        !he_library_call_fits(s, head_id, nargs, *call, *expected) &&
         (he_call_refuses(s, a, *call, *expected, fuel, empty, os) ||
          he_call_space_arguments(s, a, call, *expected, fuel, environment,
                                  preserve_bindings, os)))

@@ -4102,6 +4102,131 @@ static bool he_call_arguments_refused(Space *space, Arena *arena, Atom *call,
     return refused;
 }
 
+/* A signature in the imported prefix is a witness that the written
+ * arguments fit. This preflight only refuses a unique signature. Extra
+ * declarations therefore cannot turn such a witness into a refusal.
+ * Remember only these shapes, never a borrowed type or a row pointer. */
+enum {
+    HE_LIBRARY_ONCE = 1u,
+    HE_LIBRARY_LET = 2u,
+    HE_LIBRARY_FOLD = 4u,
+    HE_LIBRARY_CONTEXT = 8u,
+};
+
+static unsigned he_library_shapes(Space *space) {
+    typedef struct {
+        SpaceReadToken prefix;
+        uint64_t authority;
+        unsigned shapes;
+    } HeLibraryShapes;
+    static _Thread_local HeLibraryShapes known;
+    uint64_t authority = he_execution_authority_generation();
+    if (authority && authority == known.authority &&
+        known.prefix.space == space && space_read_token_prefix_intact(known.prefix))
+        return known.shapes;
+
+    /* Often the only declaration read in a program. Look at the native
+     * prefix directly without building an annotation index or materializing
+     * unrelated rows. Other representations use the full check. */
+    CETTA_SCOPED_SHARED_TRANSITION(observation);
+    if (!space || space->overlay_base || !space->imported_len ||
+        space->match_backend.kind != SPACE_ENGINE_NATIVE || !space->native.universe)
+        return 0u;
+    const TermUniverse *u = space->native.universe;
+    HeLibraryShapes found = {.prefix = space_read_token(space), .authority = authority};
+    for (CettaIndex i = 0u; i < space->imported_len; ++i) {
+        AtomId row = space_get_atom_id_at64(space, i);
+        if (row == CETTA_ATOM_ID_NONE || tu_head_sym(u, row) != g_builtin_syms.colon ||
+            tu_arity(u, row) != 3u)
+            continue;
+        AtomId subject = tu_child(u, row, 1u);
+        if (subject == CETTA_ATOM_ID_NONE || tu_kind(u, subject) != ATOM_SYMBOL)
+            continue;
+        SymbolId id = tu_sym(u, subject);
+        if (id != g_builtin_syms.once && id != g_builtin_syms.let &&
+            id != g_builtin_syms.foldl_atom_in_space && id != g_builtin_syms.context_space)
+            continue;
+        Atom *declaration = space_get_at64(space, i);
+        if (!declaration || declaration->kind != ATOM_EXPR || declaration->expr.len != 3u)
+            continue;
+        Atom *type = declaration->expr.elems[2];
+        if (!is_function_type(type))
+            continue;
+        Atom **parts = type->expr.elems;
+        if (id == g_builtin_syms.once && type->expr.len == 3u &&
+            atom_is_symbol_id(parts[1], g_builtin_syms.atom))
+            found.shapes |= HE_LIBRARY_ONCE;
+        if (id == g_builtin_syms.let && type->expr.len == 5u &&
+            atom_is_symbol_id(parts[1], g_builtin_syms.atom) &&
+            atom_is_symbol_id(parts[2], g_builtin_syms.undefined_type) &&
+            atom_is_symbol_id(parts[3], g_builtin_syms.atom))
+            found.shapes |= HE_LIBRARY_LET;
+        if (id == g_builtin_syms.context_space && type->expr.len == 2u &&
+            atom_is_symbol_named(parts[1], "SpaceType"))
+            found.shapes |= HE_LIBRARY_CONTEXT;
+        if (id == g_builtin_syms.foldl_atom_in_space && type->expr.len == 8u &&
+            atom_is_symbol_id(parts[1], g_builtin_syms.expression) &&
+            atom_is_symbol_id(parts[2], g_builtin_syms.atom) &&
+            atom_is_symbol_id(parts[3], g_builtin_syms.variable) &&
+            atom_is_symbol_id(parts[4], g_builtin_syms.variable) &&
+            atom_is_symbol_id(parts[5], g_builtin_syms.atom) &&
+            atom_is_symbol_named(parts[6], "SpaceType"))
+            found.shapes |= HE_LIBRARY_FOLD;
+    }
+    known = found;
+    return found.shapes;
+}
+
+static inline bool he_numeric_literal(const Atom *atom) {
+    return atom->kind == ATOM_GROUNDED &&
+        (atom->ground.gkind == GV_INT || atom->ground.gkind == GV_FLOAT ||
+         atom->ground.gkind == GV_BIGINT || atom->ground.gkind == GV_RATIONAL);
+}
+
+/* HE_GROUNDED_TYPES supplies grounded signatures even in a space with
+ * additional type rows (get_annotated_types). At an open demand a space
+ * value followed by Atom arguments is ready: a payload expression is
+ * data and cannot require a second pass for computed space arguments. */
+static inline bool he_library_call_fits(Space *space, SymbolId head,
+    CettaExprLen arity, Atom *call, Atom *expected) {
+    bool open = !expected || atom_is_symbol_id(expected, g_builtin_syms.undefined_type);
+    if (!arity)
+        return open;
+    Atom **parts = call->expr.elems;
+    Atom *first = parts[1];
+    if (open && first->kind == ATOM_GROUNDED && first->ground.gkind == GV_SPACE &&
+        ((arity == 2u && (head == g_builtin_syms.add_atom ||
+                          head == g_builtin_syms.remove_atom ||
+                          head == g_builtin_syms.get_type_space)) ||
+         (arity == 1u && head == g_builtin_syms.get_atoms) ||
+         (arity == 3u && head == g_builtin_syms.match)))
+        return true;
+    if (arity == 2u && he_intrinsic_typing(head) == HE_INTRINSIC_NUMBERS &&
+        he_numeric_literal(first) && he_numeric_literal(parts[2])) {
+        bool order = head == g_builtin_syms.op_lt || head == g_builtin_syms.op_gt ||
+            head == g_builtin_syms.op_le || head == g_builtin_syms.op_ge;
+        return open || atom_is_symbol_id(expected, order
+            ? he_literal_type_ids()->boolean : he_literal_type_ids()->number);
+    }
+    if (!open)
+        return false;
+    if (head == g_builtin_syms.bind_bang && arity == 2u)
+        return first->kind == ATOM_SYMBOL;
+    if (head == g_builtin_syms.once && arity == 1u)
+        return (he_library_shapes(space) & HE_LIBRARY_ONCE) != 0u;
+    if (head == g_builtin_syms.let && arity == 3u)
+        return (he_library_shapes(space) & HE_LIBRARY_LET) != 0u;
+    if (head == g_builtin_syms.foldl_atom_in_space && arity == 6u &&
+        first->kind == ATOM_EXPR && parts[3]->kind == ATOM_VAR &&
+        parts[4]->kind == ATOM_VAR &&
+        expr_head_is_id(parts[6], g_builtin_syms.context_space) && !expr_nargs(parts[6])) {
+        unsigned both = HE_LIBRARY_FOLD | HE_LIBRARY_CONTEXT;
+        return (he_library_shapes(space) & both) == both;
+    }
+    /* Only builtins have a written-argument or space pass here. */
+    return !symbol_id_is_builtin_for(head, CETTA_LANGUAGE_HE);
+}
+
 /* HE's check of a library operation's call before it runs: its written
  * arguments, then its range at the type it is evaluated at. */
 static bool he_call_refuses(Space *space, Arena *arena, Atom *call,
