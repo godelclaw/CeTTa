@@ -78131,6 +78131,12 @@ static PettaMachineHostMode he_dispatch_host_mode(Space *space,
 static bool he_dispatch_apply_ready(Space *space, Arena *arena,
     const CettaInvocation *invocation, Atom *signature, int fuel,
     const Bindings *environment, OutcomeSet *outcomes, CettaCallOutcome *end);
+static bool he_machine_argument_formals(void *context, Space *space,
+    Arena *arena, Atom *call, Atom *const *ready, const uint8_t *computed,
+    Atom **formals, bool *defer);
+static bool he_machine_cast_argument(void *context, Space *space, Arena *arena,
+    Atom *value, Atom *formal, bool peer, OutcomeSet *errors);
+static bool he_typed_intrinsic(SymbolId head);
 
 static PettaMachineHostMode petta_eval_machine_classify_host(
     void *context, Space *space, Atom *expression) {
@@ -84068,6 +84074,16 @@ static bool petta_eval_machine_apply_ready_values(
         if (signature)
             return he_dispatch_apply_ready(space, arena, invocation, signature,
                 eval_context->fuel, environment, outcomes, end);
+        /* A typed operation reaches the host as written where its arguments
+         * are not the machine's to evaluate (he_machine_argument_formals),
+         * and as values where its own application declined: HE's call checks
+         * and evaluates its arguments either way. */
+        if (he_typed_intrinsic(atom_symbol_current_id(head))) {
+            Atom *call = cetta_invocation_materialize(arena, invocation);
+            return call && he_canonical_call_try(space, arena, call,
+                atom_undefined_type(arena), eval_context->fuel, environment,
+                true, outcomes);
+        }
     }
     if (eval_current_language_id() == CETTA_LANGUAGE_PETTA) {
         CettaExprLen support_arity = 0u;
@@ -86556,6 +86572,9 @@ static PettaMachineHost petta_eval_machine_host(
         .named_space_binding = active_builtin_allowed("new-space-kind"),
         .builtin_allowed = petta_eval_machine_builtin_allowed,
         .grounded_call = g_he_shared_execution ? he_machine_grounded_values : NULL,
+        .he_argument_formals = g_he_shared_execution
+            ? he_machine_argument_formals : NULL,
+        .he_cast_argument = g_he_shared_execution ? he_machine_cast_argument : NULL,
         .match_rows = g_he_shared_execution ? he_machine_match_rows : NULL,
         .stream_admitted = g_he_shared_execution ? he_machine_stream_admitted : NULL,
         .match_instances = g_he_shared_execution ? he_machine_match_instances : NULL,
@@ -99610,6 +99629,7 @@ static CettaOpenEquationHost petta_eval_open_compile_host(
         .call_contracts = petta_eval_contracts(),
         .declared_builtin_protocol = language == CETTA_LANGUAGE_PETTA,
         .case_switches_on_empty = language == CETTA_LANGUAGE_HE,
+        .typed_operations = language == CETTA_LANGUAGE_HE,
     };
     return host;
 }

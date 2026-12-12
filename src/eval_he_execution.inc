@@ -1229,8 +1229,9 @@ static const HeLiteralTypeIds *he_literal_type_ids(void) {
 
 /* A formal whose members are literals: HE's cast of an answer at it is
  * settled by the answer's kind in nearly every case, so where the machine
- * evaluates such an argument, the host casts each value at the call
- * (he_dispatch_apply_ready) instead of evaluating the whole call itself. */
+ * evaluates such an argument, it casts the argument's value as it returns
+ * (he_machine_argument_formals) instead of the host evaluating the whole
+ * call itself. */
 static bool he_value_checked_formal(Atom *formal) {
     if (!formal || formal->kind != ATOM_SYMBOL)
         return false;
@@ -1332,10 +1333,10 @@ static PettaMachineHostMode he_dispatch_host_mode(Space *space,
             !symbol_id_is_builtin(head) &&
             space_head_call_untyped(space, head, argument->expr.len - 1u)) {
             HeExpectedCast cast = he_expected_cast(space, argument, formal);
-            /* Where the host casts each value at a literal formal
-             * (he_dispatch_apply_ready), an argument whose every answer HE
-             * casts there, or meets it exactly, runs in the machine; one HE
-             * leaves unchecked is the host's to evaluate. */
+            /* Where the machine casts each value at a literal formal
+             * (he_machine_argument_formals), an argument whose every answer
+             * HE casts there, or meets it exactly, runs in the machine; one
+             * HE leaves unchecked is the host's to evaluate. */
             if (he_host_casts_literal_formals() && he_value_checked_formal(formal))
                 strict = cast == HE_CAST_NEUTRAL || cast == HE_CAST_AT_EXPECTED;
             else
@@ -2544,6 +2545,10 @@ typedef struct {
     /* A %Undefined% answer is checked at E (HE-fixed #1154); Rust HE main,
      * which he-compat keeps, leaves it unchecked. */
     bool undefined_checked;
+    /* With no expected type: E is a type variable, which a declared range
+     * binds, rather than a type a later value fixes, which any declared
+     * range might differ from. */
+    bool open_expected;
 } HeCastAnalysis;
 
 static HeExpectedCast he_cast_join(HeExpectedCast left, HeExpectedCast right) {
@@ -2629,8 +2634,9 @@ static HeExpectedCast he_cast_body(HeCastAnalysis *analysis, const Atom *body,
             return atom_is_symbol_id(analysis->expected,
                                      g_builtin_syms.expression)
                 ? HE_CAST_NONE : HE_CAST_DECLINE;
-        return !atom_has_vars(range) && analysis->expected &&
-                atom_eq(range, analysis->expected)
+        return !atom_has_vars(range) &&
+                (analysis->expected ? atom_eq(range, analysis->expected)
+                                    : analysis->open_expected)
             ? HE_CAST_NEUTRAL : HE_CAST_DECLINE;
     }
     if (eval_space_has_equations(analysis->space, head))
@@ -2693,6 +2699,8 @@ typedef struct {
     /* Whether the reading checks a %Undefined% answer (HE-fixed #1154),
      * which the session's profile decides. */
     bool undefined_checked;
+    /* With no expected type, whether E is open (HeCastAnalysis). */
+    bool open_expected;
     HeExpectedCast mode;
 } HeCastMemo;
 
@@ -2700,11 +2708,12 @@ static _Thread_local HeCastMemo g_he_cast_memo[8];
 
 /* How the answers of `call`, an untyped head's call the evaluator expects at
  * `expected`, meet that type: the static reading above, kept per program,
- * head and expected type. */
-static HeExpectedCast he_expected_cast(Space *space, Atom *call,
-                                       Atom *expected) {
+ * head and expected type.  With no expected type, at an open E or at any E
+ * (HeCastAnalysis.open_expected). */
+static HeExpectedCast he_expected_cast_at(Space *space, Atom *call,
+                                          Atom *expected, bool open_expected) {
     if (!space || !call || call->kind != ATOM_EXPR || !call->expr.len ||
-        !expected || atom_has_vars(expected))
+        (expected && atom_has_vars(expected)))
         return HE_CAST_DECLINE;
     SymbolId head = atom_head_symbol_id(call);
     if (head == SYMBOL_ID_NONE)
@@ -2714,16 +2723,20 @@ static HeExpectedCast he_expected_cast(Space *space, Atom *call,
     HeCastMemo *memo = &g_he_cast_memo[slot];
     bool undefined_checked = !active_profile_uses_rust_he_compat_semantics() ||
         eval_he_dtt_active();
+    open_expected = !expected && open_expected;
     if (memo->ready && memo->space == space && memo->head == head &&
         memo->arity == arity && memo->undefined_checked == undefined_checked &&
-        atom_eq(memo->expected, expected) &&
+        memo->open_expected == open_expected &&
+        (expected ? memo->expected && atom_eq(memo->expected, expected)
+                  : !memo->expected) &&
         space_program_token_is_current(memo->program))
         return memo->mode;
     Arena scratch;
     arena_init(&scratch);
     HeCastAnalysis analysis = {.space = space, .arena = &scratch,
                                .expected = expected,
-                               .undefined_checked = undefined_checked};
+                               .undefined_checked = undefined_checked,
+                               .open_expected = open_expected};
     HeExpectedCast mode = eval_space_has_equations(space, head)
         ? he_cast_head(&analysis, head, arity, 0u) : HE_CAST_DECLINE;
     arena_free(&scratch);
@@ -2731,15 +2744,303 @@ static HeExpectedCast he_expected_cast(Space *space, Atom *call,
         arena_free(&memo->expected_arena);
     arena_init(&memo->expected_arena);
     memo->arena_ready = true;
-    memo->expected = atom_deep_copy(&memo->expected_arena, expected);
+    memo->expected = expected
+        ? atom_deep_copy(&memo->expected_arena, expected) : NULL;
     memo->space = space;
     memo->program = space_program_token(space);
     memo->head = head;
     memo->arity = arity;
     memo->undefined_checked = undefined_checked;
+    memo->open_expected = open_expected;
     memo->mode = mode;
-    memo->ready = memo->expected != NULL;
+    memo->ready = !expected || memo->expected != NULL;
     return mode;
+}
+
+static HeExpectedCast he_expected_cast(Space *space, Atom *call,
+                                       Atom *expected) {
+    return expected ? he_expected_cast_at(space, call, expected, false)
+                    : HE_CAST_DECLINE;
+}
+
+/* How the answers of `operand`, an argument the machine evaluates for an
+ * operation that expects it at E, meet E, as the canonical evaluator
+ * evaluates an argument there: an untyped head's results again at E
+ * (he_expected_cast_at); `if`'s branches at E; in HE-fixed, let's body,
+ * match's template, case's and switch's branch bodies and superpose's
+ * alternatives at E as well (#1154, he_canonical_undefined_range_demand),
+ * which Rust HE main, kept by he-compat, evaluates with no type; any other
+ * expression as he_cast_body reads it. */
+static HeExpectedCast he_operand_reading(HeCastAnalysis *analysis,
+                                         const Atom *operand, uint32_t depth) {
+    if (!operand || depth >= 64u || ++analysis->steps > 4096u)
+        return HE_CAST_DECLINE;
+    if (operand->kind != ATOM_EXPR || operand->expr.len == 0u)
+        return he_cast_body(analysis, operand, depth);
+    SymbolId head = atom_head_symbol_id(operand);
+    CettaExprLen arity = operand->expr.len - 1u;
+    Atom *const *parts = operand->expr.elems;
+    if (head == g_builtin_syms.if_text && arity == 3u)
+        return he_cast_join(he_operand_reading(analysis, parts[2], depth + 1u),
+                            he_operand_reading(analysis, parts[3], depth + 1u));
+    bool body_at_expected = analysis->undefined_checked;
+    if ((head == g_builtin_syms.let || head == g_builtin_syms.match) &&
+        arity == 3u)
+        return body_at_expected
+            ? he_operand_reading(analysis, parts[3], depth + 1u) : HE_CAST_NONE;
+    if ((head == g_builtin_syms.case_text || head == g_builtin_syms.switch_text ||
+         head == g_builtin_syms.superpose) &&
+        arity == (head == g_builtin_syms.superpose ? 1u : 2u)) {
+        if (!body_at_expected)
+            return HE_CAST_NONE;
+        const Atom *alternatives = parts[arity];
+        if (alternatives->kind != ATOM_EXPR)
+            return HE_CAST_DECLINE;
+        HeExpectedCast result = HE_CAST_NEUTRAL;
+        for (CettaExprIndex i = 0u; result != HE_CAST_DECLINE &&
+                i < alternatives->expr.len; i++) {
+            const Atom *alternative = alternatives->expr.elems[i];
+            if (head != g_builtin_syms.superpose) {
+                if (alternative->kind != ATOM_EXPR || alternative->expr.len != 2u)
+                    return HE_CAST_DECLINE;
+                alternative = alternative->expr.elems[1];
+            }
+            result = he_cast_join(result,
+                he_operand_reading(analysis, alternative, depth + 1u));
+        }
+        return result;
+    }
+    if (head != SYMBOL_ID_NONE && eval_space_has_equations(analysis->space, head) &&
+        !space_head_declares_type(analysis->space, head))
+        return he_expected_cast_at(analysis->space, (Atom *)operand,
+                                   analysis->expected, analysis->open_expected);
+    return he_cast_body(analysis, operand, depth);
+}
+
+static HeExpectedCast he_operand_reading_at(Space *space, Arena *arena,
+    Atom *operand, Atom *expected, bool open_expected) {
+    HeCastAnalysis analysis = {.space = space, .arena = arena,
+        .expected = expected,
+        .undefined_checked = !active_profile_uses_rust_he_compat_semantics() ||
+            eval_he_dtt_active(),
+        .open_expected = !expected && open_expected};
+    return he_operand_reading(&analysis, operand, 0u);
+}
+
+/* The typed intrinsics whose arguments the shared machine evaluates
+ * (he_execution_primitive_signature): arithmetic (-> Number Number Number),
+ * order (-> Number Number Bool), and equality (-> $t $t Bool). */
+typedef enum {
+    HE_INTRINSIC_UNTYPED,
+    HE_INTRINSIC_NUMBERS,
+    HE_INTRINSIC_EQUALITY,
+} HeIntrinsicTyping;
+
+static HeIntrinsicTyping he_intrinsic_typing(SymbolId head) {
+    if (head == g_builtin_syms.op_eq)
+        return HE_INTRINSIC_EQUALITY;
+    return head == g_builtin_syms.op_plus || head == g_builtin_syms.op_minus ||
+        head == g_builtin_syms.op_mul || head == g_builtin_syms.op_div ||
+        head == g_builtin_syms.op_mod || head == g_builtin_syms.op_lt ||
+        head == g_builtin_syms.op_gt || head == g_builtin_syms.op_le ||
+        head == g_builtin_syms.op_ge
+        ? HE_INTRINSIC_NUMBERS : HE_INTRINSIC_UNTYPED;
+}
+
+static bool he_typed_intrinsic(SymbolId head) {
+    return he_intrinsic_typing(head) != HE_INTRINSIC_UNTYPED;
+}
+
+static Atom *he_literal_type_atom(Arena *arena, SymbolId id) {
+    return id != SYMBOL_ID_NONE ? atom_symbol_id(arena, id) : NULL;
+}
+
+/* The one type HE's check reads for `value`, an argument the call holds as
+ * written: NULL where it binds nothing (a variable, %Undefined%); false
+ * where it has several, which this reading leaves to the canonical
+ * evaluator. */
+static bool he_value_static_type(Space *space, Arena *arena, Atom *value,
+                                 Atom **type) {
+    *type = NULL;
+    const HeLiteralTypeIds *ids = he_literal_type_ids();
+    if (!value || value->kind == ATOM_VAR)
+        return true;
+    if (value->kind == ATOM_GROUNDED) {
+        switch (value->ground.gkind) {
+        case GV_INT: case GV_FLOAT: case GV_BIGINT: case GV_RATIONAL:
+            *type = he_literal_type_atom(arena, ids->number);
+            return *type != NULL;
+        case GV_STRING:
+            *type = he_literal_type_atom(arena, ids->string);
+            return *type != NULL;
+        default:
+            break;
+        }
+    } else if (is_true_atom(value) || is_false_atom(value)) {
+        *type = he_literal_type_atom(arena, ids->boolean);
+        return *type != NULL;
+    } else {
+        SymbolId head = value->kind == ATOM_SYMBOL
+            ? atom_symbol_current_id(value) : atom_head_symbol_id(value);
+        if (head != SYMBOL_ID_NONE && !space_head_declares_type(space, head))
+            return true;
+    }
+    Atom **types = NULL;
+    uint32_t count = eval_get_atom_types_profiled(space, arena, value, &types);
+    bool one = count == 1u && types[0];
+    if (one && !atom_is_symbol_id(types[0], g_builtin_syms.undefined_type) &&
+        types[0]->kind != ATOM_VAR)
+        *type = types[0];
+    free(types);
+    return one || count == 0u;
+}
+
+/* The type HE's check reads for `operand`, an argument the machine
+ * evaluates: its head's declared range.  NULL where that binds nothing (an
+ * untyped head; if, let, match, case, switch and superpose, whose ranges
+ * are a variable or %Undefined%; a %Undefined% or Atom range); false where
+ * the range is no single closed type this reading checks. */
+static bool he_operand_static_type(Space *space, Arena *arena, Atom *operand,
+                                   Atom **type) {
+    *type = NULL;
+    SymbolId head = atom_head_symbol_id(operand);
+    if (head == SYMBOL_ID_NONE)
+        return false;
+    if (head == g_builtin_syms.if_text || head == g_builtin_syms.let ||
+        head == g_builtin_syms.match || head == g_builtin_syms.case_text ||
+        head == g_builtin_syms.switch_text || head == g_builtin_syms.superpose ||
+        !space_head_declares_type(space, head))
+        return true;
+    HeCastAnalysis analysis = {.space = space, .arena = arena};
+    Atom *range = NULL;
+    int declared = he_cast_head_range(&analysis, operand->expr.elems[0],
+                                      operand->expr.len - 1u, &range);
+    if (declared <= 0)
+        return declared == 0;
+    if (atom_is_symbol_id(range, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(range, g_builtin_syms.atom))
+        return true;
+    if (atom_has_vars(range) || atom_is_meta_type(range))
+        return false;
+    *type = range;
+    return true;
+}
+
+/* HE's typed call over the shared machine (interpreter.rs
+ * interpret_expression, check_alternatives, interpret_args): the call is
+ * checked by its arguments' types as written, then each argument is
+ * evaluated at its formal and its answers cast there, in order, an error
+ * being the call's answer.  Where the machine evaluates some arguments of
+ * a strict application, this answers, before any of them runs, the formal
+ * each is cast at once it returns (petta_machine_cast_argument): a type, a
+ * peer argument's slot (a variable) whose value's type is the formal, or
+ * NULL; and *defer where HE's check of the written arguments refuses the
+ * call or an argument's answers would not meet its formal as a cast at it
+ * (he_operand_reading), which leaves the call, as written, to the canonical
+ * evaluator.  False for a call this reading does not type. */
+static bool he_machine_argument_formals(void *context, Space *space,
+    Arena *arena, Atom *call, Atom *const *ready, const uint8_t *computed,
+    Atom **formals, bool *defer) {
+    (void)context;
+    *defer = false;
+    if (!space || !call || call->kind != ATOM_EXPR || call->expr.len < 2u)
+        return false;
+    SymbolId head = atom_head_symbol_id(call);
+    CettaExprLen arity = call->expr.len - 1u;
+    Atom *signature = he_dispatch_signature(space, head, arity);
+    if (signature) {
+        /* A typed call the classification made strict (he_dispatch_host_mode):
+         * its written arguments fit, and its evaluated ones are cast at their
+         * literal formals where the profile casts them. */
+        bool casts = he_host_casts_literal_formals();
+        for (CettaExprIndex i = 1u; i <= arity; i++) {
+            Atom *formal = signature->expr.elems[i];
+            formals[i] = casts && computed[i] && he_value_checked_formal(formal)
+                ? formal : NULL;
+        }
+        return true;
+    }
+    HeIntrinsicTyping typing = he_intrinsic_typing(head);
+    if (typing == HE_INTRINSIC_UNTYPED || arity != 2u)
+        return false;
+    for (CettaExprIndex i = 1u; i <= arity; i++) {
+        formals[i] = NULL;
+        /* An error the call holds returns as it is (eager argument faults). */
+        if (!computed[i] && atom_is_error(ready[i]))
+            return true;
+    }
+    Atom *types[3] = {NULL, NULL, NULL};
+    for (CettaExprIndex i = 1u; i <= arity; i++) {
+        bool typed = computed[i]
+            ? he_operand_static_type(space, arena, call->expr.elems[i], &types[i])
+            : he_value_static_type(space, arena, ready[i], &types[i]);
+        if (!typed) {
+            *defer = true;
+            return true;
+        }
+    }
+    /* The check of the written arguments: arithmetic and order take Number;
+     * equality's $t takes the first argument's type, which the other's must
+     * equal. */
+    Atom *formal = typing == HE_INTRINSIC_NUMBERS
+        ? he_literal_type_atom(arena, he_literal_type_ids()->number)
+        : (types[1] ? types[1] : types[2]);
+    if (typing == HE_INTRINSIC_NUMBERS && !formal) {
+        *defer = true;
+        return true;
+    }
+    for (CettaExprIndex i = 1u; i <= arity; i++) {
+        if (types[i] && formal && !atom_eq(types[i], formal)) {
+            *defer = true;
+            return true;
+        }
+    }
+    /* Each evaluated argument's answers at its formal.  An equality the
+     * written arguments fix no type for takes its type from its first
+     * evaluated argument's value: that argument's answers meet an open
+     * type, and the second argument's must meet whatever type that is. */
+    for (CettaExprIndex i = 1u; i <= arity; i++) {
+        if (!computed[i])
+            continue;
+        bool peer = !formal && i == 2u && computed[1];
+        HeExpectedCast reading = he_operand_reading_at(space, arena,
+            call->expr.elems[i], formal, !formal && !peer);
+        if (reading != HE_CAST_AT_EXPECTED && reading != HE_CAST_NEUTRAL) {
+            *defer = true;
+            return true;
+        }
+        formals[i] = formal ? formal : peer ? ready[1] : NULL;
+    }
+    return true;
+}
+
+/* HE's cast of an evaluated argument at its formal (type_cast_outcomes):
+ * nothing where the value passes, else the errors that answer the call.
+ * With `peer`, `formal` is the value whose type is the formal. */
+static bool he_machine_cast_argument(void *context, Space *space, Arena *arena,
+    Atom *value, Atom *formal, bool peer, OutcomeSet *errors) {
+    (void)context;
+    if (!value || !formal || !errors)
+        return false;
+    if (peer && (!he_value_static_type(space, arena, formal, &formal) || !formal))
+        return true;
+    if (value->kind == ATOM_VAR || atom_is_error(value) ||
+        (he_value_checked_formal(formal) &&
+         he_value_fits_literal_formal(value, formal)))
+        return true;
+    OutcomeSet cast;
+    outcome_set_init(&cast);
+    type_cast_outcomes(space, arena, value, formal, NULL, &cast);
+    bool refused = cast.len > 0u;
+    for (CettaCount c = 0u; refused && c < cast.len; c++)
+        refused = atom_is_error(outcome_atom_materialize(arena, &cast.items[c]));
+    Bindings empty;
+    bindings_init(&empty);
+    for (CettaCount c = 0u; refused && c < cast.len; c++)
+        outcome_set_add(errors, outcome_atom_materialize(arena, &cast.items[c]),
+                        &empty);
+    outcome_set_free(&cast);
+    return true;
 }
 
 /* Shared by each HE prepared entrance. A ready invocation carries values;

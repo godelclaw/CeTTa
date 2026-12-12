@@ -37,3 +37,32 @@
 !(collapse (+ 1 (k 2)))
 !(collapse (+ 1 (g "a")))
 !(collapse (+ 1 (h 2)))
+; An untyped call's answer is evaluated at the formal of the typed operation it
+; is an argument of: a value the formal does not take is a type error at that
+; value, and the arguments after it never run.  The operation's written
+; arguments are checked before any argument runs, and an equality takes its
+; type from its first argument's value.
+(: s2 (-> Number Number Number))
+(= (s2 $a $b) (+ $a $b))
+(= (word $x) "text")
+(= (num $x) 2)
+(= (f-add) (+ (word 1) 1))
+(= (f-lt) (< (word 1) 2))
+(= (f-eq) (== (word 1) 2))
+(= (f-lit) (+ (word 1) "lit"))
+(= (f-dyn) (== (word 1) (num 2)))
+(= (f-var $x) (+ $x (word 1)))
+(= (f-order) (+ (word 1) (superpose (1 2))))
+(= (f-typed) (s2 (word 1) (superpose (1 2))))
+(= (f-alts) (+ (rng) 10))
+(= (f-branch) (+ (num 1) (if (< 1 2) 3 4)))
+!(collapse (f-add))
+!(collapse (f-lt))
+!(collapse (f-eq))
+!(collapse (f-lit))
+!(collapse (f-dyn))
+!(collapse (f-var "lit"))
+!(collapse (f-order))
+!(collapse (f-typed))
+!(collapse (f-alts))
+!(collapse (f-branch))

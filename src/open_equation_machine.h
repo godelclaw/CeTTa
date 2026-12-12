@@ -150,6 +150,12 @@ typedef struct {
      * variable pattern meets.  The machine's case is PeTTa's, where such a
      * key fails, so a case with a variable arm stays with the host. */
     bool case_switches_on_empty;
+    /* HE's typed operations: arithmetic and comparison check their
+     * arguments as written, then cast each one they evaluate at its formal
+     * before the next (interpret_args).  The region applies an operation
+     * to values it computed into holes, which keeps neither reading, so an
+     * operation over an argument it would compute stays with the host. */
+    bool typed_operations;
 } CettaOpenEquationHost;
 
 /* Term carriers the compiled region interprets. Sharing is visited once;

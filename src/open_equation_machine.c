@@ -1602,6 +1602,38 @@ static bool oem_is_test(SymbolId head) {
            head == g_builtin_syms.op_eq;
 }
 
+static bool oem_he_arithmetic(SymbolId head) {
+    return head == g_builtin_syms.op_plus || head == g_builtin_syms.op_minus ||
+           head == g_builtin_syms.op_mul || head == g_builtin_syms.op_div ||
+           head == g_builtin_syms.op_mod;
+}
+
+/* Under HE's typed operations (CettaOpenEquationHost.typed_operations): an
+ * arithmetic or comparison with an argument the region would evaluate.
+ * An argument that is itself such an operation over no evaluated argument
+ * answers a number or its own error, which HE's cast at Number passes. */
+static bool oem_he_typed_operands_computed(const OemCompile *compile,
+                                           const Atom *expr) {
+    if (!compile->host || !compile->host->typed_operations || !expr ||
+        expr->kind != ATOM_EXPR || expr->expr.len != 3u ||
+        expr->expr.elems[0]->kind != ATOM_SYMBOL)
+        return false;
+    SymbolId head = atom_symbol_current_id(expr->expr.elems[0]);
+    if (!oem_he_arithmetic(head) && !oem_is_test(head))
+        return false;
+    for (CettaExprIndex i = 1u; i < 3u; i++) {
+        const Atom *operand = expr->expr.elems[i];
+        if (operand->kind != ATOM_EXPR || operand->expr.len == 0u)
+            continue;
+        if (operand->expr.len == 3u &&
+            oem_he_arithmetic(atom_head_symbol_id(operand)) &&
+            !oem_he_typed_operands_computed(compile, operand))
+            continue;
+        return true;
+    }
+    return false;
+}
+
 /* The source head of a call occurrence the program plans as a relation. */
 static bool oem_relation_call(Atom *expr, const PettaPlanNode *plan) {
     if (!plan || expr->kind != ATOM_EXPR || expr->expr.len == 0u ||
@@ -3593,6 +3625,9 @@ static bool oem_build_value_native(OemCompile *compile, Atom *expr,
         (plan->computation.control.operation == CETTA_CONTROL_SEQUENCE_MANY && expr->expr.len == 3u))
         return oem_build_bindings(compile, expr, plan, depth, false, out);
     bool symbol_head = expr->expr.elems[0]->kind == ATOM_SYMBOL;
+    if (symbol_head && oem_he_typed_operands_computed(compile, expr))
+        return oem_build_host(compile, expr, plan, depth,
+                              "HE types the operation's evaluated arguments", out);
     if (symbol_head && expr->expr.len == 4u &&
         atom_symbol_current_id(expr->expr.elems[0]) == g_builtin_syms.match)
         return oem_build_match(compile, expr, plan, depth, false, out);
@@ -3998,6 +4033,7 @@ static bool oem_build_tail_native(OemCompile *compile, Atom *expr,
             test->expr.elems[0]->kind == ATOM_SYMBOL &&
             oem_is_test(atom_symbol_current_id(test->expr.elems[0])) && test_plan &&
             test_plan->role == PETTA_PLAN_STATIC_CALL &&
+            !oem_he_typed_operands_computed(compile, test) &&
             !petta_semantics_existence_view(
                 test, compile->host ? compile->host->reify_head
                                     : SYMBOL_ID_NONE, NULL);
