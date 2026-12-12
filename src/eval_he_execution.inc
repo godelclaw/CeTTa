@@ -2666,13 +2666,17 @@ typedef struct {
      * and %Undefined%: beside a function type, the head's call also has a
      * tuple typing (he_head_types_mixed). */
     bool value_typed;
+    /* The head has several function types: a call one of them refuses has
+     * that error typing beside the others' (types.rs check_arg_types). */
+    bool several_functions;
 } HeHeadFacts;
 
-static _Thread_local HeHeadFacts g_he_head_facts[64];
+static _Thread_local HeHeadFacts g_he_head_facts[256];
 
 static HeHeadFacts he_head_facts(Space *space, SymbolId head) {
     uint64_t authority = he_execution_authority_generation();
-    HeHeadFacts *slot = &g_he_head_facts[((size_t)head * 2654435761u) & 63u];
+    HeHeadFacts *slot = &g_he_head_facts[
+        ((uint64_t)head * UINT64_C(0x9E3779B97F4A7C15)) >> 56];
     if (authority && slot->authority == authority && slot->head == head &&
         slot->program.space == space &&
         space_program_token_is_current(slot->program))
@@ -2693,9 +2697,10 @@ static HeHeadFacts he_head_facts(Space *space, SymbolId head) {
         for (uint32_t i = 0u; i < count; i++) {
             if (!types[i])
                 continue;
-            if (is_function_type(types[i]))
+            if (is_function_type(types[i])) {
+                facts.several_functions = facts.function_typed;
                 facts.function_typed = true;
-            else if (!atom_is_symbol_id(types[i], g_builtin_syms.undefined_type))
+            } else if (!atom_is_symbol_id(types[i], g_builtin_syms.undefined_type))
                 facts.value_typed = true;
         }
         free(types);
@@ -2716,6 +2721,16 @@ static bool he_head_typings_beside(Space *space, SymbolId head) {
 
 static bool he_head_value_typed(Space *space, SymbolId head) {
     return he_head_facts(space, head).value_typed;
+}
+
+static bool he_head_function_typed(Space *space, SymbolId head) {
+    return he_head_facts(space, head).function_typed;
+}
+
+/* Whether a call of `head` can have error typings beside its others: a head
+ * with several function types, of which some may refuse the call. */
+static bool he_head_errors_beside(Space *space, SymbolId head) {
+    return he_head_facts(space, head).several_functions;
 }
 
 /* Where a form hands its selected branch back to be evaluated at the type
@@ -3396,11 +3411,44 @@ typedef struct {
     CettaExprLen arity;
     uint32_t signatures;
     Atom *single;
+    /* Of the one signature: the argument places (bit i for place i, the
+     * first 31) whose formal may refuse a written argument (not Atom, not
+     * %Undefined%, not a variable no other formal shares), and those whose
+     * formal is SpaceType. */
+    uint32_t written_mask;
+    uint32_t space_mask;
+    /* The class of each of the first eight formals (HeFormalClass), read
+     * per call without comparing symbols; complete where the arity is at
+     * most eight. */
+    uint8_t classes[8];
+    bool classes_complete;
     Arena arena;
     bool arena_ready;
 } HeAritySignatures;
 
-static _Thread_local HeAritySignatures g_he_arity_signatures[64];
+/* What a written argument must be to fit a formal without inference. */
+typedef enum {
+    HE_FORMAL_SKIP,       /* Atom, %Undefined%, a variable no formal shares */
+    HE_FORMAL_NUMBER,
+    HE_FORMAL_STRING,
+    HE_FORMAL_BOOL,
+    HE_FORMAL_SPACE,      /* SpaceType */
+    HE_FORMAL_EXPRESSION,
+    HE_FORMAL_SYMBOL,
+    HE_FORMAL_GROUNDED,
+    HE_FORMAL_VARIABLE,
+    HE_FORMAL_OTHER,
+} HeFormalClass;
+
+static bool he_atom_has_var_id(const Atom *atom, VarId id);
+static _Thread_local HeAritySignatures g_he_arity_signatures[256];
+/* The masks of the signature the last lookup returned (HeAritySignatures). */
+static _Thread_local uint32_t g_he_arity_last_written_mask;
+static _Thread_local const HeAritySignatures *g_he_arity_last_slot;
+static _Thread_local uint32_t g_he_arity_last_space_mask;
+static uint32_t he_arity_last_space_mask(void) {
+    return g_he_arity_last_space_mask;
+}
 
 static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
                                          CettaExprLen arity, Atom **single) {
@@ -3409,7 +3457,8 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
         return 0u;
     uint64_t authority = he_execution_authority_generation();
     HeAritySignatures *slot = &g_he_arity_signatures[
-        (((size_t)head * UINT64_C(0x9E3779B97F4A7C15)) >> 58) ^ (arity & 63u)];
+        ((uint64_t)head * UINT64_C(0x9E3779B97F4A7C15) +
+         (uint64_t)arity * UINT64_C(0xBF58476D1CE4E5B9)) >> 56];
     if (!(authority && slot->authority == authority && slot->head == head &&
           slot->arity == arity && slot->program.space == space &&
           space_program_token_is_current(slot->program))) {
@@ -3435,6 +3484,58 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
         slot->single = signatures == 1u
             ? atom_deep_copy(&slot->arena, found) : NULL;
         arena_free(&scratch);
+        slot->written_mask = 0u;
+        slot->space_mask = 0u;
+        SymbolId space_type = atom_symbol_literal_id("SpaceType");
+        for (CettaExprIndex i = 1u; slot->single && i < arity + 1u && i < 32u;
+             i++) {
+            Atom *formal = slot->single->expr.elems[i];
+            if (atom_is_symbol_id(formal, space_type))
+                slot->space_mask |= UINT32_C(1) << i;
+            if (atom_is_symbol_id(formal, g_builtin_syms.atom) ||
+                atom_is_symbol_id(formal, g_builtin_syms.undefined_type))
+                continue;
+            bool shared = false;
+            if (formal->kind == ATOM_VAR)
+                for (CettaExprIndex j = 1u; !shared && j < arity + 1u; j++)
+                    shared = j != i && he_atom_has_var_id(
+                        slot->single->expr.elems[j], formal->var_id);
+            if (formal->kind != ATOM_VAR || shared)
+                slot->written_mask |= UINT32_C(1) << i;
+        }
+        /* Places past the bitmap are always read. */
+        if (slot->single && arity >= 32u)
+            slot->written_mask = UINT32_MAX;
+        slot->classes_complete = slot->single && arity <= 8u;
+        const HeLiteralTypeIds *literal = he_literal_type_ids();
+        for (CettaExprIndex i = 1u; slot->single && i <= arity && i <= 8u;
+             i++) {
+            Atom *formal = slot->single->expr.elems[i];
+            HeFormalClass cls = HE_FORMAL_OTHER;
+            SymbolId id = formal->kind == ATOM_SYMBOL
+                ? atom_symbol_current_id(formal) : SYMBOL_ID_NONE;
+            if (!(slot->written_mask & (UINT32_C(1) << i)))
+                cls = HE_FORMAL_SKIP;
+            else if (id == SYMBOL_ID_NONE)
+                cls = HE_FORMAL_OTHER;
+            else if (id == literal->number)
+                cls = HE_FORMAL_NUMBER;
+            else if (id == literal->string)
+                cls = HE_FORMAL_STRING;
+            else if (id == literal->boolean)
+                cls = HE_FORMAL_BOOL;
+            else if (id == space_type)
+                cls = HE_FORMAL_SPACE;
+            else if (id == g_builtin_syms.expression)
+                cls = HE_FORMAL_EXPRESSION;
+            else if (id == g_builtin_syms.symbol)
+                cls = HE_FORMAL_SYMBOL;
+            else if (id == g_builtin_syms.grounded)
+                cls = HE_FORMAL_GROUNDED;
+            else if (id == g_builtin_syms.variable)
+                cls = HE_FORMAL_VARIABLE;
+            slot->classes[i - 1u] = (uint8_t)cls;
+        }
         slot->signatures = signatures;
         slot->program = space_program_token(space);
         slot->authority = authority;
@@ -3442,6 +3543,9 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
         slot->arity = arity;
     }
     *single = slot->single;
+    g_he_arity_last_written_mask = slot->written_mask;
+    g_he_arity_last_space_mask = slot->space_mask;
+    g_he_arity_last_slot = slot;
     return slot->signatures;
 }
 
@@ -3451,6 +3555,27 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
  * reads the arguments before the range (check_if_function_type_is_applicable).
  * The evaluator's own dispatch of a library operation reads it before the
  * operation runs. */
+/* Whether a head's call has typings beside its function types: the head's
+ * own value type (a tuple typing), or a type row that types this call
+ * whole.  A row for another call of the head is no typing of this one. */
+static bool he_call_typed_beside(Space *space, Arena *arena, Atom *call) {
+    SymbolId head = atom_head_symbol_id(call);
+    HeHeadFacts facts = he_head_facts(space, head);
+    if (facts.value_typed)
+        return true;
+    if (facts.no_expression_rows)
+        return false;
+    Atom *pattern = atom_expr3(arena,
+        atom_symbol_id(arena, g_builtin_syms.colon), call,
+        atom_var(arena, "row-type"));
+    BindingSet rows;
+    if (!pattern || !space_query_bindings(space, arena, pattern, NULL, &rows))
+        return true;
+    bool typed = rows.len > 0u;
+    binding_set_free(&rows);
+    return typed;
+}
+
 static bool he_atom_has_var_id(const Atom *atom, VarId id) {
     if (!atom)
         return false;
@@ -3468,14 +3593,21 @@ static bool he_call_range_refuses(Space *space, Arena *arena, Atom *call,
                                   Atom *expected, int fuel,
                                   const Bindings *env, OutcomeSet *os) {
     if (!space || !call || call->kind != ATOM_EXPR || call->expr.len == 0u ||
-        !expected || atom_has_vars(expected) ||
+        !expected || expected->kind == ATOM_VAR ||
         atom_is_symbol_id(expected, g_builtin_syms.undefined_type) ||
         atom_is_symbol_id(expected, g_builtin_syms.atom))
         return false;
     SymbolId head = atom_head_symbol_id(call);
     Atom *range = he_call_declared_range(space, call);
     Atom *signature = NULL;
-    if (range) {
+    if (range && atom_has_vars(range)) {
+        /* A range with variables is what the arguments make of them
+         * (change-state!'s (StateMonad $t)): only the full check, which
+         * reads the arguments first, decides it. */
+        if (he_head_arity_signatures(space, head, call->expr.len - 1u,
+                                     &signature) != 1u || !signature)
+            return false;
+    } else if (range) {
         if (atom_eq(range, expected))
             return false;
         BindingsBuilder builder;
@@ -3507,11 +3639,10 @@ static bool he_call_range_refuses(Space *space, Arena *arena, Atom *call,
         if (!bound)
             return false;
     }
-    /* A head typed beside its function type, by a value type or by rows
-     * that type its calls whole, has those typings too: its range alone
-     * does not refuse the call. */
-    HeHeadFacts facts = he_head_facts(space, head);
-    if (facts.value_typed || !facts.no_expression_rows)
+    /* A call typed beside its function type, by its head's value type or
+     * by a row that types it whole, has those typings too: its range alone
+     * does not refuse it. */
+    if (he_call_typed_beside(space, arena, call))
         return false;
     /* Where the comparison of the two does not meet, the full check
      * decides: it binds the range's variables by the arguments, and reads
@@ -3532,38 +3663,427 @@ static bool he_call_range_refuses(Space *space, Arena *arena, Atom *call,
     return refused;
 }
 
+/* Whether a written argument has a typing HE reads before its call runs
+ * (types.rs get_atom_types): a grounded value, a declared symbol, or an
+ * expression whose head is typed or which a row types whole.  A variable, an
+ * undeclared symbol and a tuple of an undeclared head have none
+ * (%Undefined%), which every formal admits. */
+static bool he_written_argument_typed(Space *space, Atom *argument) {
+    switch (argument->kind) {
+    case ATOM_VAR:
+        return false;
+    case ATOM_SYMBOL:
+        return he_head_facts(space,
+            atom_symbol_current_id(argument)).declares_type;
+    case ATOM_EXPR: {
+        if (argument->expr.len == 0u)
+            return false;
+        SymbolId head = atom_head_symbol_id(argument);
+        if (head == SYMBOL_ID_NONE)
+            return true;
+        HeHeadFacts facts = he_head_facts(space, head);
+        return facts.function_typed || facts.value_typed ||
+            !facts.no_expression_rows;
+    }
+    default:
+        return true;
+    }
+}
+
+/* Whether `formal`'s variable `var` occurs in another formal of `signature`
+ * than the one at `index`: the arguments there then decide it together. */
+static bool he_formal_variable_shared(Atom *signature, CettaExprIndex index,
+                                      Atom *formal) {
+    for (CettaExprIndex j = 1u; j + 1u < signature->expr.len; j++) {
+        if (j == index)
+            continue;
+        Atom *other = signature->expr.elems[j];
+        if (formal->kind == ATOM_VAR
+                ? he_atom_has_var_id(other, formal->var_id)
+                : atom_has_vars(other))
+            return true;
+    }
+    return false;
+}
+
+/* Whether the written check of a call with `signature` may refuse its
+ * argument at `index` (interpreter.rs check_if_function_type_is_applicable):
+ * a typed argument at a formal it need not fit.  A variable formal no other
+ * formal shares fits every argument, as do Atom and %Undefined%; a meta-type
+ * fits an argument of that kind; a literal fits its own literal type. */
+static bool he_written_argument_may_refuse(Space *space, Atom *signature,
+                                           CettaExprIndex index,
+                                           Atom *argument) {
+    Atom *formal = signature->expr.elems[index];
+    if (argument->kind == ATOM_VAR ||
+        atom_is_symbol_id(formal, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(formal, g_builtin_syms.atom))
+        return false;
+    if (formal->kind == ATOM_VAR)
+        return he_formal_variable_shared(signature, index, formal) &&
+            he_written_argument_typed(space, argument);
+    if (atom_is_symbol_id(formal, g_builtin_syms.expression))
+        return argument->kind != ATOM_EXPR;
+    if (atom_is_symbol_id(formal, g_builtin_syms.symbol))
+        return argument->kind != ATOM_SYMBOL;
+    if (atom_is_symbol_id(formal, g_builtin_syms.grounded))
+        return argument->kind != ATOM_GROUNDED;
+    if (atom_is_symbol_id(formal, g_builtin_syms.variable))
+        return true;
+    if (argument->kind == ATOM_GROUNDED && he_value_checked_formal(formal))
+        return !he_value_fits_literal_formal(argument, formal);
+    /* A grounded value at a formal its type meets, where no other formal
+     * shares the formal's variables. */
+    if (argument->kind == ATOM_GROUNDED &&
+        (!atom_has_vars(formal) ||
+         !he_formal_variable_shared(signature, index, formal))) {
+        Arena scratch;
+        arena_init(&scratch);
+        Atom *type = get_grounded_type(&scratch, argument);
+        bool fits;
+        if (atom_has_vars(formal)) {
+            Bindings unifier;
+            bindings_init(&unifier);
+            fits = type && match_atoms(formal, type, &unifier, &scratch);
+            bindings_free(&unifier);
+        } else {
+            fits = type && atom_eq(type, formal);
+        }
+        arena_free(&scratch);
+        if (fits)
+            return false;
+    }
+    return he_written_argument_typed(space, argument);
+}
+
+/* A written argument's type as HE's check reads it, where it is read
+ * without inference: HE_WRITTEN_UNDEFINED where it has none (a variable, an
+ * undeclared symbol, a tuple of an undeclared head), HE_WRITTEN_TYPE with
+ * the type of a literal or a space, or the range of its head's one
+ * signature where that signature's own check is so decided; otherwise
+ * HE_WRITTEN_UNKNOWN, which the full check decides. */
+typedef enum {
+    HE_WRITTEN_UNKNOWN,
+    HE_WRITTEN_UNDEFINED,
+    HE_WRITTEN_TYPE,
+} HeWrittenType;
+
+typedef struct {
+    VarId vars[8];
+    Atom *types[8];
+    uint32_t len;
+    StateCellSnapshot snapshots[4];
+    uint32_t held;
+} HeWrittenUnifier;
+
+/* The canonical atoms of the literal types and SpaceType, kept per symbol
+ * table. */
+typedef struct {
+    const SymbolTable *table;
+    uint64_t instance;
+    Atom *number, *string, *boolean, *space;
+} HeWrittenTypeAtoms;
+
+static const HeWrittenTypeAtoms *he_written_type_atoms(void) {
+    static _Thread_local HeWrittenTypeAtoms atoms = {0};
+    if (!g_symbols)
+        return &atoms;
+    uint64_t instance = symbol_table_instance_id(g_symbols);
+    if (atoms.table != g_symbols || atoms.instance != instance) {
+        const HeLiteralTypeIds *ids = he_literal_type_ids();
+        atoms.table = g_symbols;
+        atoms.instance = instance;
+        atoms.number = atom_symbol_canonical(ids->number);
+        atoms.string = atom_symbol_canonical(ids->string);
+        atoms.boolean = atom_symbol_canonical(ids->boolean);
+        atoms.space = atom_symbol_canonical(atom_symbol_literal_id("SpaceType"));
+    }
+    return &atoms;
+}
+
+static Atom *he_written_grounded_type(Atom *value) {
+    const HeWrittenTypeAtoms *atoms = he_written_type_atoms();
+    switch (value->ground.gkind) {
+    case GV_INT: case GV_FLOAT: case GV_BIGINT: case GV_RATIONAL:
+        return atoms->number;
+    case GV_STRING:
+        return atoms->string;
+    case GV_BOOL:
+        return atoms->boolean;
+    case GV_SPACE:
+        return eval_current_language_id() == CETTA_LANGUAGE_HE &&
+                !eval_current_profile_enables_cetta_extensions()
+            ? atoms->space : NULL;
+    default:
+        return NULL;
+    }
+}
+
+/* One-way match of a formal against a ground type, %Undefined% meeting
+ * anything (match_types); false where the table is full. */
+static bool he_written_match(HeWrittenUnifier *unifier, Atom *formal,
+                             Atom *type) {
+    if (atom_is_symbol_id(type, g_builtin_syms.undefined_type) ||
+        atom_is_symbol_id(formal, g_builtin_syms.undefined_type))
+        return true;
+    if (formal->kind == ATOM_VAR) {
+        for (uint32_t i = 0u; i < unifier->len; i++)
+            if (var_id_eq(unifier->vars[i], formal->var_id))
+                return atom_is_symbol_id(unifier->types[i],
+                                         g_builtin_syms.undefined_type) ||
+                    atom_eq(unifier->types[i], type);
+        if (unifier->len == 8u)
+            return false;
+        unifier->vars[unifier->len] = formal->var_id;
+        unifier->types[unifier->len++] = type;
+        return true;
+    }
+    if (formal->kind == ATOM_EXPR) {
+        if (type->kind != ATOM_EXPR || type->expr.len != formal->expr.len)
+            return false;
+        for (CettaExprIndex i = 0u; i < formal->expr.len; i++)
+            if (!he_written_match(unifier, formal->expr.elems[i],
+                                  type->expr.elems[i]))
+                return false;
+        return true;
+    }
+    return atom_eq(formal, type);
+}
+
+static bool he_written_call_fits(Space *space, Atom *call, Atom *signature,
+                                 uint32_t mask, uint32_t depth);
+
+static HeWrittenType he_written_type(Space *space, Atom *argument,
+                                     uint32_t depth, Atom **type) {
+    *type = NULL;
+    switch (argument->kind) {
+    case ATOM_VAR:
+        return HE_WRITTEN_UNDEFINED;
+    case ATOM_GROUNDED:
+        *type = he_written_grounded_type(argument);
+        return *type ? HE_WRITTEN_TYPE : HE_WRITTEN_UNKNOWN;
+    case ATOM_SYMBOL: {
+        /* A token HE's reader replaces by its value is that value. */
+        Atom *bound = registry_lookup_atom(argument);
+        if (bound && bound->kind == ATOM_GROUNDED) {
+            *type = he_written_grounded_type(bound);
+            return *type ? HE_WRITTEN_TYPE : HE_WRITTEN_UNKNOWN;
+        }
+        if (bound)
+            return HE_WRITTEN_UNKNOWN;
+        return he_head_facts(space, atom_symbol_current_id(argument))
+                .declares_type ? HE_WRITTEN_UNKNOWN : HE_WRITTEN_UNDEFINED;
+    }
+    case ATOM_EXPR: {
+        if (argument->expr.len == 0u)
+            return HE_WRITTEN_UNDEFINED;
+        SymbolId head = atom_head_symbol_id(argument);
+        if (head == SYMBOL_ID_NONE)
+            return HE_WRITTEN_UNKNOWN;
+        HeHeadFacts facts = he_head_facts(space, head);
+        if (facts.value_typed || !facts.no_expression_rows)
+            return HE_WRITTEN_UNKNOWN;
+        if (!facts.function_typed)
+            return HE_WRITTEN_UNDEFINED;
+        Atom *signature = NULL;
+        if ((facts.several_functions &&
+             !symbol_id_is_builtin_for(head, CETTA_LANGUAGE_HE)) ||
+            he_head_arity_signatures(space, head, argument->expr.len - 1u,
+                                     &signature) != 1u || !signature)
+            return HE_WRITTEN_UNKNOWN;
+        uint32_t mask = g_he_arity_last_written_mask;
+        Atom *range = signature->expr.elems[signature->expr.len - 1u];
+        if (atom_has_vars(range) ||
+            !he_written_call_fits(space, argument, signature, mask, depth + 1u))
+            return HE_WRITTEN_UNKNOWN;
+        *type = range;
+        return HE_WRITTEN_TYPE;
+    }
+    default:
+        return HE_WRITTEN_UNKNOWN;
+    }
+}
+
+/* Whether HE's check of a call with `signature` admits its written
+ * arguments, decided without inference (he_written_type): false where that
+ * is not so decided, which the full check then decides. */
+static bool he_written_call_fits(Space *space, Atom *call, Atom *signature,
+                                 uint32_t mask, uint32_t depth) {
+    if (depth > 4u || call->expr.len != signature->expr.len - 1u)
+        return false;
+    HeWrittenUnifier unifier = {.len = 0u, .held = 0u};
+    bool fits = true;
+    for (CettaExprIndex i = 1u; fits && i < call->expr.len; i++) {
+        if (i < 32u && !(mask & (UINT32_C(1) << i)))
+            continue;
+        Atom *argument = call->expr.elems[i];
+        Atom *formal = signature->expr.elems[i];
+        if (atom_is_symbol_id(formal, g_builtin_syms.atom) ||
+            atom_is_symbol_id(formal, g_builtin_syms.undefined_type))
+            continue;
+        if (atom_is_symbol_id(formal, g_builtin_syms.expression)) {
+            fits = argument->kind == ATOM_EXPR;
+            continue;
+        }
+        if (atom_is_symbol_id(formal, g_builtin_syms.symbol)) {
+            fits = argument->kind == ATOM_SYMBOL;
+            continue;
+        }
+        if (atom_is_symbol_id(formal, g_builtin_syms.grounded)) {
+            fits = argument->kind == ATOM_GROUNDED;
+            continue;
+        }
+        if (atom_is_symbol_id(formal, g_builtin_syms.variable)) {
+            fits = argument->kind == ATOM_VAR;
+            continue;
+        }
+        /* A state is (StateMonad τ), τ its value's type. */
+        if (argument->kind == ATOM_GROUNDED &&
+            argument->ground.gkind == GV_STATE && formal->kind == ATOM_EXPR &&
+            formal->expr.len == 2u &&
+            atom_is_symbol_named(formal->expr.elems[0], "StateMonad")) {
+            StateCell *cell = (StateCell *)argument->ground.ptr;
+            Atom *content = NULL;
+            if (unifier.held < 4u &&
+                state_cell_snapshot_acquire(cell,
+                                            &unifier.snapshots[unifier.held])) {
+                content = unifier.snapshots[unifier.held++].content_type;
+            } else {
+                fits = false;
+                continue;
+            }
+            fits = !content || he_written_match(&unifier,
+                formal->expr.elems[1], content);
+            continue;
+        }
+        /* A literal at a literal formal fits by its kind. */
+        if (argument->kind == ATOM_GROUNDED && he_value_checked_formal(formal)) {
+            fits = he_value_fits_literal_formal(argument, formal);
+            continue;
+        }
+        Atom *type = NULL;
+        HeWrittenType kind = he_written_type(space, argument, depth, &type);
+        fits = kind == HE_WRITTEN_UNDEFINED ||
+            (kind == HE_WRITTEN_TYPE &&
+             he_written_match(&unifier, formal, type));
+    }
+    for (uint32_t i = 0u; i < unifier.held; i++)
+        state_cell_snapshot_release(&unifier.snapshots[i]);
+    return fits;
+}
+
 /* Whether HE's check of a library operation's call refuses its written
- * arguments, which it reads before the operation runs
- * (check_if_function_type_is_applicable): an argument that is no expression
- * where the signature takes an Expression is refused, and the full check
- * publishes the call's errors, arguments before range.  Other arguments the
- * operation's own evaluation checks. */
+ * arguments, which it reads before the operation runs and before any of
+ * them is evaluated (check_if_function_type_is_applicable): where an
+ * argument may be refused, the full check publishes the call's errors,
+ * arguments before range. */
 static bool he_call_arguments_refused(Space *space, Arena *arena, Atom *call,
                                       Atom *expected, int fuel,
                                       const Bindings *env, OutcomeSet *os) {
     SymbolId head = atom_head_symbol_id(call);
-    if (head == SYMBOL_ID_NONE ||
+    if (head == SYMBOL_ID_NONE || call->expr.len < 2u ||
         !symbol_id_is_builtin_for(head, CETTA_LANGUAGE_HE))
         return false;
-    bool atomic = false;
-    for (CettaExprIndex i = 1u; !atomic && i < call->expr.len; i++)
-        atomic = call->expr.elems[i]->kind != ATOM_EXPR &&
-            call->expr.elems[i]->kind != ATOM_VAR;
     Atom *signature = NULL;
-    if (!atomic ||
-        he_head_arity_signatures(space, head, call->expr.len - 1u,
+    if (he_head_arity_signatures(space, head, call->expr.len - 1u,
                                  &signature) != 1u || !signature)
         return false;
-    bool refused_kind = false;
-    for (CettaExprIndex i = 1u; !refused_kind && i < call->expr.len; i++)
-        refused_kind = atom_is_symbol_id(signature->expr.elems[i],
-                                         g_builtin_syms.expression) &&
-            call->expr.elems[i]->kind != ATOM_EXPR &&
+    /* Only an argument at a formal that may refuse it is read. */
+    uint32_t mask = g_he_arity_last_written_mask;
+    const HeAritySignatures *plan = g_he_arity_last_slot;
+    /* Each argument plainly of its formal's class (a variable; a literal of
+     * the literal type; a space; an atom of the meta-type) fits: nothing
+     * the check reads can refuse the call. */
+    if (plan && plan->classes_complete) {
+        bool plain = true;
+        for (CettaExprIndex i = 1u; plain && i < call->expr.len; i++) {
+            Atom *argument = call->expr.elems[i];
+            if (argument->kind == ATOM_VAR)
+                continue;
+            switch ((HeFormalClass)plan->classes[i - 1u]) {
+            case HE_FORMAL_SKIP:
+                break;
+            case HE_FORMAL_NUMBER:
+                plain = argument->kind == ATOM_GROUNDED &&
+                    (argument->ground.gkind == GV_INT ||
+                     argument->ground.gkind == GV_FLOAT ||
+                     argument->ground.gkind == GV_BIGINT ||
+                     argument->ground.gkind == GV_RATIONAL);
+                break;
+            case HE_FORMAL_STRING:
+                plain = argument->kind == ATOM_GROUNDED &&
+                    argument->ground.gkind == GV_STRING;
+                break;
+            case HE_FORMAL_BOOL:
+                plain = (argument->kind == ATOM_GROUNDED &&
+                         argument->ground.gkind == GV_BOOL) ||
+                    is_true_atom(argument) || is_false_atom(argument);
+                break;
+            case HE_FORMAL_SPACE:
+                plain = argument->kind == ATOM_GROUNDED &&
+                    argument->ground.gkind == GV_SPACE;
+                break;
+            case HE_FORMAL_EXPRESSION:
+                plain = argument->kind == ATOM_EXPR;
+                break;
+            case HE_FORMAL_SYMBOL:
+                plain = argument->kind == ATOM_SYMBOL;
+                break;
+            case HE_FORMAL_GROUNDED:
+                plain = argument->kind == ATOM_GROUNDED;
+                break;
+            default:
+                plain = false;
+                break;
+            }
+        }
+        if (plain)
+            return false;
+    }
+    bool candidate = false;
+    for (CettaExprIndex i = 1u; !candidate && i < call->expr.len; i++)
+        candidate = (i >= 32u || (mask & (UINT32_C(1) << i))) &&
             call->expr.elems[i]->kind != ATOM_VAR;
-    if (!refused_kind)
+    if (!candidate)
         return false;
-    HeHeadFacts facts = he_head_facts(space, head);
-    if (facts.value_typed || !facts.no_expression_rows)
+    /* Arguments whose types are read without inference and fit: the check
+     * admits the call (he-dtt's dependent signatures take the full check). */
+    if (!eval_he_dtt_active() &&
+        he_written_call_fits(space, call, signature, mask, 0u))
+        return false;
+    /* Grounded values at formals that share variables are decided
+     * together: their types meet their formals under one binding. */
+    bool may_refuse = false, joint = false;
+    for (CettaExprIndex i = 1u; !may_refuse && i < call->expr.len; i++) {
+        Atom *argument = call->expr.elems[i];
+        Atom *formal = signature->expr.elems[i];
+        if (argument->kind == ATOM_GROUNDED && atom_has_vars(formal) &&
+            he_formal_variable_shared(signature, i, formal)) {
+            joint = true;
+            continue;
+        }
+        may_refuse = he_written_argument_may_refuse(space, signature, i,
+                                                    argument);
+    }
+    if (!may_refuse && joint) {
+        Arena scratch;
+        arena_init(&scratch);
+        Bindings unifier;
+        bindings_init(&unifier);
+        for (CettaExprIndex i = 1u; !may_refuse && i < call->expr.len; i++) {
+            Atom *argument = call->expr.elems[i];
+            Atom *formal = signature->expr.elems[i];
+            if (argument->kind != ATOM_GROUNDED || !atom_has_vars(formal))
+                continue;
+            Atom *type = get_grounded_type(&scratch, argument);
+            may_refuse = !type ||
+                atom_is_symbol_id(type, g_builtin_syms.undefined_type) ||
+                !match_atoms(formal, type, &unifier, &scratch);
+        }
+        bindings_free(&unifier);
+        arena_free(&scratch);
+    }
+    if (!may_refuse || he_call_typed_beside(space, arena, call))
         return false;
     Atom *fresh = cetta_instantiate_frame_syntax(arena, signature);
     ApplicabilityErrors errors;
@@ -3700,14 +4220,25 @@ static bool he_open_term_reaches_rows(void *context, Space *space,
 /* Whether `value`'s type is declared, which an equality over it then
  * takes (CettaOpenEquationRuntime.he_value_typed): a declared symbol other
  * than a truth value, or an expression HE does not evaluate as a tuple
- * (he_value_is_tuple). */
+ * (he_value_is_tuple).  An unmarked expression the run took as data may be
+ * one HE evaluated as written, which then carries its mark and is cast by
+ * its typing: unless its head is a symbol nothing declares, which types it
+ * %Undefined%, the run leaves it to the host (withdrawal decides exactly). */
 static bool he_open_value_typed(void *context, Space *space, Atom *value) {
     (void)context;
     if (!space || !value || is_true_atom(value) || is_false_atom(value))
         return false;
     if (value->kind == ATOM_SYMBOL)
         return he_head_facts(space, atom_symbol_current_id(value)).declares_type;
-    return value->kind == ATOM_EXPR && !he_value_is_tuple(space, value);
+    if (value->kind != ATOM_EXPR || value->expr.len == 0u)
+        return false;
+    if (!he_value_is_tuple(space, value))
+        return true;
+    SymbolId head = atom_head_symbol_id(value);
+    if (head == SYMBOL_ID_NONE)
+        return true;
+    HeHeadFacts facts = he_head_facts(space, head);
+    return facts.value_typed || !facts.no_expression_rows;
 }
 
 static bool he_argument_formals_read(Space *space, Arena *arena,

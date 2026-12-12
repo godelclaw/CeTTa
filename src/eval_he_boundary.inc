@@ -742,21 +742,28 @@ static void he_raw_collect(Space *s, Arena *a, Atom *atom, int fuel,
     } else if (he_compat_host_read_raw(s, a, atom, &env, NULL, &raw,
                                       &unused_type)) {
         invoked = true;
-    } else if (head == g_builtin_syms.get_type &&
-               (nargs == 1u || nargs == 2u)) {
+    } else if ((head == g_builtin_syms.get_type &&
+                (nargs == 1u || nargs == 2u)) ||
+               (head == g_builtin_syms.get_type_space && nargs == 2u)) {
+        /* get-type-space is HE's grounded (-> SpaceType Atom Atom): its
+         * space first, then the atom it types there. */
+        bool spaced = head == g_builtin_syms.get_type_space;
         Space *typed_space = s;
         Atom *error = NULL;
         if (nargs == 2u)
             typed_space = eval_get_type_space_argument(
-                a, atom, expr_arg(atom, 1), &error);
+                a, atom, expr_arg(atom, spaced ? 0u : 1u), &error);
+        if (!typed_space && spaced)
+            error = atom_error(a, atom, atom_symbol(a,
+                "get-type-space expects a space as the first argument"));
         Atom **types = NULL;
         uint32_t count = 0u;
         CettaEvalCompletion completion = CETTA_EVAL_INCOMPLETE_HOST_FAILURE;
         if (!typed_space) {
             outcome_set_add(&raw, error, &env);
         } else if (!eval_get_type_intrinsic_answers(
-                typed_space, a, expr_arg(atom, 0), NULL, fuel, &types, &count,
-                &completion)) {
+                typed_space, a, expr_arg(atom, spaced ? 1u : 0u), NULL, fuel,
+                &types, &count, &completion)) {
             free(types);
             outcome_set_free(&raw);
             eval_mark_incomplete(completion);

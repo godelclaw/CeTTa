@@ -8071,6 +8071,7 @@ struct CettaOpenEquationCursor {
     /* value_reducible's answers for symbols, which hold for the cursor's
      * life: the calls it runs add no rule. */
     struct {
+        const Space *space;
         SymbolId symbol;
         bool reducible;
     } symbol_reducible[64];
@@ -10238,10 +10239,12 @@ static bool oem_row_part_reducible(CettaOpenEquationCursor *cursor,
         return cursor->runtime.value_reducible(cursor->runtime.context,
                                                space, part);
     uint32_t slot = (uint32_t)((uint64_t)atom_symbol_current_id(part) * 2654435761u) & 63u;
-    if (cursor->symbol_reducible[slot].symbol == atom_symbol_current_id(part))
+    if (cursor->symbol_reducible[slot].symbol == atom_symbol_current_id(part) &&
+        cursor->symbol_reducible[slot].space == space)
         return cursor->symbol_reducible[slot].reducible;
     bool reducible = cursor->runtime.value_reducible(cursor->runtime.context,
                                                      space, part);
+    cursor->symbol_reducible[slot].space = space;
     cursor->symbol_reducible[slot].symbol = atom_symbol_current_id(part);
     cursor->symbol_reducible[slot].reducible = reducible;
     return reducible;
@@ -10827,12 +10830,15 @@ static OemRun oem_joint_next_leg(OemJointRows *join, uint32_t leg) {
         CettaExprLen flat_len = 0u;
         bool flat = oem_flat_pattern_variables(cursor, pattern, positions,
                                                &position_count, &flat_len);
+        /* A row part is evaluated where the template runs: in the
+         * program's space, whatever space the rows come from. */
+        Space *evaluation = join->program->space;
         for (uint32_t index = 0u; index < len; index++) {
             Atom *row = rows[index];
             if (flat && row->kind == ATOM_EXPR && row->expr.len == flat_len
-                    ? oem_row_positions_reducible(cursor, join->space, row,
+                    ? oem_row_positions_reducible(cursor, evaluation, row,
                                                   positions, position_count)
-                    : oem_row_bound_part_reducible(cursor, join->space,
+                    : oem_row_bound_part_reducible(cursor, evaluation,
                                                    pattern, row, 0u))
                 return OEM_RUN_DECLINED;
         }
@@ -11282,19 +11288,23 @@ static inline __attribute__((always_inline)) OemRun oem_match_step_mode(
             : pattern_borrowed && oem_template_flat_variables(
                   cursor, program, locals, step->pattern, positions,
                   &position_count, &flat_len);
+        /* A row part is evaluated where the template runs: in the
+         * program's space, whatever space the rows come from. */
+        Space *evaluation = program->space;
         for (uint32_t index = 0u; index < len; index++) {
             Atom *row = rows->rows[index];
             if (flat && row->kind == ATOM_EXPR && row->expr.len == flat_len
-                    ? oem_row_positions_reducible(cursor, space, row,
+                    ? oem_row_positions_reducible(cursor, evaluation, row,
                                                   positions, position_count)
                     : pattern
-                    ? oem_row_bound_part_reducible(cursor, space, pattern,
+                    ? oem_row_bound_part_reducible(cursor, evaluation, pattern,
                                                    row, 0u)
                     : pattern_borrowed
                     ? oem_template_bound_part_reducible(cursor, program, locals,
-                                                       step->pattern, space, row, 0u)
+                                                       step->pattern, evaluation,
+                                                       row, 0u)
                     : cursor->runtime.value_reducible(
-                          cursor->runtime.context, space, row))
+                          cursor->runtime.context, evaluation, row))
             {
                 /* A run that withdraws on an error is evaluated again from
                  * its source: it withdraws before the rows' code runs, as it

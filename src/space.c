@@ -17961,8 +17961,12 @@ Atom *get_grounded_type(Arena *a, Atom *atom) {
         Atom *content_type = held ? snapshot.content_type : cell->content_type;
         Atom *owned_type = held && content_type ? atom_deep_copy(a, content_type) : content_type;
         Atom *result;
-        if (eval_current_uses_rust_he_compat_semantics &&
-            eval_current_uses_rust_he_compat_semantics())
+        /* HE types a state by its value's type, %Undefined% for a value
+         * with none, which get-state's (StateMonad $t) then reads. */
+        if ((eval_current_uses_rust_he_compat_semantics &&
+             eval_current_uses_rust_he_compat_semantics()) ||
+            (eval_current_language_id &&
+             eval_current_language_id() == CETTA_LANGUAGE_HE))
             result = atom_expr2(a, atom_symbol_literal(a, "StateMonad"),
                 owned_type ? owned_type : atom_undefined_type(a));
         else

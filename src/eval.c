@@ -4858,6 +4858,46 @@ static Atom *guard_mork_space_syntax(Arena *a, Atom *call, Space *space,
     return mork_space_syntax_error(a, call, syntax, explicit_syntax);
 }
 
+static bool petta_space_expression_is_algebra(const Atom *expression);
+
+/* A computed space argument evaluated once, which every read of it after
+ * (the handle guard, the lookup, a collection of its spaces) then reads:
+ * itself where it is no computation (a name, a value, a space algebra),
+ * else its one answer, or a superpose of its answers, which evaluate again
+ * to themselves. */
+static bool space_argument_is_computed(Arena *a, Atom *space_ref) {
+    if (!g_registry || !space_ref || space_ref->kind != ATOM_EXPR ||
+        space_ref->expr.len == 0u ||
+        petta_space_expression_is_algebra(space_ref))
+        return false;
+    uint64_t id = 0;
+    Atom *direct = resolve_registry_refs(a, space_ref);
+    return direct && direct->kind != ATOM_GROUNDED &&
+        !cetta_native_handle_arg(direct, "mork-space", &id) &&
+        !resolve_registry_space_payload(g_registry, direct);
+}
+
+static Atom *space_argument_evaluated_once(Space *s, Arena *a,
+                                           Atom *space_ref, int fuel) {
+    if (!space_argument_is_computed(a, space_ref))
+        return space_ref;
+    ResultSet rs;
+    result_set_init(&rs);
+    metta_eval(s, a, NULL, space_ref, fuel, &rs);
+    Atom *carried = NULL;
+    if (rs.len == 1u) {
+        carried = rs.items[0];
+    } else {
+        Atom *alternatives = atom_expr(a, rs.items, rs.len);
+        carried = alternatives
+            ? atom_expr2(a, atom_symbol_id(a, g_builtin_syms.superpose),
+                         alternatives)
+            : NULL;
+    }
+    result_set_free(&rs);
+    return carried ? carried : space_ref;
+}
+
 static Atom *guard_mork_handle_syntax(Space *s, Arena *a, Atom *call,
                                        Atom *space_expr, int fuel,
                                        const char *syntax,
@@ -12368,9 +12408,12 @@ static bool dispatch_native_space_mutation(Space *s, Arena *a, Atom *head,
     cetta_shared_transition_guard_enter(&shared_transition);
 
     Atom *call = make_call_expr(a, head, args, nargs);
-    Atom *space_ref = args[0];
-    Atom *payload = args[1];
     const int fuel = eval_get_default_fuel();
+    /* Every read below reads the space argument's answers. */
+    Atom *space_ref = space_argument_evaluated_once(s, a, args[0], fuel);
+    Atom *payload = args[1];
+    Atom *read_args[2] = {space_ref, payload};
+    args = read_args;
     const char *syntax = is_add ? "add-atom" : "remove-atom";
     const char *explicit_syntax = is_add ? "mork:add-atom" : "mork:remove-atom";
     SymbolId explicit_head_id = is_add ? g_builtin_syms.mork_add_atom
@@ -12575,9 +12618,14 @@ static bool dispatch_native_invocation(Space *s, Arena *a,
             break;
         }
     }
+    Atom *size_args[1];
     if (head && atom_is_symbol_id(head, g_builtin_syms.size) &&
         nargs == 1) {
         Atom *call = make_call_expr(a, head, args, nargs);
+        /* Every read below reads the space argument's answers. */
+        size_args[0] = space_argument_evaluated_once(s, a, args[0],
+                                                     eval_get_default_fuel());
+        args = size_args;
         if (generic_mork_handle_sugar_allowed(
                 s, a, args[0], eval_get_default_fuel())) {
             Atom *resolved = resolve_registry_refs(a, args[0]);
@@ -16148,6 +16196,10 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
 static bool he_value_is_tuple(Space *space, const Atom *value);
 static bool he_head_typings_beside(Space *space, SymbolId head);
 static bool he_head_value_typed(Space *space, SymbolId head);
+static bool he_minimal_instruction(Atom *atom);
+static uint32_t he_arity_last_space_mask(void);
+static bool he_head_errors_beside(Space *space, SymbolId head);
+static bool he_head_function_typed(Space *space, SymbolId head);
 static bool he_canonical_query_closed(bool source_closed);
 static bool he_canonical_caller_schedule(Space *s, Arena *a, Atom *type,
     Atom *atom, int fuel, const Bindings *prefix,
@@ -24314,13 +24366,20 @@ static inline __attribute__((always_inline)) PreparedFoldResult prepared_unary_c
         observation == PREPARED_UNARY_SELECT_TRUE_SOURCES
             ? PREPARED_UNARY_COLLECTION_FILTER
             : PREPARED_UNARY_COLLECTION_MAP;
+    Atom *authored_body = body_expression;
     body_expression = prepared_full_demand_body(
         s, result_arena, body_expression, outer_environment);
+    /* HE's library hands the callback to chain, as minimal MeTTa: an
+     * instruction there takes its own steps (eval takes one), where the
+     * prepared program reads its operand in full. */
+    bool minimal_callback = eval_current_language_id() == CETTA_LANGUAGE_HE &&
+        body_expression == authored_body && body_expression &&
+        he_minimal_instruction(body_expression);
     if (source_items_out)
         *source_items_out = NULL;
     if (result_out)
         *result_out = NULL;
-    if (!s || !result_arena || !items || !item_binder ||
+    if (!s || !result_arena || !items || !item_binder || minimal_callback ||
         !body_expression || !result_out || fuel >= 0 ||
         item_binder->kind != ATOM_VAR ||
         hyperpose_atom_has_thread_local_resource(items) ||
@@ -28437,6 +28496,12 @@ static bool try_effect_batch_append_let_units(Space *s, Arena *a,
 
     Atom *space_ref = bindings_apply_if_vars(outer_env, a, effect.space_ref);
     space_ref = resolve_registry_refs(a, space_ref);
+    /* A batch that may decline reads no computed space argument: the route
+     * it declines to evaluates that argument once. */
+    if (space_argument_is_computed(a, space_ref)) {
+        result_set_free(&ctx.errors);
+        return false;
+    }
     ctx.effect.template_atom =
         bindings_apply_if_vars(outer_env, a, effect.template_atom);
     ctx.direct_template_instantiation =
@@ -32799,6 +32864,12 @@ static Atom *he_application_error_declared_formal(Arena *a, Atom *subject,
  * malloc'd array; more combinations than the bound mark the evaluation
  * incomplete rather than reading as none. */
 #define HE_TUPLE_TYPINGS_BOUND 65536u
+static uint32_t he_application_typings(Space *s, Arena *a, Atom *subject,
+                                       bool as_types, bool all_errors,
+                                       bool *applicable,
+                                       bool *values, Atom ***results,
+                                       uint32_t *result_count,
+                                       Atom ***errors);
 static uint32_t he_tuple_typings(Space *s, Arena *a, Atom *subject,
                                  Atom ***out) {
     *out = NULL;
@@ -32829,6 +32900,33 @@ static uint32_t he_tuple_typings(Space *s, Arena *a, Atom *subject,
                 (i == 0u && is_function_type(types[t])))
                 continue;
             types[kept++] = types[t];
+        }
+        /* A field's typings include the errors of the signatures of its
+         * head that refuse it, each read as that function type
+         * (AtomType::as_atom, types.rs ExprTypeInfoBuilder::next_tuple). */
+        Atom *field = subject->expr.elems[i];
+        SymbolId field_head = i > 0u ? atom_head_symbol_id(field)
+                                     : SYMBOL_ID_NONE;
+        if (field_head != SYMBOL_ID_NONE && field->kind == ATOM_EXPR &&
+            he_head_function_typed(s, field_head)) {
+            bool applicable = false, values = false;
+            Atom **results = NULL, **errors = NULL;
+            uint32_t result_count = 0u;
+            uint32_t failed = he_application_typings(s, a, field, true, true,
+                &applicable, &values, &results, &result_count, &errors);
+            Atom **grown = failed
+                ? cetta_malloc(sizeof(Atom *) * ((size_t)kept + failed))
+                : NULL;
+            if (grown) {
+                if (kept)
+                    memcpy(grown, types, sizeof(Atom *) * kept);
+                memcpy(grown + kept, errors, sizeof(Atom *) * failed);
+                free(types);
+                types = grown;
+                kept += failed;
+            } else if (failed) {
+                eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
+            }
         }
         choices[i] = types;
         counts[i] = kept;
@@ -32866,7 +32964,8 @@ static uint32_t he_tuple_typings(Space *s, Arena *a, Atom *subject,
 }
 
 static uint32_t he_application_typings(Space *s, Arena *a, Atom *subject,
-                                       bool as_types, bool *applicable,
+                                       bool as_types, bool all_errors,
+                                       bool *applicable,
                                        bool *values, Atom ***results,
                                        uint32_t *result_count,
                                        Atom ***errors) {
@@ -32945,7 +33044,13 @@ static uint32_t he_application_typings(Space *s, Arena *a, Atom *subject,
             *result_count = contracts.len;
         }
     }
-    uint32_t total = *applicable || !functions ? 0u : found.len;
+    /* At the call's own check an argument's error typings are branches
+     * beside its other typings, which HE's metta keeps only where no branch
+     * succeeds; within another written application (types.rs) HE-fixed
+     * drops them where a signature applies. */
+    uint32_t total = !functions ||
+            (*applicable && !all_errors && g_he_application_typing_depth != 0u)
+        ? 0u : found.len;
     if (total) {
         *errors = arena_alloc(a, sizeof(Atom *) * total);
         if (*errors)
@@ -32994,8 +33099,13 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
         bool nested = g_he_application_typing_depth != 0u;
         bool as_types = main && nested;
         SymbolId head = atom_head_symbol_id(subject);
-        bool beside_kind = head != SYMBOL_ID_NONE &&
-            he_head_typings_beside(application->space, head);
+        /* A computed head (an application in head position) is typed by
+         * its own typings, value and function types alike, as a symbol's. */
+        bool computed_head = head == SYMBOL_ID_NONE && subject->expr.len &&
+            subject->expr.elems[0]->kind == ATOM_EXPR;
+        bool beside_kind = computed_head || (head != SYMBOL_ID_NONE &&
+            (he_head_typings_beside(application->space, head) ||
+             (!nested && he_head_errors_beside(application->space, head))));
         if (count && !beside_kind)
             return count;
         bool applicable = false;
@@ -33004,11 +33114,12 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
         uint32_t result_count = 0u;
         Atom **errors = NULL;
         uint32_t error_count = he_application_typings(application->space,
-            application->arena, subject, as_types, &applicable, &values,
+            application->arena, subject, as_types, false, &applicable, &values,
             &results, &result_count, &errors);
         Atom **tuple = NULL;
-        uint32_t tuples = head != SYMBOL_ID_NONE &&
-            he_head_value_typed(application->space, head)
+        uint32_t tuples = (head != SYMBOL_ID_NONE
+                ? he_head_value_typed(application->space, head)
+                : computed_head && values)
             ? he_tuple_typings(application->space, application->arena,
                                subject, &tuple)
             : 0u;
@@ -33035,7 +33146,7 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
             free(tuple);
             free(*types);
             *types = all;
-            if (!as_types && !applicable && error_count && !nested) {
+            if (!as_types && error_count && !nested) {
                 application->beside = errors;
                 application->beside_count = error_count;
             }
@@ -33060,19 +33171,23 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
     application->beside = NULL;
     application->beside_count = 0u;
     if (count && !application->unfinished_count &&
-        g_he_application_typing_depth == 0u &&
-        atom_head_symbol_id(subject) != SYMBOL_ID_NONE &&
-        he_head_typings_beside(application->space,
-                               atom_head_symbol_id(subject))) {
+        g_he_application_typing_depth == 0u && subject &&
+        subject->kind == ATOM_EXPR && subject->expr.len &&
+        (atom_head_symbol_id(subject) != SYMBOL_ID_NONE
+            ? (he_head_typings_beside(application->space,
+                                      atom_head_symbol_id(subject)) ||
+               he_head_errors_beside(application->space,
+                                     atom_head_symbol_id(subject)))
+            : subject->expr.elems[0]->kind == ATOM_EXPR)) {
         bool applicable = false;
         bool values = false;
         Atom **results = NULL;
         uint32_t result_count = 0u;
         Atom **errors = NULL;
         uint32_t error_count = he_application_typings(application->space,
-            application->arena, subject, false, &applicable, &values,
+            application->arena, subject, false, false, &applicable, &values,
             &results, &result_count, &errors);
-        if (error_count && !applicable) {
+        if (error_count) {
             application->beside = errors;
             application->beside_count = error_count;
         }
@@ -38195,7 +38310,9 @@ bool eval_space_mutation_contract_kind(
 
     Bindings empty;
     bindings_init(&empty);
-    Atom *space_ref = call->expr.elems[1];
+    /* Every read below reads the space argument's answers. */
+    Atom *space_ref = space_argument_evaluated_once(root, arena,
+                                                    call->expr.elems[1], fuel);
     Atom *payload = prime_need_persist_space_data(
         arena, call->expr.elems[2], environment);
     payload = payload
@@ -38212,8 +38329,9 @@ bool eval_space_mutation_contract_kind(
     }
     SymbolId explicit_head = is_remove
         ? g_builtin_syms.mork_remove_atom : g_builtin_syms.mork_add_atom;
+    Atom *read_args[2] = {space_ref, call->expr.elems[2]};
     if (!is_add_nodup && emit_generic_mork_handle_native_syntax(
-            root, arena, call, call->expr.elems + 1u, 2u, fuel,
+            root, arena, call, read_args, 2u, fuel,
             explicit_head, outcomes)) {
         return true;
     }
@@ -38505,10 +38623,13 @@ static bool eval_transform_prepare_take(void *context, Atom *space_ref,
     *prepared_out = NULL;
     *stored_out = 0u;
     CettaEvalSession *session = active_eval_session();
+    /* An optimization that may decline reads no computed space argument:
+     * the route it declines to evaluates that argument once. */
     if (eval_current_language_id() != CETTA_LANGUAGE_PETTA ||
         !session || cetta_profile_uses_petta_typing(session->profile) ||
         (g_library_context && g_library_context->petta_static_imports) ||
         !atom_has_vars(atom) ||
+        space_argument_is_computed(host->arena, space_ref) ||
         generic_mork_handle_sugar_allowed(
             host->root, host->arena, space_ref, host->fuel))
         return false;
@@ -47305,8 +47426,10 @@ handle_match_kernel(Space *s, Arena *a, Atom *atom, Atom *type, int fuel,
     if (nargs != 3)
         return false;
 
-    Atom *space_ref = expr_arg(atom, 0);
-    Atom *mork_args[] = { expr_arg(atom, 0), expr_arg(atom, 1), expr_arg(atom, 2) };
+    /* Every read below reads the space argument's answers. */
+    Atom *space_ref = space_argument_evaluated_once(s, a, expr_arg(atom, 0),
+                                                    fuel);
+    Atom *mork_args[] = { space_ref, expr_arg(atom, 1), expr_arg(atom, 2) };
     if (emit_generic_mork_handle_match_syntax(s, a, atom, mork_args, fuel, os)) {
         return true;
     }
@@ -102149,15 +102272,17 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
                 empty);
             return METTA_DISPATCH_HANDLED;
         }
+        /* Every read below reads the space argument's answers. */
+        Atom *space_ref = space_argument_evaluated_once(s, a,
+                                                        expr_arg((*call), 0), fuel);
         if (emit_generic_mork_handle_native_syntax(
-                s, a, (*call), (*call)->expr.elems + 1, nargs, fuel,
+                s, a, (*call), &space_ref, nargs, fuel,
                 g_builtin_syms.lib_mork_space_size, os)) {
             return METTA_DISPATCH_HANDLED;
         }
-        Space *target = resolve_single_space_arg(
-            s, a, expr_arg((*call), 0), fuel);
+        Space *target = resolve_single_space_arg(s, a, space_ref, fuel);
         Atom *mork_handle_error = guard_mork_handle_syntax(
-            s, a, (*call), expr_arg((*call), 0), fuel, "space-len", "mork:size");
+            s, a, (*call), space_ref, fuel, "space-len", "mork:size");
         if (mork_handle_error) {
             ai_publish_error(a, os, mork_handle_error, empty);
             return METTA_DISPATCH_HANDLED;
@@ -102189,18 +102314,22 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
                 empty);
             return METTA_DISPATCH_HANDLED;
         }
+        /* Every read below reads the space argument's answers. */
+        Atom *step_args[2] = {
+            space_argument_evaluated_once(s, a, expr_arg((*call), 0), fuel),
+            nargs == 2 ? expr_arg((*call), 1) : NULL};
         if (emit_generic_mork_handle_native_syntax(
-                s, a, (*call), (*call)->expr.elems + 1, nargs, fuel,
+                s, a, (*call), step_args, nargs, fuel,
                 g_builtin_syms.lib_mork_space_step, os)) {
             return METTA_DISPATCH_HANDLED;
         }
         Atom *mork_handle_error = guard_mork_handle_syntax(
-            s, a, (*call), expr_arg((*call), 0), fuel, "step!", "mork:step!");
+            s, a, (*call), step_args[0], fuel, "step!", "mork:step!");
         if (mork_handle_error) {
             ai_publish_error(a, os, mork_handle_error, empty);
             return METTA_DISPATCH_HANDLED;
         }
-        Space *target = resolve_single_space_arg(s, a, expr_arg((*call), 0), fuel);
+        Space *target = resolve_single_space_arg(s, a, step_args[0], fuel);
         if (!target) {
             ai_publish_error(a, os, space_arg_error(a, (*call),
                 "step! expects a space as its first argument"), empty);
@@ -102526,6 +102655,22 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
                     outcome_set_add(os, atom_unit(a), &vals.items[vi].env);
                 }
             }
+        } else if (language_id == CETTA_LANGUAGE_HE) {
+            /* HE's library defines (add-reduct $dst $atom) as
+             * (add-atom $dst $atom) over $atom's value: a target that is no
+             * space answers add-atom's error for each value. */
+            for (CettaCount vi = 0; vi < vals.len; vi++) {
+                Atom *value = outcome_atom_materialize(a, &vals.items[vi]);
+                if (!value)
+                    break;
+                Atom *added = atom_error(a, atom_expr3(a,
+                        atom_symbol_id(a, g_builtin_syms.add_atom),
+                        expr_arg((*call), 0), value),
+                    atom_symbol(a,
+                        "add-atom expects a space as the first argument"));
+                outcome_set_add(os, atom_is_error(value) ? value : added,
+                                &vals.items[vi].env);
+            }
         }
 
         free(targets);
@@ -102571,7 +102716,9 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
         active_profile_uses_rust_he_compat_semantics())
         return METTA_DISPATCH_GENERIC;
     if (head_id == g_builtin_syms.get_atoms && nargs == 1 && g_registry) {
-        Atom *space_ref = expr_arg((*call), 0);
+        /* Every read below reads the space argument's answers. */
+        Atom *space_ref = space_argument_evaluated_once(s, a,
+                                                        expr_arg((*call), 0), fuel);
         if (emit_generic_mork_handle_atoms_syntax(
                 s, a, (*call), space_ref, fuel, os)) {
             return METTA_DISPATCH_HANDLED;
@@ -102685,7 +102832,9 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
         if (!active_builtin_allowed("count-atoms")) {
             return METTA_DISPATCH_GENERIC;
         }
-        Atom *space_ref = expr_arg((*call), 0);
+        /* Every read below reads the space argument's answers. */
+        Atom *space_ref = space_argument_evaluated_once(s, a,
+                                                        expr_arg((*call), 0), fuel);
         Atom *mork_handle_error = guard_mork_handle_syntax(
             s, a, (*call), space_ref, fuel, "count-atoms", "mork:count-atoms");
         if (mork_handle_error) {
@@ -104517,6 +104666,92 @@ static __attribute__((noinline)) void petta_hyperpose_cooperative_episode(
     petta_worker_state_scope_restore(&worker_state, previous_worker_state);
 }
 
+/* HE evaluates a library operation's argument at a SpaceType formal once,
+ * at that type, before the operation runs (interpreter.rs interpret_args):
+ * an error answers the call, and the operation runs over each value, which
+ * it then reads as written.  Where one value comes back, the call goes on
+ * over it; several each run the call. */
+static bool he_call_space_arguments(Space *s, Arena *a, Atom **call,
+    Atom *expected, int fuel, const Bindings *environment,
+    bool preserve_bindings, OutcomeSet *os) {
+    Atom *c = *call;
+    if (!c || c->kind != ATOM_EXPR || c->expr.len < 2u || atom_has_vars(c))
+        return false;
+    bool computed = false;
+    for (CettaExprIndex i = 1u; !computed && i < c->expr.len; i++)
+        computed = c->expr.elems[i]->kind == ATOM_EXPR &&
+            c->expr.elems[i]->expr.len;
+    SymbolId head = atom_head_symbol_id(c);
+    Atom *signature = NULL;
+    if (!computed || head == SYMBOL_ID_NONE ||
+        !symbol_id_is_builtin_for(head, CETTA_LANGUAGE_HE) ||
+        he_head_arity_signatures(s, head, c->expr.len - 1u,
+                                 &signature) != 1u || !signature)
+        return false;
+    uint32_t space_mask = he_arity_last_space_mask();
+    if (!space_mask)
+        return false;
+    for (CettaExprIndex i = 1u; i < c->expr.len && i < 32u; i++) {
+        Atom *argument = c->expr.elems[i];
+        Atom *formal = signature->expr.elems[i];
+        if (!(space_mask & (UINT32_C(1) << i)) ||
+            argument->kind != ATOM_EXPR || !argument->expr.len ||
+            petta_space_expression_is_algebra(argument))
+            continue;
+        OutcomeSet values;
+        outcome_set_init(&values);
+        eval_for_caller(s, a, formal, argument, fuel, environment,
+                        preserve_bindings, &values);
+        Atom *only = NULL;
+        uint32_t successes = 0u;
+        for (CettaCount k = 0u; k < values.len; k++) {
+            Atom *value = outcome_atom_materialize(a, &values.items[k]);
+            if (!value || atom_is_error(value)) {
+                outcome_set_add_prefixed_outcome(a, os, &values.items[k],
+                    environment, preserve_bindings);
+                continue;
+            }
+            successes++;
+            only = value;
+        }
+        if (successes == 1u && only && !atom_has_vars(only)) {
+            Atom **elems = arena_alloc(a, sizeof(Atom *) * c->expr.len);
+            if (!elems) {
+                outcome_set_free(&values);
+                eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
+                return true;
+            }
+            memcpy(elems, c->expr.elems, sizeof(Atom *) * c->expr.len);
+            elems[i] = only;
+            c = atom_expr(a, elems, c->expr.len);
+            outcome_set_free(&values);
+            if (!c) {
+                eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
+                return true;
+            }
+            continue;
+        }
+        for (CettaCount k = 0u; successes && k < values.len; k++) {
+            Atom *value = outcome_atom_materialize(a, &values.items[k]);
+            if (!value || atom_is_error(value))
+                continue;
+            Atom **elems = arena_alloc(a, sizeof(Atom *) * c->expr.len);
+            if (!elems)
+                break;
+            memcpy(elems, c->expr.elems, sizeof(Atom *) * c->expr.len);
+            elems[i] = value;
+            Atom *branch = atom_expr(a, elems, c->expr.len);
+            if (branch)
+                eval_for_caller(s, a, expected, branch, fuel,
+                                &values.items[k].env, preserve_bindings, os);
+        }
+        outcome_set_free(&values);
+        return true;
+    }
+    *call = c;
+    return false;
+}
+
 /* Sequence operation scratch is local to this dispatch family. */
 static __attribute__((noinline)) MettaDispatchResult metta_sequence_dispatch(
     Space *s, Arena *a, Atom **call, Atom **expected, EvalGcRootFrame *caller_root, int fuel,
@@ -104536,7 +104771,9 @@ static __attribute__((noinline)) MettaDispatchResult metta_sequence_dispatch(
      * Expression range meets only Expression): cdr-atom reached at Number
      * is refused whole. */
     if (language_id == CETTA_LANGUAGE_HE &&
-        he_call_refuses(s, a, *call, *expected, fuel, empty, os))
+        (he_call_refuses(s, a, *call, *expected, fuel, empty, os) ||
+         he_call_space_arguments(s, a, call, *expected, fuel, environment,
+                                 preserve_bindings, os)))
         return METTA_DISPATCH_HANDLED;
     /* ── superpose ─────────────────────────────────────────────────────── */
     if (head_id == g_builtin_syms.superpose) {

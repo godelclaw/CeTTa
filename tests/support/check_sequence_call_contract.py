@@ -38,7 +38,12 @@ def cases(petta, modern):
     for operation in ('car-atom', 'cdr-atom'):
         for value in ('()', '5'):
             source = f'!({operation} {value})\n'
-            if not petta:
+            if not petta and value != '()':
+                # HE's typed check refuses a scalar where the signature
+                # takes an Expression, before the operation runs.
+                expected = (0, wrap(f'(Error ({operation} {value}) '
+                                    '(BadArgType 1 Expression Number))'), '')
+            elif not petta:
                 expected = (0, wrap(f'(Error ({operation} {value}) "{operation} expects a '
                                     'non-empty expression as an argument")'), '')
             elif modern and operation == 'car-atom' and value == '()':

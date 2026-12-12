@@ -385,3 +385,58 @@
 (: cdr-atom Number)
 (= (r5-cdr) (cdr-atom (a b)))
 !(collapse (+ 1 (r5-cdr)))
+; Round 5.
+; A literal tuple passed through a parameter keeps the mark HE's evaluation
+; of the argument set, and is cast by its row.
+(: (r6-foo 1) String)
+(= (r6-i $x) $x)
+(= (r6-f) (+ (r6-i (r6-foo 1)) 1))
+!(collapse (r6-f))
+(= (r6-g1 $x) (+ (r6-i (1 $x)) 1))
+!(collapse (r6-g1 2))
+; A library call's written arguments are checked before any runs.
+(: r6-n (-> Number))
+(= (r6-n) (let $_ (add-atom &self r6-ran) 1))
+!(collapse (add-atom (r6-n) a))
+!(collapse (match &self r6-ran r6-hit))
+!(bind! &r6s (new-state 1))
+!(collapse (change-state! &r6s (add-atom &self r6-ran2)))
+!(get-state &r6s)
+!(collapse (match &self r6-ran2 r6-hit))
+!(collapse (add-reduct 1 (add-atom &self r6-ran3)))
+!(collapse (match &self r6-ran3 r6-hit))
+; A computed space argument is evaluated once, at SpaceType.
+(= (r6-n2) (let $_ (add-atom &self r6-once) 1))
+!(collapse (add-atom (r6-n2) a))
+!(collapse (match &self r6-once r6-hit))
+!(get-type-space (new-space) 1)
+; A range whose variable the arguments fix is read after them.
+(: r6-consumer (-> (StateMonad String) Number))
+(= (r6-consumer $s) 4)
+!(bind! &r6t (new-state 1))
+(= (r6-cw) (change-state! &r6t 2))
+!(collapse (r6-consumer (r6-cw)))
+!(get-state &r6t)
+(= (r6-nw) (new-state 5))
+!(collapse (r6-consumer (r6-nw)))
+; Error typings of an argument's other signatures stand beside its types.
+(: r6-g T)
+(: r6-g (-> Bool Number))
+(: r6-g (-> Number String))
+!(collapse (+ 1 (r6-g 1)))
+(: r6-get-g (-> Number))
+(: r6-get-g (-> (-> Number Number)))
+!(collapse (+ 1 ((r6-get-g) "bad")))
+; An explicit minimal instruction in a map callback takes its own step.
+!(map-atom (1 2) $x (eval (r6-unknown $x)))
+!(map-atom (1 2) $x (eval (get-type-space &self $x)))
+!(collapse (map-atom (1 2) 1 $x))
+; A state holding an untyped value is (StateMonad %Undefined%).
+!(bind! &r6u (new-state (r6-boom 1)))
+!(get-state &r6u)
+; A row typing another call of a library head is no typing of this one: the
+; call is refused by its range before it runs.
+(: (add-atom &self r6-other) String)
+(= (r6-w) (add-atom &self r6-seen))
+!(collapse (+ (r6-w) 1))
+!(collapse (match &self r6-seen r6-hit))

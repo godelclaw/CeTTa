@@ -14438,6 +14438,16 @@ static bool petta_push_evaluated_expression_range_planned(
             written[index] = resolved;
         const PettaPlanNode *element_plan = petta_plan_child(plan, index);
         if (petta_machine_immediate_value(machine, resolved, element_plan)) {
+            /* HE evaluates a written argument: a ground normal expression
+             * comes back marked at every node (he_normal_value), as below. */
+            if (resolved->kind == ATOM_EXPR && resolved->expr.len &&
+                machine->host.normal_data_value && !atom_has_vars(resolved) &&
+                machine->host.normal_data_value(machine->host.context,
+                    machine->space, &machine->heap, resolved)) {
+                resolved = atom_he_evaluated_deep_copy(&machine->heap, resolved);
+                if (!resolved)
+                    return false;
+            }
             ready_elements[index] = resolved;
             continue;
         }
@@ -37290,6 +37300,20 @@ activation_tail_segment:;
             atom_head_symbol_id(data) == SYMBOL_ID_NONE ? 0u : 1u,
             goal->barrier, goal->plan);
     }
+    /* HE's evaluation of a constructor answers it marked as evaluated at
+     * every node (he_normal_value), which a cast at a typed formal reads. */
+    if (machine->host.eager_argument_faults && goal->plan &&
+        goal->plan->role == PETTA_PLAN_DATA && !goal->plan->contains_call &&
+        source->kind == ATOM_EXPR && source->expr.len > 0u) {
+        Atom *data = petta_machine_materialize_activation_source(
+            machine, goal, source);
+        data = data ? atom_he_evaluated_deep_copy(&machine->heap, data) : NULL;
+        if (!data) {
+            *failure = PETTA_MACHINE_STEP_CAPACITY;
+            return false;
+        }
+        return petta_machine_unify(machine, data, goal->second);
+    }
     if (goal->plan &&
         (goal->plan->role == PETTA_PLAN_VALUE ||
          (goal->plan->role == PETTA_PLAN_DATA &&
@@ -37951,6 +37975,45 @@ static bool petta_machine_call_equations(
     free(calls);
     if (petta_machine_relation_slots_ready(
             machine, expression, plan)) {
+        /* HE evaluates a call's arguments before its equations: a call-free
+         * constructor argument comes back marked at every node
+         * (he_normal_value), which a cast of the value then reads. */
+        if (machine->host.eager_argument_faults) {
+            Atom **marked = NULL;
+            for (CettaExprIndex i = 1u; i < expression->expr.len; i++) {
+                Atom *argument = expression->expr.elems[i];
+                if (argument->kind != ATOM_EXPR || argument->expr.len == 0u ||
+                    atom_is_he_evaluated(argument))
+                    continue;
+                Atom *copy = atom_he_evaluated_deep_copy(&machine->heap,
+                                                         argument);
+                if (!copy) {
+                    *failure = PETTA_MACHINE_STEP_CAPACITY;
+                    return false;
+                }
+                if (copy == argument)
+                    continue;
+                if (!marked) {
+                    marked = arena_alloc(&machine->heap,
+                        sizeof(Atom *) * expression->expr.len);
+                    if (!marked) {
+                        *failure = PETTA_MACHINE_STEP_CAPACITY;
+                        return false;
+                    }
+                    memcpy(marked, expression->expr.elems,
+                           sizeof(Atom *) * expression->expr.len);
+                }
+                marked[i] = copy;
+            }
+            if (marked) {
+                expression = atom_expr(&machine->heap, marked,
+                                       expression->expr.len);
+                if (!expression) {
+                    *failure = PETTA_MACHINE_STEP_CAPACITY;
+                    return false;
+                }
+            }
+        }
         BindingsBuilder *builder =
             search_context_builder(&machine->search);
         machine->stats.relation_slot_frame_entries++;
@@ -38731,8 +38794,23 @@ static bool petta_machine_dispatch_solve(
                 petta_machine_he_data_values(machine, goal, false))) {
             machine->stats
                 .constructor_slot_frame_direct_unifications++;
-            return petta_machine_unify(
-                machine, goal->first, goal->second);
+            /* HE's evaluation of a constructor answers it marked as
+             * evaluated at every node (he_normal_value), which the cast at
+             * a typed formal then reads. */
+            Atom *value = goal->first;
+            if (machine->host.eager_argument_faults) {
+                value = petta_machine_apply_bindings(machine,
+                    search_context_bindings(&machine->search),
+                    &machine->heap, goal->first);
+                value = value
+                    ? atom_he_evaluated_deep_copy(&machine->heap, value)
+                    : NULL;
+                if (!value) {
+                    *failure = PETTA_MACHINE_STEP_CAPACITY;
+                    return false;
+                }
+            }
+            return petta_machine_unify(machine, value, goal->second);
         }
         if (!petta_push_data_expression_planned(
                 machine, goal->first, goal->second,
@@ -41329,6 +41407,18 @@ static bool petta_machine_answer_data(
     PettaMachineImpl *machine, Atom *data, Atom *expected) {
     if (atom_structural_has_rational(data))
         return false;
+    /* HE answers an application of a head that computes nothing as the
+     * tuple it evaluated (interpret_tuple), marked as evaluated at every
+     * node (he_normal_value); a cast of the value reads the mark. */
+    if (machine->host.eager_argument_faults && data &&
+        data->kind == ATOM_EXPR && data->expr.len > 0u &&
+        !atom_is_he_evaluated(data)) {
+        data = petta_machine_apply_bindings(machine,
+            search_context_bindings(&machine->search), &machine->heap, data);
+        data = data ? atom_he_evaluated_deep_copy(&machine->heap, data) : NULL;
+        if (!data)
+            return false;
+    }
     return petta_machine_unify(machine, data, expected);
 }
 

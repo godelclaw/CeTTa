@@ -174,11 +174,14 @@ CASES = [
      "(= (select $x) (match &self (row $x $v) (let $w $v ($x $w))))\n"
      "!(let $out (select $caller) ($caller $out))\n",
      "[(1 (1 a)), (1 (1 a)), (2 (2 b))]\n", False),
+    # A typed library call checks its written arguments first: an error
+    # value is ErrorType at the MorkSpace formal (Rust HE answers add-atom's
+    # the same way, BadArgType 1 SpaceType ErrorType).
     ("native-source-fault", "!(import! &self mork)\n"
      "!(bind! &bad (Error bad payload))\n"
      "!(mork:add-atom &bad (edge a b))\n",
      '[()]\n[()]\n[(Error (mork:add-atom (Error bad payload) (edge a b)) '
-     'expected MorkSpace as first argument)]\n', False),
+     '(BadArgType 1 MorkSpace ErrorType))]\n', False),
     ("nop-effects", "(= (producer) (let $u (println! first) 1))\n"
      "(= (producer) (let $u (println! second) 2))\n!(nop (producer))\n",
      "first\nsecond\n[(), ()]\n", False),
