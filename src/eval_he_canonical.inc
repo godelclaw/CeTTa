@@ -2803,9 +2803,7 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                 frame->has_non_functions = true;
                 continue;
             }
-            if ((grounded_op_is_sequence_constructor(head) &&
-                 get_function_arg_count(frame->types[i]) != nargs) ||
-                he_other_builtin_arity(head, nargs, frame->types[i]))
+            if (builtin_other_arity(head, nargs, frame->types[i]))
                 continue;
             frame->has_functions = true;
             if (curried_rank &&

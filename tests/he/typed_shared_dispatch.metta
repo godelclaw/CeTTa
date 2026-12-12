@@ -380,6 +380,13 @@
 (: (r5-fb 1) B)
 (= (r5-eq) (== (r5-fa 1) (r5-fb 1)))
 !(collapse (r5-eq))
+; bind! checks the token before evaluating its value. A space in that
+; position is reported as SpaceType even in the extended profile.
+!(case (bind! &self (add-atom &self r9-ran)) (((Error $call $reason) $reason)))
+!(collapse (match &self r9-ran hit))
+!(case (+ 1 (bind! &self 7)) (((Error $call $reason) $reason)))
+!(bind! &r9-space (new-space))
+!(case (bind! &r9-space 7) (((Error $call $reason) $reason)))
 ; The same equality can compare a typed tuple with () but must still
 ; check a typed peer. Exercise both operand orders.
 (= (r8-eq $xs $other) (== $xs $other))

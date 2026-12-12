@@ -29357,11 +29357,14 @@ static CettaExprLen get_function_arg_count(Atom *ft) {
     return ft->expr.len - 2; /* skip "->" at [0] and ret at [len-1] */
 }
 
-/* The library also has a two-argument extension. It is not a
- * rejected three-argument signature (and conversely). Other arities
- * declared by a program still contribute their own errors. */
-static inline bool he_other_builtin_arity(SymbolId head, CettaExprLen nargs,
-                                          Atom *type) {
+/* A native sequence constructor handles unsupported arities once.
+ * At a supported arity only its matching signatures participate. HE's
+ * two-argument if and filter-atom extensions are likewise separate from
+ * their three-argument forms. Other overloads retain all their errors. */
+static inline bool builtin_other_arity(SymbolId head, CettaExprLen nargs,
+                                        Atom *type) {
+    if (grounded_op_is_sequence_constructor(head))
+        return get_function_arg_count(type) != nargs;
     if (head != g_builtin_syms.filter_atom && head != g_builtin_syms.if_text)
         return false;
     CettaExprLen arity = get_function_arg_count(type);
@@ -33097,8 +33100,16 @@ static uint32_t he_type_eval_infer(void *context, Atom *subject, Atom ***types) 
         application->unfinished_count = 0u;
         application->beside = NULL;
         application->beside_count = 0u;
-        if (eval_current_language_id() != CETTA_LANGUAGE_HE ||
-            !subject || subject->kind != ATOM_EXPR)
+        if (eval_current_language_id() != CETTA_LANGUAGE_HE || !subject)
+            return count;
+        /* A token already bound to a space is not a Symbol. Report
+         * SpaceType here as bind_publish_value does, even in extended
+         * HE, which otherwise distinguishes space kinds. */
+        if (subject->kind == ATOM_GROUNDED && subject->ground.gkind == GV_SPACE &&
+            count == 1u && expr_head_is_id(application->call, g_builtin_syms.bind_bang) &&
+            expr_nargs(application->call) == 2u && expr_arg(application->call, 0u) == subject)
+            (*types)[0] = atom_symbol(application->arena, "SpaceType");
+        if (subject->kind != ATOM_EXPR)
             return count;
         /* A written argument's typings (types.rs get_atom_types): its
          * tuple typings where its head has a value type, then its rows and
@@ -53563,9 +53574,7 @@ handle_dispatch(Space *s, Arena *a, Atom *atom, Atom *etype, int fuel,
                 if (head_name && strcmp(head_name, "id") == 0)
                     continue;
             }
-            if ((grounded_op_is_sequence_constructor(head_id) &&
-                 get_function_arg_count(op_types[ti]) != nargs) ||
-                he_other_builtin_arity(head_id, nargs, op_types[ti]))
+            if (builtin_other_arity(head_id, nargs, op_types[ti]))
                 continue;
             has_func_type = true;
             ApplicabilityErrors errors;

@@ -3625,8 +3625,7 @@ static bool he_atom_has_var_id(const Atom *atom, VarId id) {
 
 /* A native library head can have user-declared alternatives. Check
  * them before calling the native, retaining the refusals only if none
- * applies. The two-argument if and filter-atom are extension signatures,
- * not failed alternatives of an ordinary three-argument call. */
+ * applies. Select the same overloads as both dispatch drivers. */
 static bool he_library_signatures_refused(Space *space, Arena *arena,
     Atom *call, Atom *expected, int fuel, const Bindings *env,
     OutcomeSet *os, Atom *single) {
@@ -3651,7 +3650,7 @@ static bool he_library_signatures_refused(Space *space, Arena *arena,
         if (!is_function_type(type))
             continue;
         if (get_function_arg_count(type) != expr_nargs(call)) {
-            if (he_other_builtin_arity(head, expr_nargs(call), type))
+            if (builtin_other_arity(head, expr_nargs(call), type))
                 continue;
             applicability_errors_push(&errors, atom_error(arena, call,
                 atom_symbol(arena, "IncorrectNumberOfArguments")));
