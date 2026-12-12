@@ -19584,18 +19584,21 @@ static TypeStampSymbol *type_stamps_symbol(SymbolId symbol) {
     return &store->symbols[slot];
 }
 
-/* Whether a node headed by `head` may be typed by its shape: every type row
- * filed under `head` is a declaration of the symbol itself, so no row has an
- * expression with that head as its subject, and no row is headless. */
+bool space_type_rows_have_symbol_heads(Space *s) {
+    if (!s)
+        return false;
+    ensure_ty_ann_index(s);
+    return !s->native.ty_idx_dirty && !s->native.ty_idx.has_open_rows &&
+        s->native.ty_idx.rows.headless.count == 0u;
+}
+
 /* Whether every type row whose subject `head` heads is a declaration of
  * `head` itself: no expression subject headed by it, no open row, no
  * headless row in the space. */
 bool space_type_rows_only_declare(Space *s, SymbolId head) {
     if (!s || head == SYMBOL_ID_NONE)
         return false;
-    ensure_ty_ann_index(s);
-    bool ok = !s->native.ty_idx_dirty && !s->native.ty_idx.has_open_rows &&
-        s->native.ty_idx.rows.headless.count == 0u;
+    bool ok = space_type_rows_have_symbol_heads(s);
     const SpaceHeadChains *rows = &s->native.ty_idx.rows;
     const SpaceHeadChain *chain = ok ? space_head_chains_find(rows, head) : NULL;
     for (uint32_t i = chain ? chain->first : SPACE_HEAD_CHAIN_END;
@@ -19605,11 +19608,7 @@ bool space_type_rows_only_declare(Space *s, SymbolId head) {
 }
 
 bool space_type_rows_type_no_expression_of(Space *s, SymbolId head) {
-    if (!s || head == SYMBOL_ID_NONE)
-        return false;
-    ensure_ty_ann_index(s);
-    if (s->native.ty_idx_dirty || s->native.ty_idx.has_open_rows ||
-        s->native.ty_idx.rows.headless.count != 0u)
+    if (head == SYMBOL_ID_NONE || !space_type_rows_have_symbol_heads(s))
         return false;
     const SpaceHeadChains *rows = &s->native.ty_idx.rows;
     const SpaceHeadChain *chain = space_head_chains_find(rows, head);
@@ -20905,6 +20904,25 @@ static void he_close_supertypes(Space *s, Arena *a, HeTypings *list,
  * supertypes. */
 static void he_declared_typings(Space *s, Arena *a, Atom *atom, HeTypings *out,
                                 CettaTypeInferenceBudget *budget) {
+    /* HE's query for a closed expression can instantiate variables
+     * in a declaration, including those shared with its result type.
+     * Keep the exact declaration service for other languages and for
+     * symbols (in particular the signatures owned by grounded heads). */
+    if (atom->kind == ATOM_EXPR && !atom_has_vars(atom) &&
+        !space_type_rows_type_no_expression_of(s, atom_head_symbol_id(atom))) {
+        Atom *type = atom_var(a, "%he-declared-type");
+        Atom *query = atom_expr3(a, atom_symbol_id(a, g_builtin_syms.colon), atom, type);
+        BindingSet rows;
+        binding_set_init(&rows);
+        space_query_conjunction(s, a, &query, 1u, NULL, &rows);
+        for (CettaCount i = 0u; i < rows.len; ++i) {
+            Atom *value = bindings_apply_if_vars(&rows.items[i], a, type);
+            if (value && !atom_is_symbol_id(value, g_builtin_syms.undefined_type))
+                he_typings_push(out, value, false, HE_TYPING_NO_PARENT, budget);
+        }
+        binding_set_free(&rows);
+        return;
+    }
     Atom **declared = NULL;
     uint32_t n = get_annotated_types(s, a, atom, &declared, budget, NULL);
     for (uint32_t i = 0u; i < n; i++)

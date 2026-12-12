@@ -1710,9 +1710,11 @@ static void he_canonical_resume_state(HeCanonicalFrame *frame) {
     Arena *a = frame->arena;
     if (!frame->phase) {
         frame->phase = 1u;
-        he_canonical_push(HE_CANONICAL_BIND, frame->space, a,
-            expr_arg(frame->atom, 0u), NULL, frame->fuel,
-            NULL, true, &frame->child);
+        Atom *formal = he_state_reference_formal(frame->space, a, frame->atom);
+        HeCanonicalFrame *bind = he_canonical_push(HE_CANONICAL_BIND, frame->space, a,
+            expr_arg(frame->atom, 0u), formal, frame->fuel, NULL, true, &frame->child);
+        if (bind && formal)
+            bind->typed = true;
         return;
     }
     if (frame->phase == 2u) {
@@ -1764,9 +1766,19 @@ static void he_canonical_resume_state(HeCanonicalFrame *frame) {
         else frame->index++;
         return;
     }
+    if (atom_is_legacy_empty_or_error(state_ref)) {
+        if (atom_is_error(state_ref))
+            outcome_set_add_prefixed(a, frame->target, state_ref, &reference->env,
+                                     &frame->env, frame->preserve_bindings);
+        frame->index++;
+        return;
+    }
     if (state_ref->kind != ATOM_GROUNDED || state_ref->ground.gkind != GV_STATE) {
-        ai_publish_prefixed_error(a, frame->target, state_bad_arg_type_error(
-            frame->space, a, frame->atom, 1, state_ref), &reference->env,
+        Atom *error = atom_head_symbol_id(frame->atom) == g_builtin_syms.get_state &&
+            expr_arg(frame->atom, 0u)->kind == ATOM_EXPR
+            ? he_state_reference_error(a, frame->atom, state_ref)
+            : state_bad_arg_type_error(frame->space, a, frame->atom, 1, state_ref);
+        ai_publish_prefixed_error(a, frame->target, error, &reference->env,
             &frame->env, frame->preserve_bindings);
         frame->index++;
         return;
@@ -1777,7 +1789,8 @@ static void he_canonical_resume_state(HeCanonicalFrame *frame) {
         StateTargetGuard read_target = {0};
         state_target_guard_enter(&read_target, cell);
         Atom *value = eval_state_read_value(a, cell);
-        if (value)
+        if (value && !he_state_value_cast(frame->space, a, cell, value,
+                &reference->env, &frame->env, frame->preserve_bindings, frame->target))
             outcome_set_add_prefixed(a, frame->target, value,
                 &reference->env, &frame->env, frame->preserve_bindings);
         frame->index++;
@@ -2474,11 +2487,13 @@ static void he_canonical_dispatch_call(HeCanonicalFrame *frame, Outcome *call) {
         outcome_set_add_existing(sink, call);
         return;
     }
+    if (!frame->selected)
+        source = he_tuple_callback(a, frame->atom, source);
     source = resolve_registry_refs(a, source);
     Atom *return_type = frame->selected ? frame->live[1] : frame->type;
     if (return_type)
         return_type = bindings_apply_if_vars(env, a, return_type);
-    if (he_dispatch_host_read_outcomes(frame->space, a, source, return_type,
+    if (he_dispatch_host_outcomes(frame->space, a, source, return_type,
             frame->fuel, env, frame->preserve_bindings, sink))
         return;
     /* Curried arrows: a computed partial application applied further is
@@ -2777,8 +2792,9 @@ static void he_canonical_resume_dispatch(HeCanonicalFrame *frame) {
                 frame->has_non_functions = true;
                 continue;
             }
-            if (grounded_op_is_sequence_constructor(head) &&
-                get_function_arg_count(frame->types[i]) != nargs)
+            if ((grounded_op_is_sequence_constructor(head) &&
+                 get_function_arg_count(frame->types[i]) != nargs) ||
+                he_other_builtin_arity(head, nargs, frame->types[i]))
                 continue;
             frame->has_functions = true;
             if (curried_rank &&

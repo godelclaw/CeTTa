@@ -2368,6 +2368,8 @@ int space_type_stamps_structural_count(Space *s, Arena *a, Atom *atom);
 const Space *space_type_stamps_run_enter(Space *s);
 void space_type_stamps_run_leave(const Space *outer);
 bool space_type_stamps_has_type(Space *s, Arena *a, Atom *atom, Atom *type);
+/* Whether every declaration has a subject with a known symbol head. */
+bool space_type_rows_have_symbol_heads(Space *s);
 /* Whether every type row whose subject `head` heads declares `head` itself
  * (no expression subject headed by it, no open or headless row). */
 bool space_type_rows_only_declare(Space *s, SymbolId head);

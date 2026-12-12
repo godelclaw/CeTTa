@@ -2592,6 +2592,8 @@ typedef struct {
      * canonical evaluator (the open tier's value_reducible): a value from a
      * row is then cast as HE evaluates it. */
     bool rows_checked;
+    /* get-state alone supplies a fresh (StateMonad $t) demand. */
+    bool state_reference;
 } HeCastAnalysis;
 
 /* Set while the open tier asks whether it may compute an operation in
@@ -2867,6 +2869,12 @@ static HeExpectedCast he_cast_reading(HeCastAnalysis *analysis,
             ? he_expected_cast_at(analysis->space, (Atom *)body,
                                   analysis->expected, analysis->open_expected)
             : he_cast_head(analysis, head, arity, depth + 1u);
+    /* The native contracts produce a state of their argument type.
+     * Its parameter is unconstrained on entry to get-state. */
+    if (analysis->state_reference &&
+        (he_native_new_state_admitted(analysis->space, analysis->arena, body) ||
+         he_native_state_write_admitted(analysis->space, analysis->arena, body)))
+        return HE_CAST_NEUTRAL;
     Atom *range = NULL;
     int declared = he_cast_head_range(analysis, body->expr.elems[0], arity,
                                       &range);
@@ -2954,6 +2962,34 @@ static HeExpectedCast he_cast_head(HeCastAnalysis *analysis, SymbolId head,
     }
     analysis->assumptions = assumption.parent;
     return any ? result : HE_CAST_DECLINE;
+}
+
+/* A native read retains the stored syntax. Evaluate a computed reference
+ * at the declared formal, except when every result of an untyped producer
+ * already meets it. Such producers keep their shared execution route. */
+static Atom *he_state_reference_formal(Space *s, Arena *a, Atom *call) {
+    Atom *ref = expr_arg(call, 0u);
+    if (ref->kind != ATOM_EXPR || eval_current_language_id() != CETTA_LANGUAGE_HE ||
+        atom_head_symbol_id(call) != g_builtin_syms.get_state)
+        return NULL;
+    Atom *signature = NULL;
+    if (he_head_arity_signatures(s, g_builtin_syms.get_state, 1u,
+                                 &signature) != 1u || !signature)
+        return NULL;
+    Atom *formal = cetta_instantiate_frame_syntax(a, signature->expr.elems[1]);
+    SymbolId head = atom_head_symbol_id(ref);
+    if (head != SYMBOL_ID_NONE && !is_grounded_op(head) && !symbol_id_is_builtin(head) &&
+        formal && formal->kind == ATOM_EXPR && formal->expr.len == 2u &&
+        he_execution_type_name(formal->expr.elems[0], "StateMonad") &&
+        formal->expr.elems[1]->kind == ATOM_VAR) {
+        HeHeadFacts facts = he_head_facts(s, head);
+        HeCastAnalysis analysis = {.space = s, .arena = a, .expected = formal,
+            .undefined_checked = true, .state_reference = true};
+        if (facts.has_equations && !facts.declares_type && facts.no_expression_rows &&
+            he_cast_head(&analysis, head, ref->expr.len - 1u, 0u) == HE_CAST_NEUTRAL)
+            return NULL;
+    }
+    return formal;
 }
 
 typedef struct {
@@ -3125,7 +3161,7 @@ static bool he_value_static_type(Space *space, Arena *arena, Atom *value,
         }
     }
     Atom **types = NULL;
-    uint32_t count = eval_get_atom_types_profiled(space, arena, value, &types);
+    uint32_t count = he_value_types(space, arena, value, &types);
     bool one = count == 1u && types[0];
     if (one && !atom_is_symbol_id(types[0], g_builtin_syms.undefined_type) &&
         types[0]->kind != ATOM_VAR)
@@ -3172,7 +3208,7 @@ static void he_value_cast_type(Space *space, Arena *arena, Atom *value,
     if (he_value_static_type(space, arena, value, type) && *type)
         return;
     Atom **types = NULL;
-    uint32_t count = eval_get_atom_types_profiled(space, arena, value, &types);
+    uint32_t count = he_value_types(space, arena, value, &types);
     if (count && types[0] && types[0]->kind != ATOM_VAR &&
         !atom_is_symbol_id(types[0], g_builtin_syms.undefined_type))
         *type = types[0];
@@ -3549,33 +3585,6 @@ static uint32_t he_head_arity_signatures(Space *space, SymbolId head,
     return slot->signatures;
 }
 
-/* Whether HE's check of `call`, evaluated at `expected`, refuses it, where
- * its declared range does not meet that type (an Expression range meets
- * only Expression): its errors, published to `os`, are HE's check's, which
- * reads the arguments before the range (check_if_function_type_is_applicable).
- * The evaluator's own dispatch of a library operation reads it before the
- * operation runs. */
-/* Whether a head's call has typings beside its function types: the head's
- * own value type (a tuple typing), or a type row that types this call
- * whole.  A row for another call of the head is no typing of this one. */
-static bool he_call_typed_beside(Space *space, Arena *arena, Atom *call) {
-    SymbolId head = atom_head_symbol_id(call);
-    HeHeadFacts facts = he_head_facts(space, head);
-    if (facts.value_typed)
-        return true;
-    if (facts.no_expression_rows)
-        return false;
-    Atom *pattern = atom_expr3(arena,
-        atom_symbol_id(arena, g_builtin_syms.colon), call,
-        atom_var(arena, "row-type"));
-    BindingSet rows;
-    if (!pattern || !space_query_bindings(space, arena, pattern, NULL, &rows))
-        return true;
-    bool typed = rows.len > 0u;
-    binding_set_free(&rows);
-    return typed;
-}
-
 static bool he_atom_has_var_id(const Atom *atom, VarId id) {
     if (!atom)
         return false;
@@ -3587,6 +3596,56 @@ static bool he_atom_has_var_id(const Atom *atom, VarId id) {
         if (he_atom_has_var_id(atom->expr.elems[i], id))
             return true;
     return false;
+}
+
+/* A native library head can have user-declared alternatives. Check
+ * them before calling the native, retaining the refusals only if none
+ * applies. The two-argument if and filter-atom are extension signatures,
+ * not failed alternatives of an ordinary three-argument call. */
+static bool he_library_signatures_refused(Space *space, Arena *arena,
+    Atom *call, Atom *expected, int fuel, const Bindings *env,
+    OutcomeSet *os, Atom *single) {
+    SymbolId head = atom_head_symbol_id(call);
+    /* The ordinary dispatcher already combines a tuple branch and
+     * rejected signatures. Only native projections and state creation
+     * implement that branch here instead of running the library body. */
+    if (head != g_builtin_syms.car_atom && head != g_builtin_syms.cdr_atom &&
+        head != g_builtin_syms.new_state && he_head_value_typed(space, head))
+        return false;
+    bool many = !single || (he_head_errors_beside(space, head) &&
+                            !he_grounded_operation(head));
+    Atom **types = NULL;
+    uint32_t count = many
+        ? eval_get_atom_types_profiled(space, arena, call->expr.elems[0], &types)
+        : 1u;
+    ApplicabilityErrors errors;
+    applicability_errors_init(&errors);
+    bool applies = false;
+    for (uint32_t i = 0u; i < count && !applies; i++) {
+        Atom *type = many ? types[i] : single;
+        if (!is_function_type(type))
+            continue;
+        if (get_function_arg_count(type) != expr_nargs(call)) {
+            if (he_other_builtin_arity(head, expr_nargs(call), type))
+                continue;
+            applicability_errors_push(&errors, atom_error(arena, call,
+                atom_symbol(arena, "IncorrectNumberOfArguments")));
+            continue;
+        }
+        Atom *fresh = cetta_instantiate_frame_syntax(arena, type);
+        ApplicabilityTypes contracts;
+        applicability_types_init(&contracts);
+        applies = check_function_applicable(call, fresh,
+            expected ? expected : atom_undefined_type(arena), space, arena, fuel,
+            false, &errors, &contracts, NULL);
+        applicability_types_free(&contracts);
+    }
+    free(types);
+    for (uint32_t i = 0u; !applies && i < errors.len; i++)
+        ai_publish_error(arena, os, ai_type_diagnostic(arena, errors.items[i]), env);
+    bool refused = !applies && errors.len;
+    applicability_errors_free(&errors);
+    return refused;
 }
 
 static bool he_call_range_refuses(Space *space, Arena *arena, Atom *call,
@@ -3639,28 +3698,8 @@ static bool he_call_range_refuses(Space *space, Arena *arena, Atom *call,
         if (!bound)
             return false;
     }
-    /* A call typed beside its function type, by its head's value type or
-     * by a row that types it whole, has those typings too: its range alone
-     * does not refuse it. */
-    if (he_call_typed_beside(space, arena, call))
-        return false;
-    /* Where the comparison of the two does not meet, the full check
-     * decides: it binds the range's variables by the arguments, and reads
-     * a type its evaluation computes (he-dtt). */
-    Atom *fresh = cetta_instantiate_frame_syntax(arena, signature);
-    ApplicabilityErrors errors;
-    applicability_errors_init(&errors);
-    ApplicabilityTypes contracts;
-    applicability_types_init(&contracts);
-    bool applies = check_function_applicable(call, fresh, expected, space,
-        arena, fuel, false, &errors, &contracts, NULL);
-    applicability_types_free(&contracts);
-    for (uint32_t i = 0u; !applies && i < errors.len; i++)
-        ai_publish_error(arena, os, ai_type_diagnostic(arena, errors.items[i]),
-                         env);
-    bool refused = !applies && errors.len;
-    applicability_errors_free(&errors);
-    return refused;
+    return he_library_signatures_refused(space, arena, call, expected,
+                                          fuel, env, os, signature);
 }
 
 /* Whether a written argument has a typing HE reads before its call runs
@@ -3985,8 +4024,11 @@ static bool he_call_arguments_refused(Space *space, Arena *arena, Atom *call,
         !symbol_id_is_builtin_for(head, CETTA_LANGUAGE_HE))
         return false;
     Atom *signature = NULL;
-    if (he_head_arity_signatures(space, head, call->expr.len - 1u,
-                                 &signature) != 1u || !signature)
+    uint32_t count = he_head_arity_signatures(space, head, expr_nargs(call), &signature);
+    if (count > 1u)
+        return he_library_signatures_refused(space, arena, call, expected,
+                                              fuel, env, os, NULL);
+    if (!signature)
         return false;
     /* Only an argument at a formal that may refuse it is read. */
     uint32_t mask = g_he_arity_last_written_mask;
@@ -4083,28 +4125,13 @@ static bool he_call_arguments_refused(Space *space, Arena *arena, Atom *call,
         bindings_free(&unifier);
         arena_free(&scratch);
     }
-    if (!may_refuse || he_call_typed_beside(space, arena, call))
-        return false;
-    Atom *fresh = cetta_instantiate_frame_syntax(arena, signature);
-    ApplicabilityErrors errors;
-    applicability_errors_init(&errors);
-    ApplicabilityTypes contracts;
-    applicability_types_init(&contracts);
-    bool applies = check_function_applicable(call, fresh,
-        expected ? expected : atom_undefined_type(arena), space, arena, fuel,
-        false, &errors, &contracts, NULL);
-    applicability_types_free(&contracts);
-    for (uint32_t i = 0u; !applies && i < errors.len; i++)
-        ai_publish_error(arena, os, ai_type_diagnostic(arena, errors.items[i]),
-                         env);
-    bool refused = !applies && errors.len;
-    applicability_errors_free(&errors);
-    return refused;
+    return may_refuse && he_library_signatures_refused(space, arena, call,
+        expected, fuel, env, os, signature);
 }
 
 /* A signature in the imported prefix is a witness that the written
- * arguments fit. This preflight only refuses a unique signature. Extra
- * declarations therefore cannot turn such a witness into a refusal.
+ * arguments fit. The preflight refuses a call only when every signature
+ * refuses it. Extra declarations cannot invalidate this witness.
  * Remember only these shapes, never a borrowed type or a row pointer. */
 enum {
     HE_LIBRARY_ONCE = 1u,
@@ -4234,9 +4261,13 @@ static bool he_call_refuses(Space *space, Arena *arena, Atom *call,
                             OutcomeSet *os) {
     if (!space || !call || call->kind != ATOM_EXPR || call->expr.len == 0u)
         return false;
-    return he_call_arguments_refused(space, arena, call, expected, fuel, env,
-                                     os) ||
-        he_call_range_refuses(space, arena, call, expected, fuel, env, os);
+    bool refused = he_call_arguments_refused(space, arena, call, expected,
+        fuel, env, os) || he_call_range_refuses(space, arena, call, expected,
+                                                fuel, env, os);
+    /* A value type of the head also permits a tuple branch. A declaration
+     * for the whole call informs the enclosing check, but cannot make the
+     * operation itself applicable. */
+    return refused && !he_head_value_typed(space, atom_head_symbol_id(call));
 }
 
 /* Heads whose bodies are being walked (he_term_reaches_rows). */
@@ -5784,10 +5815,11 @@ static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
     /* A grounded or builtin operation never owns a compiled computation; the
      * admission walk would refuse it at its first term. A match and the
      * collection forms are the builtins the walk judges itself. */
-    if (source_head != SYMBOL_ID_NONE &&
-        (is_grounded_op(source_head) || symbol_id_is_builtin_for(source_head, eval_current_language_id())) &&
-        source_head != g_builtin_syms.match &&
-        !he_execution_collection(source_head))
+    bool structural = source_head == g_builtin_syms.match ||
+        he_execution_collection(source_head);
+    if (!structural && source_head != SYMBOL_ID_NONE &&
+        (is_grounded_op(source_head) ||
+         symbol_id_is_builtin_for(source_head, eval_current_language_id())))
         return false;
     /* Typed ordinary heads are refused by full admission before their
      * closure is visited. Do not first walk their argument/flow trees just
@@ -5795,9 +5827,9 @@ static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
      * the canonical call still observes the current declarations and body. */
     CettaExprLen source_arity = source && source->kind == ATOM_EXPR &&
             source->expr.len ? source->expr.len - 1u : 0u;
-    if (source_head != g_builtin_syms.match &&
+    if (!structural &&
         he_execution_head_requires_canonical(space, source_head, source_arity,
-            false, he_execution_collection(source_head),
+            false, false,
             he_library_stream_aggregate(space, source) != SYMBOL_ID_NONE))
         return false;
     Atom *source_signature = he_dispatch_signature(space, source_head,
@@ -5807,18 +5839,14 @@ static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
         return false;
     /* Such a root gains on the machine only when something in it computes;
      * a match that only builds data is the canonical frame's single query. */
-    if ((source_head == g_builtin_syms.match ||
-         he_execution_collection(source_head)) &&
-        !he_execution_term_computes(space, source))
-        return false;
+    if (structural)
+        return he_execution_term_computes(space, source);
     /* A closed data tuple computes only in its fields.  Each field that is a
      * call meets its own call boundary, where a closed realization is tried
      * before any program is synchronized.  A match and a collection are no
      * data: they compute themselves, judged above. */
     if (source_head != SYMBOL_ID_NONE && !atom_has_vars(source) &&
-        !eval_space_has_equations(space, source_head) &&
-        source_head != g_builtin_syms.match &&
-        !he_execution_collection(source_head))
+        !eval_space_has_equations(space, source_head))
         return false;
     return true;
 }
@@ -5874,6 +5902,10 @@ static bool he_shared_execution_admit_environment(Space *space, Arena *arena,
          !admission.match_bindings_escape && !admission.collected_fresh &&
          !admission.raise_unshaped));
     bool source_admitted = admitted;
+    /* The compiled head summaries cannot distinguish a declaration
+     * with no symbol head from the tuple typing. Keep both derivations
+     * with the ordinary evaluator. */
+    admitted = admitted && space_type_rows_have_symbol_heads(space);
     HeReturnProvenance provenance = HE_RETURN_UNKNOWN;
     if (admitted) {
         Atom *resolved = environment
