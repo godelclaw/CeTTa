@@ -74,6 +74,17 @@ WRITTEN = (
      "!(add-atom &s (r $any one))\n!(remove-atom &s (r two one))\n"
      "!(println! (none (== () (collapse (once (match &s (p seven (d nine)) yes))))))\n" + COUNTED,
      ("(none false)", "(counted 5001)")),
+    ("open rows that a question adds to a set with a relation of their form", "petta",
+     "!(bind! &s (new-space set))\n!(bind! &from (new-space))\n!(deep &s 5000)\n"
+     "!(add-atoms &from ((r 7 $a) (r 7 $b) (r 8 $b)))\n"
+     "!(println! (asked (length (collapse (match &from (r $x $y) (add-atom &s (p $x (d $y))))))))\n"
+     + COUNTED + "!(println! (joined (collapse (match &s (, (p 7 $z) (p 8 $z)) $z))))\n"
+     "!(remove-atom &s (p 7 (d 70)))\n" + SEVEN,
+     ("(asked 3)", "(counted 5002)", "(joined ((d 7) (d 8) (d $z)))", "(seven ((d 7)))")),
+    ("a row that is replaced where it stands by one of the relation's head", "petta",
+     "!(bind! &s (new-space))\n!(fill &s 5000)\n!(add-atom &s (r 7 1))\n"
+     "!(println! (replaced (__cetta_lib_space_replace_first &s (r 7 1) (p 7 1))))\n" + ASK,
+     ("(replaced true)", "(seven (1))", "(joined (1))", "(counted 5001)")),
     # A head that takes its relation takes its earlier rows out of the list, and those after
     # them move up.  No question may be reading the list then.
     ("facts added to the space that is being read", "petta he",
@@ -285,7 +296,8 @@ def main():
         jobs = [("%s, %s" % (about, kind or "bag"), lang,
                  FILL + program.replace(" KIND", " " + kind if kind else ""), wanted)
                 for about, langs, program, wanted in WRITTEN for lang in langs.split()
-                for kind in (("", "set") if "KIND" in program else ("set",))]
+                for kind in (("", "set") if "KIND" in program
+                             else ("set" if "(new-space set)" in program else "",))]
         for seed in range(options.seed, options.seed + options.programs):
             lang = "he" if seed % 4 == 0 else "petta"
             jobs.append(("program %d" % seed, lang, Program(seed, lang).text(), None))
