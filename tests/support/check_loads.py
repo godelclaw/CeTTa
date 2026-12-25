@@ -290,6 +290,15 @@ CASES = {
 !(import-as! &self five other)
 !(collapse (m:price 2))""", r"^\(failed named\)\ntrue\n\(20\)$", []),
 
+    # The names of a library are there once it can be used.
+    "others ask for a name of a library while a branch imports it": (f"""
+(= (asks $last $left)
+   (if (== $left 0) ()
+     (let $answer (collapse (catch (__cetta_lib_io_submit 5)))
+       (if (== $answer $last) (asks $last (- $left 1))
+         (let $more (asks $answer (- $left 1)) (cons-atom $answer $more))))))
+{beside("(import! &self (library io))", *["(asks none 60000)"] * 2)}""", r"\A(?!.*unavailable)\(true \(.*expected.*\)\)$", []),
+
     # What it writes and takes it writes and takes as anybody does.
     "a file wants the job that another keeps": (HEAD + f"""!(import! &self (library lib_transform))
 !(add-atom &jobs (job 1))
