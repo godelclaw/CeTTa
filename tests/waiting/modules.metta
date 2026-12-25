@@ -22,3 +22,19 @@
 !(show both)
 !(add-atom &self (fact two))
 !(show a-second-two)
+
+; What a question has read there is no longer so when the module has got more of it, whatever
+; the question writes besides, and still so when neither has got any.
+!(import! &self parts/keeper)
+!(bind! &q (new-space))
+(= (keep-here $who $x) (let $a (add-atom &self (kept $who $x)) yes))
+(= (kept-for $who) (let $all (collapse (match &self (kept $who $x) $x)) (sort-atom $all)))
+!(await (transform &q (, (take (caller $x)) (let $all (kept-for ann)) (let yes (keep ann $x)) (let yes (keep-here bob $x)))
+                      (add-atom &out (had $all))))
+!(add-atom &q (caller 1))
+!(show more-of-it)
+!(println! (kept-by-now (kept-for ann)))
+!(transform (waiting &q) (take $rule) cancelled)
+!(await (transform &q (, (take (caller $x)) (let $all (kept-for ann)) (let yes (keep bob $x)) (let yes (keep-here bob $x)))
+                      (add-atom &out (had $all))))
+!(show none-of-it)

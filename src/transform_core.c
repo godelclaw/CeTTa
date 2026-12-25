@@ -773,7 +773,6 @@ typedef struct TfServiceRead {
     struct TfServiceRead *before;   /* what its question had read before it, or NULL */
     TfLegs *legs;           /* NULL, or those that the pattern is one of, */
     size_t leg;             /* and which */
-    CettaCount length;
     /* A direct projection has one selected row per answer. A test of
      * the whole result bag instead depends on every matching row. */
     const SpaceEntry *edits;
@@ -4057,7 +4056,6 @@ static bool tf_question_reads(TfLetWalk *walk, SpaceReadToken read, Atom *patter
         space_look_ask_matches(read.space, pattern);
     CETTA_LOOK_COVER_WHERE(said, specific);
     if (specific) {
-        held->length = space_length64(read.space);
         held->pattern = atom_deep_copy(f->scratch, pattern);
         if (!held->pattern) return false;
         /* A direct projection can return one answer per occurrence. Its
@@ -4177,7 +4175,7 @@ static bool tf_observe_legs(void *raw, const CettaEvalReadLeg *asked, size_t len
         TfServiceRead *held = arena_alloc(f->scratch, sizeof(*held));
         if (!held) return false;
         *held = (TfServiceRead){.token = asked[i].read, .pattern = pattern, .legs = legs,
-            .leg = i, .length = space_length64(space)};
+            .leg = i};
         if (!tf_service_begins(walk, held, leg->since) ||
             !tf_question_notes(walk, (TfEntry){.access = TF_PROBE, .space = space,
                 .observation = held}) || (!noted && !tf_entry_keep(walk, hash, was)))
@@ -4233,28 +4231,9 @@ static void tf_service_renew(TfFire *f, TfServiceRead *read, Space *space, size_
     if (!edits)
         return;
     read->token = space_read_token(space);
-    read->length = space_length64(space);
     read->rank = rank;
     read->edits = edits;
     read->passed = read->own->len;
-}
-
-/* Whether SPACE, which nobody has followed, has only got rows since READ, and none that
- * answers it. */
-static __attribute__((noinline, cold)) bool tf_rows_added_miss(TfFire *f, TfServiceRead *read,
-                                                               Space *space) {
-    const SpaceReadToken moment = space_read_token(space);
-    CettaCount length = space_length64(space);
-    if (!space_read_token_prefix_intact(read->token) || length <= read->length) return false;
-    TfJudged judged = {f, read, tf_named_space(space), false};
-    for (CettaIndex i = read->length; i < length; ++i) {
-        if (!tf_spend(f)) return false;
-        Atom *added = space_get_at64(space, i);
-        if (!added || !(tf_others_miss(&judged, read->pattern, added) ||
-                        tf_others_pass(&judged, read->pattern, added, 0u)))
-            return false;
-    }
-    return space_read_token_is_current(moment);
 }
 
 /* Preserve the order and multiplicity of a whole answer bag. For a
@@ -4279,7 +4258,7 @@ static bool tf_service_current(TfFire *f, TfServiceRead *read, Space *space,
     if (space_instance_id(space) != read->token.instance_id) return false;
     if (!read->edits || !tf_others_left(f, read, read->edits, rank)) {
         *rank = read->rank;
-        if (!read->pattern || !tf_rows_added_miss(f, read, space)) return false;
+        return false;
     }
     tf_service_renew(f, read, space, *rank);
     return true;
@@ -4427,7 +4406,6 @@ static bool tf_observe_location(void *raw, Atom *location, Atom *pattern,
             !tf_service_begins(walk, read, edits))
             return false;
         read->token = created;
-        read->length = space_length64(space);
         e->space = space;
     }
     if (created.space) return true;
@@ -7656,7 +7634,6 @@ static bool tf_waiting_lands_one(void *context, TfEntry *e) {
     if (!at)
         return false;
     read->token = space_read_token(at->space);
-    read->length = space_length64(at->space);
     read->edits = at->since;
     /* All that its question has changed itself is there. */
     read->passed = read->own->len;
