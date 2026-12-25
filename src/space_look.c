@@ -1797,8 +1797,8 @@ void space_claim_take_over(CettaClaim **to, CettaClaim **from) {
             mine->acts = true;
             mine->granted = gone->granted;
             claim_lets_go(gone, mine);
-            claim_keeps(mine);
         }
+        claim_keeps(mine);
         mine->settled = false;
         claim_leaves(gone);
     }
