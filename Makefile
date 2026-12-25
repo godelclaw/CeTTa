@@ -37514,7 +37514,8 @@ test-import-errors: $(BIN) tests/petta/import_errors.metta tests/petta/import_er
 test-import-as: $(BIN) tests/petta/import_as.metta tests/petta/import_as.expected tests/petta/import_as.he.expected tests/petta/import_as_lib.metta tests/petta/import_as_ns_lib.metta tests/petta/import_as_state_lib.metta tests/petta/import_as_view_writes.metta tests/petta/import_as_view_writes.expected \
 		tests/petta/import_as_collisions.metta tests/petta/import_as_collisions.expected \
 		tests/petta/import_as_collisions_he.metta tests/petta/import_as_collisions_he.expected \
-		tests/petta/import_as_collision_load.metta
+		tests/petta/import_as_collision_load.metta \
+		tests/petta/import_as_failed.metta tests/petta/import_as_failed.expected tests/petta/import_as_failed_lib.metta
 	@set -eu; \
 	for route in tier machine generic; do \
 		case $$route in \
@@ -37523,7 +37524,7 @@ test-import-as: $(BIN) tests/petta/import_as.metta tests/petta/import_as.expecte
 			generic) machine=0; reference=;; \
 		esac; \
 		for profile in "" "--profile extended"; do \
-			for fixture in import_as import_as_view_writes import_as_collisions; do \
+			for fixture in import_as import_as_view_writes import_as_collisions import_as_failed; do \
 				actual=$$(CETTA_PETTA_SEARCH_MACHINE=$$machine \
 					CETTA_OPEN_EQUATIONS_REFERENCE=$$reference \
 					$(CETTA_BIN_INVOKE) --lang petta $$profile tests/petta/$$fixture.metta 2>&1); \

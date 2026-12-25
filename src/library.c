@@ -2926,10 +2926,17 @@ static void library_retire_module_space(CettaLibraryContext *ctx,
     ctx->retired_module_len++;
 }
 
-static void discard_loaded_module(CettaLibraryContext *ctx,
-                                  CettaLoadedModule *module) {
+/* MODULE has no instance any more, and nothing is loaded into that one. */
+static void discard_module_instance(CettaLibraryContext *ctx,
+                                    CettaLoadedModule *module) {
+    for (uint32_t i = 0u; module->space && i < ctx->imported_file_len; i++)
+        if (ctx->imported_files[i].space == module->space)
+            imported_file_forget(&ctx->imported_files[i]);
+    imported_files_trim(ctx);
     cetta_foreign_he_module_release(module->provider);
     library_he_provider_exports_free(module->exports);
+    module->provider = NULL;
+    module->exports = NULL;
     import_as_views_free(ctx, module);
     if (module->space) {
         if (module->module_name) {
@@ -2945,13 +2952,15 @@ static void discard_loaded_module(CettaLibraryContext *ctx,
             space_free(module->space);
             free(module->space);
         }
+        module->space = NULL;
     }
     if (module->tokens) {
         registry_free(module->tokens);
         free(module->tokens);
+        module->tokens = NULL;
     }
     free(module->module_name);
-    free(module);
+    module->module_name = NULL;
 }
 
 /* The record at INDEX leaves the inventory, which alone moves. */
@@ -2962,7 +2971,8 @@ static void remove_loaded_module(CettaLibraryContext *ctx, uint32_t index) {
             (size_t)(ctx->loaded_module_len - index) * sizeof(*ctx->loaded_modules));
     ctx->loaded_modules[ctx->loaded_module_len] = NULL;
     cetta_native_modules_note_loaded(ctx);
-    discard_loaded_module(ctx, module);
+    discard_module_instance(ctx, module);
+    free(module);
 }
 
 /* The same of the modules, the last one first. */
@@ -2976,15 +2986,6 @@ static void rollback_loaded_modules(CettaLibraryContext *ctx, uint64_t before) {
  * completed children. Records are stable; only inventory pointers move. */
 static void rollback_one_loaded_module(CettaLibraryContext *ctx,
                                        CettaLoadedModule *module) {
-    for (uint32_t i = 0u; i < ctx->imported_file_len;) {
-        if (ctx->imported_files[i].space != module->space) {
-            i++;
-            continue;
-        }
-        ctx->imported_file_len--;
-        memmove(&ctx->imported_files[i], &ctx->imported_files[i + 1u],
-                (size_t)(ctx->imported_file_len - i) * sizeof(*ctx->imported_files));
-    }
     for (uint32_t i = 0u; i < ctx->loaded_module_len; i++) {
         if (ctx->loaded_modules[i] != module)
             continue;
@@ -13832,6 +13833,9 @@ static CettaLoadedModule *ensure_loaded_module_ex(CettaLibraryContext *ctx,
         if (he_initializer && !compat) {
             rollback_one_loaded_module(ctx, entry);
         } else {
+            /* A record from before stays: the file is loaded elsewhere. */
+            if (!library_noted_since(ctx, entry->note, before))
+                discard_module_instance(ctx, entry);
             rollback_imported_files(ctx, before);
             rollback_loaded_modules(ctx, before);
         }
