@@ -10130,9 +10130,11 @@ typedef struct {
     /* The columns of the facts the relation holds: the first counted
      * fact's. */
     uint8_t arity;
-    /* Counting: the head's facts added as occurrences.  Kept: at least as many as
-     * its facts kept as occurrences, those left at promotion and any added since;
-     * zero when none is. */
+    /* Counting: the head's facts added as occurrences that its relation could take. */
+    CettaCount counted;
+    /* At least as many as the occurrences of the head, whatever their shape: also those
+     * that its relation cannot take, with a variable, an expression or another number of
+     * columns.  Zero only when there is none. */
     CettaCount occurrence_count;
     /* The head's facts in a batch about to be added (space_dense_prepare_adds). */
     CettaCount batch;
@@ -10164,6 +10166,9 @@ struct SpaceDense {
      * one stored without a record) has been in the space since its relations
      * began: such an occurrence may stand for a fact of any head. */
     bool open_occurrences;
+    /* The heads, by their hash, of occurrences whose head had no entry: an entry made
+     * later for one of them starts with an occurrence that it does not know. */
+    uint64_t unlisted[4];
     /* Occurrences counted toward heads that took relations since the last pass
      * that moved occurrences into them: an estimate from above, as occurrences removed
      * meanwhile stay counted (RelationTransferCost). */
@@ -10446,6 +10451,39 @@ static bool space_dense_occurrence_head_open(const TermUniverse *universe, AtomI
            (hdr->tag == ATOM_EXPR && hdr->sym_or_head == SYMBOL_ID_NONE);
 }
 
+/* The head whose facts the occurrence ID could stand beside: that of an expression which
+ * has the length of a fact.  SYMBOL_ID_NONE for any other atom. */
+static inline SymbolId space_dense_occurrence_head(const TermUniverse *universe, AtomId id) {
+    const CettaTermHdr *hdr = tu_hdr(universe, id);
+    return hdr && hdr->tag == ATOM_EXPR &&
+                   space_dense_fact_len(hdr->aux32 & CETTA_TERM_HDR_DATA_MASK) &&
+                   !space_theory_is_theory_head(hdr->sym_or_head)
+        ? hdr->sym_or_head : SYMBOL_ID_NONE;
+}
+
+static inline uint64_t *space_dense_unlisted(struct SpaceDense *dense, SymbolId head,
+                                             uint64_t *bit) {
+    const uint32_t hash = space_dense_head_hash(head);
+    *bit = UINT64_C(1) << (hash & 63u);
+    return &dense->unlisted[(hash >> 6u) & 3u];
+}
+
+/* An occurrence of HEAD is in the space: its entry counts it, or, where there is none, the
+ * head is noted for an entry made later. */
+static void space_dense_count_occurrence(struct SpaceDense *dense, SymbolId head) {
+    if (head == SYMBOL_ID_NONE)
+        return;
+    SpaceDenseHead *entry = space_dense_find(dense, head);
+    if (entry) {
+        if (entry->occurrence_count != UINT64_MAX)
+            entry->occurrence_count++;
+        return;
+    }
+    uint64_t bit;
+    uint64_t *word = space_dense_unlisted(dense, head, &bit);
+    *word |= bit;
+}
+
 /* A new entry for HEAD, counting, with no relation yet; NULL without
  * room. */
 static SpaceDenseHead *space_dense_entry_new(Space *s, SymbolId head,
@@ -10455,9 +10493,12 @@ static SpaceDenseHead *space_dense_entry_new(Space *s, SymbolId head,
         dense = calloc(1u, sizeof(*dense));
         if (!dense)
             return NULL;
-        for (CettaIndex slot = 0u; !dense->open_occurrences && slot < s->native.len; slot++)
-            dense->open_occurrences = space_dense_occurrence_head_open(
-                s->native.universe, space_get_atom_id_at64(s, slot));
+        for (CettaIndex slot = 0u; !dense->open_occurrences && slot < s->native.len; slot++) {
+            const AtomId id = space_get_atom_id_at64(s, slot);
+            dense->open_occurrences = space_dense_occurrence_head_open(s->native.universe, id);
+            space_dense_count_occurrence(
+                dense, space_dense_occurrence_head(s->native.universe, id));
+        }
         s->native.dense = dense;
     }
     if (!dense->index || (uint64_t)(dense->len + 1u) * 2u >
@@ -10486,7 +10527,10 @@ static SpaceDenseHead *space_dense_entry_new(Space *s, SymbolId head,
         dense->cap = cap;
     }
     SpaceDenseHead *entry = &dense->heads[dense->len];
-    *entry = (SpaceDenseHead){.head = head, .head_id = head_id};
+    uint64_t bit;
+    const uint64_t *unlisted = space_dense_unlisted(dense, head, &bit);
+    *entry = (SpaceDenseHead){.head = head, .head_id = head_id,
+                              .occurrence_count = (*unlisted & bit) != 0u};
     cetta_dense_relation_init(&entry->bits);
     uint32_t i = space_dense_head_hash(head) & dense->index_mask;
     while (dense->index[i] != 0u)
@@ -11496,7 +11540,8 @@ typedef struct {
  * moves at most them and settles at most twice them (RelationTransferCost).
  * A multiset's second copy, an open fact, a fact whose relation gives back
  * on the way and every occurrence of a space that cannot remove by marks stay
- * occurrences.  No dense read is open, as the caller is adding a fact. */
+ * occurrences.  The pass counts the occurrences it reads, so that afterwards each head knows
+ * exactly how many it has left.  No dense read is open, as the caller is adding a fact. */
 static void space_dense_take_over_occurrences(Space *s) {
     struct SpaceDense *dense = s->native.dense;
     if (!dense || dense->pending == 0u || g_space_dense_reading != 0u ||
@@ -11508,7 +11553,11 @@ static void space_dense_take_over_occurrences(Space *s) {
     TermUniverse *universe = s->native.universe;
     SpaceDenseMove *moves = NULL;
     size_t len = 0u, cap = 0u;
+    bool room = true;
     CettaIndex position = 0u;
+    memset(dense->unlisted, 0, sizeof(dense->unlisted));
+    for (uint32_t i = 0u; i < dense->len; i++)
+        dense->heads[i].occurrence_count = 0u;
     for (CettaIndex slot = 0u; slot < s->native.len; slot++) {
         if (s->native.marked != 0u && space_marks_occurrence_marked(&s->native, slot))
             continue;
@@ -11516,11 +11565,12 @@ static void space_dense_take_over_occurrences(Space *s) {
         AtomId atom_id = space_atom_id_storage_load_at(
             s->native.atom_ids, s->native.atom_id_width_bits,
             s->native.start + slot);
-        const CettaTermHdr *hdr = tu_hdr(universe, atom_id);
-        if (!hdr || hdr->tag != ATOM_EXPR || hdr->sym_or_head == SYMBOL_ID_NONE)
+        const SymbolId of = space_dense_occurrence_head(universe, atom_id);
+        if (of == SYMBOL_ID_NONE)
             continue;
-        SpaceDenseHead *head = space_dense_find(dense, hdr->sym_or_head);
-        if (!head || head->state != SPACE_DENSE_KEPT ||
+        space_dense_count_occurrence(dense, of);
+        SpaceDenseHead *head = space_dense_find(dense, of);
+        if (!room || !head || head->state != SPACE_DENSE_KEPT ||
             tu_has_vars(universe, atom_id) ||
             space_atom_equation_projection(s, atom_id, NULL) !=
                 SPACE_MUTATION_EQUATION_PROJECTION_DATA_ONLY)
@@ -11544,8 +11594,8 @@ static void space_dense_take_over_occurrences(Space *s) {
             size_t grown = cap ? cap * 2u : 256u;
             SpaceDenseMove *more = realloc(moves, grown * sizeof(*moves));
             if (!more) {
-                free(moves);
-                return;
+                room = false;
+                continue;
             }
             moves = more;
             cap = grown;
@@ -11588,11 +11638,11 @@ static void space_dense_promote(Space *s, SpaceDenseHead *head) {
         fprintf(stderr, "space relations: %s takes %s of %u columns after %"
                 PRIu64 " occurrences\n", symbol_bytes(g_symbols, head->head),
                 space_dense_bits(head) ? "bits" : "a table",
-                (unsigned)head->arity, (uint64_t)head->occurrence_count);
+                (unsigned)head->arity, (uint64_t)head->counted);
     head->state = SPACE_DENSE_KEPT;
     space_hold_occurrence(s, head->head_id);
     space_dense_touch(s);
-    s->native.dense->pending += head->occurrence_count;
+    s->native.dense->pending += head->counted;
     space_dense_take_over_occurrences(s);
 }
 
@@ -11618,18 +11668,34 @@ static bool space_dense_deep_promote(Space *s, SpaceDenseHead *head,
     return true;
 }
 
-/* Note the holes of a fact a deep relation takes that hold a variable. */
-static void space_dense_note_open_holes(const TermUniverse *universe,
-                                        SpaceDenseHead *head,
+/* Note the holes of a fact a deep relation takes that hold a variable: the fact is an open
+ * atom of the space as an open occurrence is. */
+static void space_dense_note_open_holes(Space *s, SpaceDenseHead *head,
                                         const AtomId *holes) {
     for (uint32_t c = 0u; c < head->arity; c++) {
-        if (tu_has_vars(universe, holes[c]))
+        if (tu_has_vars(s->native.universe, holes[c])) {
             head->open_holes |= UINT32_C(1) << c;
+            s->native.has_non_exact_atoms = true;
+        }
     }
 }
 
-/* A fact added as an occurrence: one more occurrence of its head if the head keeps a
- * relation; an occurrence whose head is open is noted as such. */
+/* Whether the relation of HEAD, or, for SYMBOL_ID_NONE, any relation of the space, has
+ * taken an open fact. */
+static bool space_dense_has_open_fact(const Space *s, SymbolId head) {
+    const struct SpaceDense *dense = s->native.dense;
+    if (head != SYMBOL_ID_NONE) {
+        const SpaceDenseHead *entry = space_dense_find(dense, head);
+        return entry && entry->state == SPACE_DENSE_KEPT && entry->open_holes != 0u;
+    }
+    for (uint32_t i = 0u; dense && i < dense->len; i++)
+        if (dense->heads[i].state == SPACE_DENSE_KEPT && dense->heads[i].open_holes != 0u)
+            return true;
+    return false;
+}
+
+/* A fact added as an occurrence: one more occurrence of its head; one whose head is open
+ * is noted as such. */
 static void space_dense_note_occurrence(Space *s, AtomId atom_id) {
     if (__builtin_expect(!s->native.dense, 1) || !s->native.universe)
         return;
@@ -11637,14 +11703,8 @@ static void space_dense_note_occurrence(Space *s, AtomId atom_id) {
         s->native.dense->open_occurrences = true;
         return;
     }
-    const CettaTermHdr *hdr = tu_hdr(s->native.universe, atom_id);
-    if (!hdr || hdr->tag != ATOM_EXPR ||
-        !space_dense_fact_len(hdr->aux32 & CETTA_TERM_HDR_DATA_MASK) ||
-        hdr->sym_or_head == SYMBOL_ID_NONE)
-        return;
-    SpaceDenseHead *head = space_dense_find(s->native.dense, hdr->sym_or_head);
-    if (head && head->state == SPACE_DENSE_KEPT && head->occurrence_count != UINT64_MAX)
-        head->occurrence_count++;
+    space_dense_count_occurrence(
+        s->native.dense, space_dense_occurrence_head(s->native.universe, atom_id));
 }
 
 bool space_dense_deep_spine(Space *s, SymbolId head, CettaSkeleton *out) {
@@ -11670,11 +11730,36 @@ bool space_dense_may_meet(const Space *s, const Atom *pattern) {
            space_dense_kept_facts(entry) != 0u;
 }
 
+#ifdef CETTA_GUARD_CHECKS
+/* A checked build asks the occurrences themselves: one of HEAD that nobody has counted
+ * would be left out by those who read just its relation. */
+static void space_dense_expect_no_occurrence(const Space *s, SymbolId head) {
+    const TermUniverse *universe = s->native.universe;
+    for (CettaIndex slot = 0u; slot < s->native.len; slot++) {
+        const AtomId id = space_atom_id_storage_load_at(
+            s->native.atom_ids, s->native.atom_id_width_bits, s->native.start + slot);
+        if ((s->native.marked == 0u || !space_marks_occurrence_marked(&s->native, slot)) &&
+            (space_dense_occurrence_head_open(universe, id) ||
+             space_dense_occurrence_head(universe, id) == head)) {
+            fprintf(stderr, "CeTTa: an atom of the head %s stands beside its relation, "
+                    "and was not counted\n", symbol_bytes(g_symbols, head));
+            abort();
+        }
+    }
+}
+#endif
+
 bool space_dense_head_occurrences_absent(Space *s, SymbolId head) {
     if (!s || !s->native.dense || s->native.dense->open_occurrences)
         return false;
     const SpaceDenseHead *entry = space_dense_find(s->native.dense, head);
-    return entry && entry->state == SPACE_DENSE_KEPT && entry->occurrence_count == 0u;
+    const bool absent = entry && entry->state == SPACE_DENSE_KEPT &&
+                        entry->occurrence_count == 0u;
+#ifdef CETTA_GUARD_CHECKS
+    if (absent)
+        space_dense_expect_no_occurrence(s, head);
+#endif
+    return absent;
 }
 
 static bool space_set_holds(Space *s, AtomId atom_id, Atom *atom);
@@ -11764,6 +11849,8 @@ static void space_dense_take_batch(Space *s, const AtomId *ids, CettaCount count
             head->batch++;
     }
     struct SpaceDense *dense = s->native.dense;
+    for (CettaCount i = 0u; dense && present && i < count; i++)
+        space_dense_count_occurrence(dense, space_dense_occurrence_head(universe, ids[i]));
     const uint64_t held = space_length64(s);
     for (uint32_t i = 0u; dense && i < dense->len; i++) {
         SpaceDenseHead *entry = &dense->heads[i];
@@ -11772,10 +11859,10 @@ static void space_dense_take_batch(Space *s, const AtomId *ids, CettaCount count
         if (batch == 0u || entry->state != SPACE_DENSE_COUNTING)
             continue;
         if (present)
-            entry->occurrence_count = batch;
-        else if (entry->occurrence_count > held)
-            entry->occurrence_count = held;
-        if (entry->occurrence_count + (present ? 0u : batch) >= space_dense_threshold(s))
+            entry->counted = batch;
+        else if (entry->counted > held)
+            entry->counted = held;
+        if (entry->counted + (present ? 0u : batch) >= space_dense_threshold(s))
             space_dense_promote(s, entry);
     }
 }
@@ -11812,12 +11899,21 @@ static void space_dense_take_present(Space *s) {
  * holds, and the count goes on from there. */
 static bool space_dense_count_suffices(const Space *s, SpaceDenseHead *head) {
     const uint64_t threshold = space_dense_threshold(s);
-    if (head->occurrence_count + 1u < threshold)
+    if (head->counted + 1u < threshold)
         return false;
     const uint64_t held = space_length64(s);
-    if (head->occurrence_count > held)
-        head->occurrence_count = held;
-    return head->occurrence_count + 1u >= threshold;
+    if (head->counted > held)
+        head->counted = held;
+    return head->counted + 1u >= threshold;
+}
+
+static CettaLanguageId space_effect_language(void);
+
+/* Whether S keeps an open fact as its alpha key, whose parts a relation can hold: a set
+ * of PeTTa does (space_admit_atom_body).  Everywhere else it stays as it is written, an
+ * occurrence with the names of its variables. */
+static inline bool space_keeps_open_keys(const Space *s) {
+    return space_is_set(s) && space_effect_language() == CETTA_LANGUAGE_PETTA;
 }
 
 /* Route an added occurrence whose fact is deep (an expression in a column): count
@@ -11828,10 +11924,13 @@ static bool space_dense_route_deep(Space *s, SpaceDenseHead *head,
                                    AtomId atom_id, SymbolId h,
                                    AtomId head_id, bool set_checked) {
     TermUniverse *universe = s->native.universe;
-    /* A multiset keeps an open fact as written; a set keeps it as its
-     * alpha key, whose parts a relation holds. */
-    if (!space_is_set(s) && tu_has_vars(universe, atom_id))
-        return false;
+    if (tu_has_vars(universe, atom_id)) {
+        if (!space_keeps_open_keys(s))
+            return false;
+        atom_id = term_universe_alpha_key_id(universe, atom_id);
+        if (atom_id == CETTA_ATOM_ID_NONE)
+            return false;
+    }
     if (!head) {
         head = space_dense_deep_head(s, h, head_id, atom_id);
         if (!head)
@@ -11844,7 +11943,7 @@ static bool space_dense_route_deep(Space *s, SpaceDenseHead *head,
         if (!cetta_skeleton_generalize(head->skeleton, universe, atom_id))
             return false;
         const bool suffices = space_dense_count_suffices(s, head);
-        head->occurrence_count++;
+        head->counted++;
         if (suffices)
             (void)space_dense_deep_promote(s, head, atom_id);
         return false;
@@ -11857,7 +11956,7 @@ static bool space_dense_route_deep(Space *s, SpaceDenseHead *head,
         return true;
     if (head->state != SPACE_DENSE_KEPT)
         return false;
-    space_dense_note_open_holes(universe, head, holes);
+    space_dense_note_open_holes(s, head, holes);
     return space_dense_take(s, head, holes);
 }
 
@@ -11909,7 +12008,7 @@ static bool space_dense_route_add(Space *s, AtomId atom_id,
     }
     if (head->state == SPACE_DENSE_COUNTING) {
         if (!space_dense_count_suffices(s, head)) {
-            head->occurrence_count++;
+            head->counted++;
             return false;
         }
         /* Counting holds nothing: the head's id is taken from this fact,
@@ -11917,10 +12016,8 @@ static bool space_dense_route_add(Space *s, AtomId atom_id,
          * is not one of the occurrences the head keeps. */
         head->head_id = head_id;
         space_dense_promote(s, head);
-        if (head->state != SPACE_DENSE_KEPT) {
-            head->occurrence_count++;
+        if (head->state != SPACE_DENSE_KEPT)
             return false;
-        }
     }
     /* A set holds a fact once, whether as an occurrence or in its relation.  Asking
      * the occurrences may read the whole space, so the head is looked at again
@@ -11949,7 +12046,7 @@ static bool space_dense_kept_contains(const SpaceDenseHead *head,
 static bool space_dense_add_deep_parts(Space *s, SpaceDenseHead *head,
                                        Atom *atom) {
     TermUniverse *universe = s->native.universe;
-    if (!space_is_set(s) && atom_has_vars(atom))
+    if (atom_has_vars(atom) && !space_keeps_open_keys(s))
         return false;
     /* The parts are stored: a fact the relation holds has them already. */
     AtomId holes[CETTA_SKELETON_HOLES];
@@ -11969,7 +12066,7 @@ static bool space_dense_add_deep_parts(Space *s, SpaceDenseHead *head,
         if (head->state != SPACE_DENSE_KEPT)
             return false;
     }
-    space_dense_note_open_holes(universe, head, holes);
+    space_dense_note_open_holes(s, head, holes);
     return space_dense_take(s, head, holes);
 }
 
@@ -12024,7 +12121,11 @@ bool space_add_deep_holes(Space *s, SymbolId head_sym,
     TermUniverse *universe = s->native.universe;
     for (CettaCount i = 0u; i < count; i++) {
         const AtomId *fact = holes + (size_t)i * spine->holes;
-        SpaceDenseHead *head = s->native.dense
+        /* An open fact is a variant of its key, and goes the way of any atom. */
+        bool open = false;
+        for (uint32_t c = 0u; c < spine->holes; c++)
+            open |= tu_has_vars(universe, fact[c]);
+        SpaceDenseHead *head = s->native.dense && !open
             ? space_dense_find(s->native.dense, head_sym) : NULL;
         if (head && head->skeleton && head->state == SPACE_DENSE_KEPT &&
             head->arity == spine->holes && space_dense_admits(s) &&
@@ -12037,7 +12138,6 @@ bool space_add_deep_holes(Space *s, SymbolId head_sym,
             AtomId atom_id = cetta_skeleton_lookup(universe, head->skeleton, fact);
             if (atom_id != CETTA_ATOM_ID_NONE && space_set_holds(s, atom_id, NULL))
                 continue;
-            space_dense_note_open_holes(universe, head, fact);
             if (space_dense_take(s, head, fact))
                 continue;
         }
@@ -19310,7 +19410,8 @@ static bool exact_index_rebuild(Space *s) {
 static void recompute_has_non_exact_atoms(Space *s) {
     space_settle_marks(s);
     if (!s) return;
-    s->native.has_non_exact_atoms = space_proof_present(s) && space_proof_non_exact(s);
+    s->native.has_non_exact_atoms = (space_proof_present(s) && space_proof_non_exact(s)) ||
+                                    space_dense_has_open_fact(s, SYMBOL_ID_NONE);
     for (CettaIndex i = 0; i < s->native.len; i++) {
         AtomId atom_id = space_local_get_atom_id_at64(s, i);
         if (!atom_id_is_exact_indexable(s, atom_id)) {
@@ -20564,8 +20665,9 @@ space_proof_append_disjoint(Space *s, const AtomId *keys, CettaCount count) {
             space_atom_equation_projection(s, keys[i], NULL) !=
                 SPACE_MUTATION_EQUATION_PROJECTION_DATA_ONLY)
             return SPACE_PROOF_APPEND_DECLINED;
+        /* A head that keeps its facts elsewhere may hold KEYS[I] there. */
         const SpaceDenseHead *head = space_dense_find(s->native.dense, tu_sym(u, first));
-        if (head && head->state == SPACE_DENSE_KEPT && head->representation == SPACE_DENSE_PROOF)
+        if (head && head->state == SPACE_DENSE_KEPT)
             return SPACE_PROOF_APPEND_DECLINED;
     }
     if (!count) return SPACE_PROOF_APPEND_DONE;
@@ -20676,6 +20778,7 @@ space_proof_append_disjoint(Space *s, const AtomId *keys, CettaCount count) {
     /* All recoverable preparation is complete. Pure data holds, pointer
      * exchange and native index retirement cannot refuse publication. */
     for (CettaCount i = 0u; i < fresh_len; i++) {
+        space_dense_note_occurrence(s, fresh[i]);
         space_hold_occurrence(s, fresh[i]);
         space_journal_note(s, fresh[i], 1);
     }
@@ -27012,6 +27115,9 @@ static bool exact_index_current(Space *s) {
 
 static bool exact_index_head_exact(Space *s, SymbolId head) {
     if (!exact_index_current(s))
+        return false;
+    /* The index files the occurrences; an open fact of a set may be in a relation. */
+    if (head != SYMBOL_ID_NONE && space_dense_has_open_fact(s, head))
         return false;
     ExactAtomIndex *idx = &s->native.exact_idx;
     if (idx->inexact_unheaded != 0u || head == SYMBOL_ID_NONE)

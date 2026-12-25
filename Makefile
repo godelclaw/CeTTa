@@ -34017,6 +34017,13 @@ test-relation-shrink: $(BIN) tests/petta/relation_shrink.metta \
 
 SUITE_CORRECTNESS_GATES += test-relation-shrink
 
+# Rows that a head's relation doesn't take stand beside it: every question, removal and
+# repeated addition meets both, as in a space that keeps all as rows (CETTA_SPACE_DENSE).
+.PHONY: test-relation-answers
+SUITE_CORRECTNESS_GATES += test-relation-answers
+test-relation-answers: $(BIN)
+	@$(CETTA_SCRIPT_RUN_ENV) $(PYTHON) tests/support/check_relation_answers.py $(CETTA_SCRIPT_BIN)
+
 .PHONY: test-trie-window-scaling
 # Lookups keyed past the match trie's window (wide atoms keyed in their last
 # column, facts keyed below its levels) read their own atoms, not every atom.
