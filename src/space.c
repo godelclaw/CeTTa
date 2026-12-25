@@ -16250,8 +16250,11 @@ static bool space_join_store(Space *s, TermUniverse *universe) {
     if (s->module_own_view || s->overlay_base || s->dep_count)
         return false;
     Space there;
-    return space_init_like(&there, s, universe) &&
-           space_replace_contents(s, &there);
+    if (!space_init_like(&there, s, universe))
+        return false;
+    bool joined = space_replace_contents(s, &there);
+    space_free(&there);
+    return joined;
 }
 
 bool space_add_dependency(Space *importer, Space *dependency) {

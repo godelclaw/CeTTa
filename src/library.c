@@ -10973,7 +10973,7 @@ typedef enum {
  * tokenizer does when it reads the module's text: its `&self` and the tokens
  * its code has bound before the statement. */
 static AtomId library_module_capture_tokens(CettaLibraryContext *ctx,
-                                            Space *work_space,
+                                            TermUniverse *universe,
                                             Arena *eval_arena,
                                             Arena *persistent_arena,
                                             Registry *registry,
@@ -10983,7 +10983,6 @@ static AtomId library_module_capture_tokens(CettaLibraryContext *ctx,
      * quoted syntax and stored equations before they run. */
     if (statement == CETTA_ATOM_ID_NONE || ctx->session.language_id == CETTA_LANGUAGE_RELAY)
         return statement;
-    TermUniverse *universe = work_space->native.universe;
     /* Text read outside a module being loaded, such as an included file,
      * is read with the words of the registry in effect.  Inside a linked or
      * shared module load (in either HE or PeTTa), capture the module's own
@@ -11011,20 +11010,22 @@ static EvalTurnsThen document_turn_failed(void *context, const EvalOutcome *turn
                                                          : EVAL_TURNS_REST;
 }
 
+typedef struct {
+    TermUniverse *universe;     /* whose ids they are */
+    AtomId *ids;
+    int count;
+} CettaLibraryDocumentRoots;
+
 static bool cetta_library_petta_execute_listed_document_ids(
     CettaLibraryContext *ctx, Space *work_space,
     Arena *eval_arena, Arena *persistent_arena,
-    Registry *registry, AtomId *atom_ids, int atom_count,
+    Registry *registry, CettaLibraryDocumentRoots *document,
+    AtomId *atom_ids, int atom_count,
     ResultSet *runnable_results, ResultSet *last_results,
     CettaDocumentResultObserver observer, void *observer_context,
     CettaDocumentExecution *execution,
     CettaPettaDocumentFailure *failure_out,
     Atom **detail_out);
-
-typedef struct {
-    const AtomId *ids;
-    int count;
-} CettaLibraryDocumentRoots;
 
 /* A module's forms stay in the universe while its document runs. */
 static void cetta_library_document_roots(const TermUniverse *universe,
@@ -11036,8 +11037,33 @@ static void cetta_library_document_roots(const TermUniverse *universe,
         visit(visit_context, document->ids[i]);
 }
 
+/* A form of the document, or another branch, has linked a module to SPACE, which a branch
+ * has made: SPACE has gone to the module's store with its atoms (space_add_dependency),
+ * and the document's forms go there too.  False: there is no memory. */
+static bool cetta_library_document_follows(CettaLibraryDocumentRoots *document,
+                                           const Space *space) {
+    TermUniverse *to = space->native.universe;
+    AtomId *ids = cetta_malloc(((size_t)document->count + 1u) * sizeof(*ids));
+    bool ok = true;
+    for (int i = 0; ok && i < document->count; i++) {
+        Atom *form = term_universe_get_atom(document->universe, document->ids[i]);
+        ids[i] = form ? term_universe_store_atom_id(to, NULL, form) : CETTA_ATOM_ID_NONE;
+        ok = ids[i] != CETTA_ATOM_ID_NONE;
+    }
+    if (ok) {
+        term_universe_remove_root_provider(document->universe,
+                                           cetta_library_document_roots, document);
+        memcpy(document->ids, ids, (size_t)document->count * sizeof(*ids));
+        document->universe = to;
+        ok = term_universe_add_root_provider(to, cetta_library_document_roots, document);
+    }
+    free(ids);
+    return ok;
+}
+
+/* ATOM_IDS were read into UNIVERSE, the store of WORK_SPACE then. */
 static bool cetta_library_petta_execute_document_ids(
-    CettaLibraryContext *ctx, Space *work_space,
+    CettaLibraryContext *ctx, Space *work_space, TermUniverse *universe,
     Arena *eval_arena, Arena *persistent_arena,
     Registry *registry, AtomId *atom_ids, int atom_count,
     ResultSet *runnable_results, ResultSet *last_results,
@@ -11045,26 +11071,26 @@ static bool cetta_library_petta_execute_document_ids(
     CettaDocumentExecution *execution,
     CettaPettaDocumentFailure *failure_out,
     Atom **detail_out) {
-    TermUniverse *universe = work_space ? work_space->native.universe : NULL;
-    CettaLibraryDocumentRoots roots = {.ids = atom_ids,
+    CettaLibraryDocumentRoots roots = {.universe = universe, .ids = atom_ids,
                                        .count = atom_ids ? atom_count : 0};
     if (universe)
         (void)term_universe_add_root_provider(
             universe, cetta_library_document_roots, &roots);
     bool ok = cetta_library_petta_execute_listed_document_ids(
-        ctx, work_space, eval_arena, persistent_arena, registry, atom_ids,
+        ctx, work_space, eval_arena, persistent_arena, registry, &roots, atom_ids,
         atom_count, runnable_results, last_results, observer,
         observer_context, execution, failure_out, detail_out);
     if (universe)
         term_universe_remove_root_provider(
-            universe, cetta_library_document_roots, &roots);
+            roots.universe, cetta_library_document_roots, &roots);
     return ok;
 }
 
 static bool cetta_library_petta_execute_listed_document_ids(
     CettaLibraryContext *ctx, Space *work_space,
     Arena *eval_arena, Arena *persistent_arena,
-    Registry *registry, AtomId *atom_ids, int atom_count,
+    Registry *registry, CettaLibraryDocumentRoots *document,
+    AtomId *atom_ids, int atom_count,
     ResultSet *runnable_results, ResultSet *last_results,
     CettaDocumentResultObserver observer, void *observer_context,
     CettaDocumentExecution *execution,
@@ -11076,7 +11102,8 @@ static bool cetta_library_petta_execute_listed_document_ids(
         *detail_out = NULL;
     if (last_results)
         last_results->len = 0u;
-    if (!ctx || !work_space || !work_space->native.universe ||
+    TermUniverse *universe = document->universe;
+    if (!ctx || !work_space || !universe ||
         !eval_arena || atom_count < 0 ||
         (atom_count > 0 && !atom_ids)) {
         if (failure_out)
@@ -11089,21 +11116,19 @@ static bool cetta_library_petta_execute_listed_document_ids(
              declaration_index < atom_count;
              declaration_index++) {
             AtomId declaration_id = atom_ids[declaration_index];
-            if (tu_kind(work_space->native.universe, declaration_id) ==
-                    ATOM_SYMBOL &&
-                tu_sym(work_space->native.universe, declaration_id) ==
-                    g_builtin_syms.bang &&
+            if (tu_kind(universe, declaration_id) == ATOM_SYMBOL &&
+                tu_sym(universe, declaration_id) == g_builtin_syms.bang &&
                 declaration_index + 1 < atom_count) {
                 declaration_index++;
                 continue;
             }
             if (!petta_program_form_id_may_affect_metadata(
-                    work_space->native.universe, declaration_id))
+                    universe, declaration_id))
                 continue;
             /* The program keeps its definitions: the copy it keeps is the one
              * that is read. */
             Atom *declaration = term_universe_get_pinned_atom(
-                work_space->native.universe, declaration_id);
+                universe, declaration_id);
             if (petta_program_admits_equation(ctx->petta_program, declaration) &&
                 !petta_program_predeclare_equation(
                     ctx->petta_program, work_space, declaration)) {
@@ -11121,6 +11146,14 @@ static bool cetta_library_petta_execute_listed_document_ids(
     }
     int index = 0;
     while (index < atom_count) {
+        if (__builtin_expect(work_space->native.universe != universe, 0)) {
+            if (!cetta_library_document_follows(document, work_space)) {
+                if (failure_out)
+                    *failure_out = CETTA_PETTA_DOCUMENT_COPY_FAILED;
+                return false;
+            }
+            universe = document->universe;
+        }
         /* The document is a program's: its rules have their turns between its
          * forms. */
         if (execution && execution->observer &&
@@ -11130,16 +11163,14 @@ static bool cetta_library_petta_execute_listed_document_ids(
             return false;
         }
         AtomId atom_id = atom_ids[index];
-        if (tu_kind(work_space->native.universe, atom_id) ==
-                ATOM_SYMBOL &&
-            tu_sym(work_space->native.universe, atom_id) ==
-                g_builtin_syms.bang &&
+        if (tu_kind(universe, atom_id) == ATOM_SYMBOL &&
+            tu_sym(universe, atom_id) == g_builtin_syms.bang &&
             index + 1 < atom_count) {
             atom_ids[index + 1] = library_module_capture_tokens(
-                ctx, work_space, eval_arena, persistent_arena, registry,
+                ctx, universe, eval_arena, persistent_arena, registry,
                 atom_ids[index + 1]);
             cetta_petta_prepare_document_forms(
-                work_space, work_space->native.universe, atom_ids + index, 2);
+                work_space, universe, atom_ids + index, 2);
             /* A directive's answer list claims there are no further
              * answers, so it is observed with a completion tracker.  An
              * incomplete observation is a failure of the document, never a
@@ -11149,8 +11180,7 @@ static bool cetta_library_petta_execute_listed_document_ids(
             const PettaPlanNode *source_plan = NULL;
             if (ctx->petta_program) {
                 Atom *source = term_universe_get_atom(
-                    work_space->native.universe,
-                    atom_ids[index + 1]);
+                    universe, atom_ids[index + 1]);
                 source_plan = source
                     ? petta_program_plan_current(
                           ctx->petta_program, source)
@@ -11164,7 +11194,7 @@ static bool cetta_library_petta_execute_listed_document_ids(
                 }
             }
             Atom *eval_form = term_universe_copy_atom(
-                work_space->native.universe,
+                universe,
                 persistent_arena ? persistent_arena : eval_arena,
                 atom_ids[index + 1]);
             if (!eval_form) {
@@ -11296,12 +11326,8 @@ static bool cetta_library_petta_execute_listed_document_ids(
         int block_end = index + 1;
         while (block_end < atom_count) {
             AtomId candidate = atom_ids[block_end];
-            if (tu_kind(
-                    work_space->native.universe,
-                    candidate) == ATOM_SYMBOL &&
-                tu_sym(
-                    work_space->native.universe,
-                    candidate) == g_builtin_syms.bang &&
+            if (tu_kind(universe, candidate) == ATOM_SYMBOL &&
+                tu_sym(universe, candidate) == g_builtin_syms.bang &&
                 block_end + 1 < atom_count) {
                 break;
             }
@@ -11312,17 +11338,16 @@ static bool cetta_library_petta_execute_listed_document_ids(
         for (int block_index = index; block_index < block_end;
              block_index++) {
             atom_ids[block_index] = library_module_capture_tokens(
-                ctx, work_space, eval_arena, persistent_arena, registry,
+                ctx, universe, eval_arena, persistent_arena, registry,
                 atom_ids[block_index]);
         }
         AtomId *code = cetta_petta_prepare_declarations(
-            work_space, work_space->native.universe, atom_ids + index,
+            work_space, universe, atom_ids + index,
             block_end - index, eval_arena);
         PettaDeclarationBlock *block = NULL;
         if (ctx->petta_program) {
             block = petta_program_declaration_block_new(
-                ctx->petta_program,
-                work_space->native.universe, code, block_end - index);
+                ctx->petta_program, universe, code, block_end - index);
             if (!block) {
                 if (failure_out)
                     *failure_out =
@@ -11339,17 +11364,21 @@ static bool cetta_library_petta_execute_listed_document_ids(
             /* It waits for whoever has claimed the row, as any other that is written. */
             if (CETTA_COORDINATION_ACTIVE() && space_claimed(work_space) &&
                 !space_claim_pass(&row, work_space, NULL,
-                                  term_universe_get_atom(work_space->native.universe,
-                                                         block_atom_id), false)) {
+                                  term_universe_get_atom(universe, block_atom_id), false)) {
                 petta_program_declaration_block_free(block);
                 if (failure_out)
                     *failure_out = CETTA_PETTA_DOCUMENT_EVAL_FAILED;
                 return false;
             }
+            /* Another branch has linked a module there meanwhile: the rest follows. */
+            if (__builtin_expect(work_space->native.universe != universe, 0)) {
+                block_end = block_index;
+                break;
+            }
             /* A fact is only stored: the program reads equations and type
              * declarations, so nothing else is decoded for it. */
             bool kept = block && petta_program_form_id_may_affect_metadata(
-                work_space->native.universe, block_atom_id);
+                universe, block_atom_id);
             if (block && !kept && !space_theory_any_head_authority_seals_active()) {
                 space_add_atom_id(work_space, block_atom_id);
                 continue;
@@ -11358,8 +11387,7 @@ static bool cetta_library_petta_execute_listed_document_ids(
             const PettaPlanNode *source_plan = NULL;
             if (block) {
                 source = (kept ? term_universe_get_pinned_atom : term_universe_get_atom)(
-                    work_space->native.universe,
-                    block_atom_id);
+                    universe, block_atom_id);
                 source_plan =
                     petta_program_declaration_block_plan_at(
                         block, block_index - index);
@@ -11372,8 +11400,7 @@ static bool cetta_library_petta_execute_listed_document_ids(
                 }
             }
             if (!source)
-                source = term_universe_get_atom(
-                    work_space->native.universe, block_atom_id);
+                source = term_universe_get_atom(universe, block_atom_id);
             if (space_theory_any_head_authority_seals_active()) {
                 const char *seal_reason = NULL;
                 if (!space_theory_atom_check_head_seal(
@@ -11449,13 +11476,14 @@ bool cetta_library_run_source_bytes(CettaLibraryContext *ctx,Space *space,
     if(!ctx||!space||!space->native.universe||!bytes||!a||!results||!error_out)return false;
     *results=NULL;*error_out=NULL;
     AtomId *ids=NULL;int count=0;char diagnostic[512]={0};
-    int parsed=parse_metta_bytes_prefix_ids(bytes,length,space->native.universe,&ids,&count,diagnostic,sizeof(diagnostic));
+    TermUniverse *universe=space->native.universe;
+    int parsed=parse_metta_bytes_prefix_ids(bytes,length,universe,&ids,&count,diagnostic,sizeof(diagnostic));
     if(parsed<0) {
         free(ids);*error_out=atom_string(a,diagnostic[0]?diagnostic:"invalid complete submission");return false;
     }
     ResultSet observed;result_set_init(&observed);
     CettaPettaDocumentFailure failure=CETTA_PETTA_DOCUMENT_OK;Atom *detail=NULL;
-    bool ok=cetta_library_petta_execute_document_ids(ctx,space,a,eval_current_persistent_arena(),
+    bool ok=cetta_library_petta_execute_document_ids(ctx,space,universe,a,eval_current_persistent_arena(),
         eval_current_registry(),ids,count,&observed,NULL,NULL,NULL,NULL,&failure,&detail);
     free(ids);
     if(ok)*results=atom_expr(a,observed.items,observed.len);
@@ -11470,7 +11498,8 @@ bool cetta_library_install_definitions(CettaLibraryContext *ctx, Space *space,
         !error_out || strlen(text) != length) return false;
     AtomId *ids = NULL;
     char diagnostic[512] = {0};
-    int count = parse_metta_text_ids_diagnostic(text, space->native.universe,
+    TermUniverse *universe = space->native.universe;
+    int count = parse_metta_text_ids_diagnostic(text, universe,
         &ids, diagnostic, sizeof(diagnostic));
     if (count < 0) {
         *error_out = atom_string(arena, diagnostic[0] ? diagnostic : "invalid definition source");
@@ -11479,7 +11508,7 @@ bool cetta_library_install_definitions(CettaLibraryContext *ctx, Space *space,
     /* Validate the entire block before handing it to the ordinary loader.
      * No directive, import, or arbitrary top-level datum is executable here. */
     for (int i = 0; i < count; ++i) {
-        Atom *form = term_universe_get_atom(space->native.universe, ids[i]);
+        Atom *form = term_universe_get_atom(universe, ids[i]);
         if (!form || form->kind != ATOM_EXPR || form->expr.len != 3u ||
             !(atom_is_symbol(form->expr.elems[0], "=") ||
               atom_is_symbol(form->expr.elems[0], ":"))) {
@@ -11489,7 +11518,7 @@ bool cetta_library_install_definitions(CettaLibraryContext *ctx, Space *space,
     }
     CettaPettaDocumentFailure failure = CETTA_PETTA_DOCUMENT_OK;
     Atom *detail = NULL;
-    bool ok = cetta_library_petta_execute_document_ids(ctx, space, arena,
+    bool ok = cetta_library_petta_execute_document_ids(ctx, space, universe, arena,
         eval_current_persistent_arena(), eval_current_registry(), ids, count,
         NULL, NULL, NULL, NULL, NULL, &failure, &detail);
     free(ids);
@@ -11516,10 +11545,11 @@ bool cetta_library_petta_process_text(
 
     AtomId *atom_ids = NULL;
     char diagnostic[512];
+    TermUniverse *universe = space->native.universe;
     int atom_count = ctx->session.language_id == CETTA_LANGUAGE_PRIME
-        ? prime_semantics_read_source_text_ids(NULL, text, space->native.universe,
+        ? prime_semantics_read_source_text_ids(NULL, text, universe,
             &atom_ids, diagnostic, sizeof(diagnostic))
-        : parse_metta_text_ids_diagnostic(text, space->native.universe,
+        : parse_metta_text_ids_diagnostic(text, universe,
             &atom_ids, diagnostic, sizeof(diagnostic));
     if (atom_count < 0) {
         const char *message = diagnostic[0] != '\0'
@@ -11539,7 +11569,7 @@ bool cetta_library_petta_process_text(
         CETTA_PETTA_DOCUMENT_OK;
     Atom *detail = NULL;
     bool ok = cetta_library_petta_execute_document_ids(
-        ctx, space, eval_arena, persistent_arena,
+        ctx, space, universe, eval_arena, persistent_arena,
         registry, atom_ids, atom_count,
         &runnable_results, NULL, NULL, NULL, NULL, &failure, &detail);
     free(atom_ids);
@@ -12216,18 +12246,19 @@ static bool load_he_document(CettaLibraryContext *ctx, const char *path,
     char diagnostic[512] = {0};
     AtomId *ids = NULL;
     int count = 0;
+    TermUniverse *universe = space->native.universe;
     int parsed = source ? parse_metta_bytes_prefix_ids(
-        source->bytes, source->length, space->native.universe,
+        source->bytes, source->length, universe,
         &ids, &count, diagnostic, sizeof(diagnostic)) : parse_metta_file_prefix_ids(
-        path, space->native.universe, &ids, &count, diagnostic, sizeof(diagnostic));
+        path, universe, &ids, &count, diagnostic, sizeof(diagnostic));
     /* A trailing directive marker has no complete body to execute. */
-    if (count > 0 && tu_kind(space->native.universe, ids[count - 1]) == ATOM_SYMBOL &&
-        tu_sym(space->native.universe, ids[count - 1]) == g_builtin_syms.bang)
+    if (count > 0 && tu_kind(universe, ids[count - 1]) == ATOM_SYMBOL &&
+        tu_sym(universe, ids[count - 1]) == g_builtin_syms.bang)
         count--;
     CettaPettaDocumentFailure failure = CETTA_PETTA_DOCUMENT_OK;
     Atom *detail = NULL;
     bool ok = cetta_library_petta_execute_document_ids(
-        ctx, space, eval_arena, persistent_arena, registry,
+        ctx, space, universe, eval_arena, persistent_arena, registry,
         ids, count, NULL, last_results, NULL, NULL, NULL, &failure, &detail);
     free(ids);
     if (!ok) {
@@ -12354,14 +12385,13 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
     } else {
         /* The forms of a file of PeTTa's run while others have the world (library_lets_go). */
         bool paused = ctx->session.language_id == CETTA_LANGUAGE_PETTA && cetta_world_pause();
+        TermUniverse *universe = work_space ? work_space->native.universe : NULL;
         int n = ctx->session.language_id == CETTA_LANGUAGE_PRIME
             ? source
                 ? prime_semantics_read_source_bytes_ids(NULL, source->bytes, source->length,
-                    work_space ? work_space->native.universe : NULL, &atom_ids, NULL, 0u)
-                : prime_semantics_read_source_file_ids(NULL, path,
-                    work_space ? work_space->native.universe : NULL, &atom_ids, NULL, 0u)
-            : parse_metta_file_ids(path,
-                work_space ? work_space->native.universe : NULL, &atom_ids);
+                    universe, &atom_ids, NULL, 0u)
+                : prime_semantics_read_source_file_ids(NULL, path, universe, &atom_ids, NULL, 0u)
+            : parse_metta_file_ids(path, universe, &atom_ids);
         if (n < 0) {
             ok = false;
             /* PeTTa raises the reference's syntax error for a document it
@@ -12376,7 +12406,7 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
                 CETTA_PETTA_DOCUMENT_OK;
             Atom *detail = NULL;
             ok = cetta_library_petta_execute_document_ids(
-                ctx, work_space, eval_arena,
+                ctx, work_space, universe, eval_arena,
                 persistent_arena, registry,
                 atom_ids, n, NULL, last_results, NULL, NULL, NULL, &failure, &detail);
             if (!ok) {
@@ -13402,6 +13432,7 @@ static bool cetta_library_run_text_internal(CettaLibraryContext *ctx, Space *spa
     AtomId *ids = NULL;
     int count = 0;
     char diagnostic[512] = {0};
+    TermUniverse *universe = work->native.universe;
     bool supplied = execution && execution->forms;
     int parsed = 0;
     if (supplied) {
@@ -13409,12 +13440,12 @@ static bool cetta_library_run_text_internal(CettaLibraryContext *ctx, Space *spa
         count = execution->form_count;
     } else {
         parsed = parse_metta_bytes_prefix_ids(
-            (const uint8_t *)text, strlen(text), work->native.universe,
+            (const uint8_t *)text, strlen(text), universe,
             &ids, &count, diagnostic, sizeof(diagnostic));
     }
     bool dangling_directive = count > 0 &&
-        tu_kind(work->native.universe, ids[count - 1]) == ATOM_SYMBOL &&
-        tu_sym(work->native.universe, ids[count - 1]) == g_builtin_syms.bang;
+        tu_kind(universe, ids[count - 1]) == ATOM_SYMBOL &&
+        tu_sym(universe, ids[count - 1]) == g_builtin_syms.bang;
     if (execution && (parsed < 0 || dangling_directive)) {
         if (report) {
             report->status = CETTA_DOCUMENT_PARSE_FAILED;
@@ -13432,7 +13463,7 @@ static bool cetta_library_run_text_internal(CettaLibraryContext *ctx, Space *spa
     loads->module_token_scope = registry;
     CettaPettaDocumentFailure failure = CETTA_PETTA_DOCUMENT_OK;
     bool ok = cetta_library_petta_execute_document_ids(
-        ctx, work, arena, persistent, registry, ids, count,
+        ctx, work, universe, arena, persistent, registry, ids, count,
         NULL, NULL, observer, observer_context, execution, &failure, error_out);
     if (report) {
         report->completion = execution ? execution->completion : CETTA_EVAL_COMPLETE;
@@ -16013,7 +16044,8 @@ static bool library_copy_loaded_module_own_atoms(
     CettaGuardSection copying;
     space_guard_section_open2(&copying, target, CETTA_GUARD_WRITE, entry->space,
                               space_observation_mode(entry->space));
-    TermUniverse *u = entry->space->native.universe;
+    /* A space that a branch has made keeps its atoms in a store of its own. */
+    TermUniverse *u = entry->space->native.universe, *to = target->native.universe;
     CettaIndex start = space_imported_length(entry->space);
     CettaCount total = space_length64(entry->space);
     CettaCount own_count = total > start ? (total - start) : 0u;
@@ -16051,20 +16083,24 @@ static bool library_copy_loaded_module_own_atoms(
          * gives: the module's `&self` there is the target.  It keeps its
          * type evidence. */
         AtomId copy = id;
-        if (!tu_hdr(u, id)) {
+        if (to != u || !tu_hdr(u, id)) {
             Atom *atom = term_universe_get_atom(u, id);
             ImportAsRenames none = {0};
             Atom *here = atom
                 ? import_as_rename_atom(eval_arena, &none, atom, entry->space,
                                         target, 0u)
                 : NULL;
-            if (here && here != atom && u->persistent_arena)
-                copy = term_universe_store_atom_id(u, u->persistent_arena,
-                                                   here);
+            if (to != u || (here && here != atom && u->persistent_arena))
+                copy = term_universe_store_atom_id(to, NULL, here);
+            if (copy == CETTA_ATOM_ID_NONE && to != u) {
+                *error_out = atom_symbol(eval_arena, "module copy allocation failed");
+                refused = true;
+                break;
+            }
             if (copy == CETTA_ATOM_ID_NONE)
                 copy = id;
         }
-        if (copy == id) {
+        if (to == u && copy == id) {
             space_add_atom_id_copy(target, id, entry->space, start + i);
         } else {
             Atom *given = space_reads_type_evidence(entry->space)

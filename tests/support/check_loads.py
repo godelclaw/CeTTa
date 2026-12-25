@@ -110,6 +110,19 @@ FILES = {
 !(until {other} 200)
 !(import-as! &self names_{following} {following})""" for one, sign, other, following in (
         ("a", "READ", "CHANGED", "b"), ("b", "CHANGED", "READ", "a"))},
+    # Its space links two modules before all of it is there.
+    "links": """(row 1)
+!(import-as! &self priced k)
+(row 2)
+(row (deep (term "three")))
+!(import-as! &self five m)
+!(add-atom &self (row 4))
+(= (dear $n) (+ 1 (k:price $n)))
+(row 6)""",
+    "links_one": "(row 1)\n!(import-as! &self five m)\n(row 2)",
+    "rows_and_word": "(row 1)\n(row (deep (term \"two\")))\n(= (cost $n) (* 10 $n))",
+    "many_rows": "(row 0 first)\n!(add-atom &board (begun yes))\n" +
+                 "\n".join(f'(row {i} (of "text {i}"))' for i in range(1, 30001)),
     # The program has one of its own by that name.
     "clashes": "!(import! &self signs)\n(= (price $n) $n)\n!(gives READ)\n!(until CHANGED 4000)",
 }
@@ -290,6 +303,35 @@ CASES = {
 !(collapse (match &self (taken) 1))
 !(collapse (get-atoms &notes))""", r"^\(\(did 1 \(\)\) true\)\n\(1\)\n\(\)$", []),
 
+    # What a branch has made goes to the store of the first module that it links, and so does
+    # the rest of the file.
+    **{f"a file links modules into {what} that a branch has made": (HEAD + f"""
+(= (loads) {way.format(f"""(let* (($made {made}) ($_ (import! $made links)))
+   (made (msort (collapse (match $made (row $x) $x))) (collapse (match $made (= (dear $n) $is) $is))))""")})
+{beside("(loads)", "(loads)")}""", r'^\((\(made \(1 2 4 5 6 \(deep \(term "three"\)\)\) \(\(\+ 1 \(k:price \$V\d\)\)\)\) ?){2}\)$', [])
+       for what, made, way in (
+           ("a space", "(new-space)", "{}"), ("a set", "(new-space set)", "{}"), ("a queue", "(new-space queue)", "{}"),
+           ("a space in a transaction", "(new-space)", "(transaction {})"))},
+    # Another branch can do it at any time, too.
+    **{f"another branch links a module into the space while the file's {part} are read": (f"""
+!(bind! &board (new-space))
+(= (seen $what) (if (== (collapse (match &board ($what $x) $x)) ()) (seen $what) yes))
+(= (loads) (let* (($made (new-space)) ($_ (add-atom &board (box $made))) ($_ (import! $made many_rows)))
+   (rows-there (length (collapse (match $made (row $x $text) $x))) (length (collapse (match $made (row $x (of $text)) $text))))))
+(= (links) (let* (($_ (seen {sign})) ($space (car-atom (collapse (match &board (box $x) $x)))) ($_ (import-as! $space priced k)))
+   (linked (seen {sign}))))
+{beside("(loads)", "(links)")}""", r"^\(\(rows-there 30001 30000\) \(linked yes\)\)$", []) for part, sign in (("forms", "box"), ("rows", "begun"))},
+    # The transaction rests on its own space, and on nothing that was there only meanwhile.
+    "a file links a module into the space of a transaction, and the transaction ends": (f"""
+(= (tries $made) (let $_ (import! $made links_one) (msort (collapse (match $made (row $x) $x)))))
+""" + "\n".join([beside("(tries (new-space))", "(transaction (tries (new-space)))")] * 4),
+        r"\A(\(\(1 2 5\) \(1 2 5\)\)\n){4}\Z", []),
+    # What the instance of a module holds is copied into the store of the branch.
+    "a file that has a name already is loaded into a space that a branch has made": (f"""
+!(import-as! &self rows_and_word k)
+(= (loads) (let* (($made (new-space)) ($_ (import! $made rows_and_word)))
+   (made (collapse (match $made (row $x) $x)) (collapse (match $made (= (cost $n) $is) $is)))))
+{beside("(loads)", "(transaction (loads))")}""", r'^\((\(made \(1 \(deep \(term "two"\)\)\) \(\(\* 10 \$V\d\)\)\) ?){2}\)$', []),
     # A later one can lie where an earlier one was.
     "a file is loaded into one space after another that a branch has made": (f"""
 (= (loads) (let* (($made (new-space)) ($_ (import! $made five))) (collapse (match $made (row $x) $x))))
@@ -391,11 +433,13 @@ def run(binary, workers, profile, name):
     text, right, wanted = CASES[name][:3]
     with tempfile.TemporaryDirectory(prefix="cetta-loads-", dir=os.environ.get("TMPDIR")) as folder:
         for file, lines in {**FILES, "program": text}.items():
+            if len(lines) > 100000 and file not in text:
+                continue
             for sign in ("READ", "CHANGED", "NOTES"):
                 lines = lines.replace(sign, f'"{folder}/{sign.lower()}"')
             Path(folder, f"{file}.metta").write_text(lines + "\n")
-        # In the default profile there is no inventory, and no name is bound again.
-        if not profile and re.search(r"module-inventory!|bind! &made", text):
+        # In the default profile there is no inventory, no name is bound again, and all spaces are bags.
+        if not profile and re.search(r"module-inventory!|bind! &made|new-space (set|queue)", text):
             profile = "extended"
         done = subprocess.run([binary, "--lang", "petta", *(["--profile", profile] if profile else []),
                                "--num-threads", str(workers), f"{folder}/program.metta"],
