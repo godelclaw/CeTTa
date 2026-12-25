@@ -41221,6 +41221,24 @@ bool eval_space_take(Space *root, Arena *arena, Space *space, Atom *pattern,
     return taken && !*error;
 }
 
+/* MOMENT, just opened, holds the ordered space S, whose next atom is about to be taken.
+ * Whoever has claimed that one goes first, and then another may be the next.  False where
+ * the evaluation stops before that. */
+static bool eval_space_next_passes(CettaGuardSection *moment, Space *s, Arena *a) {
+    CETTA_LOOK_COVER(asked);    /* by taking it */
+    while (CETTA_COORDINATION_ACTIVE() && space_claimed(s)) {
+        Atom *next = space_peek(s), *wanted = next ? atom_deep_copy(a, next) : NULL;
+        if (!wanted)
+            break;
+        if (!space_claim_pass(moment, s, NULL, wanted, true))
+            return false;
+        next = space_peek(s);
+        if (next && atom_eq(next, wanted))
+            break;
+    }
+    return true;
+}
+
 typedef struct {
     PettaSpacePreparedRemoval removal;
     Atom *call;
@@ -111629,6 +111647,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
             return METTA_DISPATCH_HANDLED;
         }
         Atom *popped = NULL;
+        if (!eval_space_next_passes(&moment, target, a))
+            return METTA_DISPATCH_HANDLED;
         if (!space_pop(target, &popped)) {
             Atom *space_error = space_backend_error_if_set(a, (*call));
             if (space_error) {
@@ -111705,6 +111725,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_storage_dispatch(
             }
             outcome_set_add(os, he_admit_data(a, payload_rebind_resources(a, item)), empty);
         } else {
+            if (!space_change_section(&moment, target, NULL, NULL, true))
+                return METTA_DISPATCH_HANDLED;
             if (!space_truncate64(target, idx)) {
                 Atom *space_error = space_backend_error_if_set(a, (*call));
                 if (space_error) {
@@ -121987,6 +122009,8 @@ petta_lowered_to_shared_form:
                 ordered_op == ORDERED_SPACE_PEEK
                     ? space_observation_mode(target) : CETTA_GUARD_WRITE);
             Atom *taken = NULL;
+            if (ordered_op != ORDERED_SPACE_PEEK && !eval_space_next_passes(&moment, target, a))
+                return;
             bool found = ordered_op == ORDERED_SPACE_PEEK
                 ? (taken = space_peek(target)) != NULL
                 : space_pop(target, &taken);
@@ -122038,6 +122062,8 @@ petta_lowered_to_shared_form:
             }
             outcome_set_add(os, payload_rebind_resources(a, item), &_empty);
         } else {
+            if (!space_change_section(&moment, target, NULL, NULL, true))
+                return;
             if (!space_truncate64(target, idx)) {
                 Atom *space_error = space_backend_error_if_set(a, atom);
                 if (space_error) {

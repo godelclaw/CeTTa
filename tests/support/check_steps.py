@@ -453,6 +453,30 @@ AT_ONCE = {
 !(progn (add-atom &go keeper) (add-atom &go news))
 !(collapse (get-atoms &one))""", r"(?s)^\(did 2 3\)\n.*^\(stayed 1 seen\)\n.*^\(\(job 4\)\)$", []),
     # Only that queue stands still, and only for the atoms it gives.
+    # Whoever pops a queue or cuts it off waits as well, and then takes what is there.
+    **{f"somebody {what} a queue whose first another keeps, who {ends}": (STAYS + ORDERED + f"""
+(= (goes) (let* (($_ (until READ 4000)) ($r {does})) (done $r)))
+(= (ends) (let* (($_ (until READ 4000)) ($_ (io:sleep 200)) ($_ (fs:append-text CHANGED "x"))) ended))
+!(collapse (hyperpose ({keeper} (goes) (ends))))
+!(collapse (get-atoms &one))""", rf"^\({said} \(done {gets}\) ended\)\n\({left}\)$", [])
+       for ends, keeper, said in (("stands", "(catch (stays-first))", r"\(stayed 3 seen\)"),
+                                  ("fails", "(collapse (transaction (let $_ (stays-first) (empty))))", r"\(\)"))
+       for what, does, gets, left in (
+           ("pops", "(space-pop &one)", *((r"\(job 4\)", "") if ends == "stands" else (r"\(job 3\)", r"\(job 4\)"))),
+           ("cuts off", "(let $_ (space-truncate &one 0) all)", "all", ""))},
+    # Two that have acted take one each, and the second stays longer: after the first job the
+    # next one is another's, too.
+    "somebody pops a queue, and of its first two jobs each is kept": (STAYS + ORDERED + """
+!(add-atom &one (job 6))
+(= (keeps $n $sign $ms)
+   (transaction
+     (let* (($_ (fs:append-text $sign "x")) ($r (remove-atom &one (job $n))) ($_ (until CHANGED 4000)) ($_ (io:sleep $ms)))
+       (kept $n $r))))
+(= (goes $ms) (let* (($_ (until READ 4000)) ($_ (until NOTES 4000)) ($_ (io:sleep $ms))) now))
+!(collapse (hyperpose ((catch (keeps 3 READ 0)) (catch (keeps 4 NOTES 200))
+                       (let* (($_ (goes 100)) ($next (space-pop &one))) (popped $next))
+                       (let* (($_ (goes 200)) ($_ (fs:append-text CHANGED "x"))) ended))))""",
+        r"^\(\(kept 3 true\) \(kept 4 true\) \(popped \(job 6\)\) ended\)$", ["x"]),
     "one has acted, and takes a job after that, which somebody else wants": (LATER + """
 !(collapse (hyperpose ((catch (takes-more NOTES 400)) (wants 100))))""", r"^\(\(has 1 true\) \(found none\)\)$", ["acted"]),
     # The first has taken it, too, before somebody else wants it, and has acted.
