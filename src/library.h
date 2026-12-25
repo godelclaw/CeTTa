@@ -103,7 +103,9 @@ typedef struct {
 } CettaLoadedModule;
 
 typedef struct {
-    Space *space;
+    /* The space that it is loaded into, by its number: another can have its address once
+     * it is gone.  0: none. */
+    uint64_t instance;
     CettaLibraryNote note;
     bool loading;
     /* The transaction that has loaded it, by its number, until that is decided;

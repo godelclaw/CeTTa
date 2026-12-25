@@ -2862,7 +2862,7 @@ static void cetta_library_pop_import_alias(CettaLibraryContext *ctx) {
 }
 
 static void imported_file_forget(CettaImportedFile *file) {
-    file->space = NULL;
+    file->instance = 0u;
     file->loading = false;
     file->path[0] = '\0';
 }
@@ -2935,7 +2935,7 @@ static void library_retire_module_space(CettaLibraryContext *ctx,
 static void discard_module_instance(CettaLibraryContext *ctx,
                                     CettaLoadedModule *module) {
     for (uint32_t i = 0u; module->space && i < ctx->imported_file_len; i++)
-        if (ctx->imported_files[i].space == module->space)
+        if (ctx->imported_files[i].instance == space_instance_id(module->space))
             imported_file_forget(&ctx->imported_files[i]);
     imported_files_trim(ctx);
     cetta_foreign_he_module_release(module->provider);
@@ -5244,11 +5244,11 @@ Space *cetta_library_program_space(CettaLibraryContext *ctx, Space *space) {
     return space;
 }
 
-/* Whether the file at PATH is loaded into SPACE, as a name that a step asks for. */
-static SymbolId imported_file_name(const Space *space, const char *path) {
+/* Whether the file at PATH is loaded into the space INSTANCE, as a name that a step asks
+ * for. */
+static SymbolId imported_file_name(uint64_t instance, const char *path) {
     char name[PATH_MAX + 32];
-    snprintf(name, sizeof(name), "%llu:%s",
-             (unsigned long long)space_instance_id(space), path);
+    snprintf(name, sizeof(name), "%llu:%s", (unsigned long long)instance, path);
     return symbol_intern_cstr(g_symbols, name);
 }
 
@@ -5261,10 +5261,11 @@ static bool imported_file_found(const CettaImportedFile *file) {
 static int64_t imported_file_lookup(CettaLibraryContext *ctx, Space *space,
                                     const char *path) {
     space = cetta_library_program_space(ctx, space);
+    const uint64_t instance = space_instance_id(space);
     if (cetta_look && space)
-        space_look_ask_name(&ctx->imported_files, imported_file_name(space, path));
+        space_look_ask_name(&ctx->imported_files, imported_file_name(instance, path));
     for (uint32_t i = 0; i < ctx->imported_file_len; i++) {
-        if (ctx->imported_files[i].space == space &&
+        if (ctx->imported_files[i].instance == instance &&
             imported_file_found(&ctx->imported_files[i]) &&
             strcmp(ctx->imported_files[i].path, path) == 0) {
             return (int64_t)i;
@@ -5280,10 +5281,10 @@ static int64_t imported_file_note(CettaLibraryContext *ctx, Space *space,
     if (!library_reserve_imported_file(ctx))
         return -1;
     CettaImportedFile *file = &ctx->imported_files[ctx->imported_file_len];
-    file->space = cetta_library_program_space(ctx, space);
+    file->instance = space_instance_id(cetta_library_program_space(ctx, space));
     file->note = library_note(ctx);
     file->loading = false;
-    const SymbolId name = imported_file_name(file->space, path);
+    const SymbolId name = imported_file_name(file->instance, path);
     file->loader = eval_transaction_loads ? eval_transaction_loads(&ctx->imported_files, name) : 0u;
     snprintf(file->path, sizeof(file->path), "%s", path);
     if (!file->loader)
@@ -5302,7 +5303,7 @@ void cetta_library_settle_files(CettaLibraryContext *ctx, uint64_t transaction,
             file->path[0] = '\0';
         else if (!into)
             space_look_name_changed(&ctx->imported_files,
-                                    imported_file_name(file->space, file->path));
+                                    imported_file_name(file->instance, file->path));
     }
     if (ctx)
         imported_files_trim(ctx);
@@ -5315,7 +5316,7 @@ void cetta_library_claim_files(CettaLibraryContext *ctx, uint64_t transaction,
         const CettaImportedFile *file = &ctx->imported_files[i];
         if (file->loader == transaction && file->path[0] != '\0')
             space_claim_change_name(claim, &ctx->imported_files,
-                                    imported_file_name(file->space, file->path));
+                                    imported_file_name(file->instance, file->path));
     }
 }
 
@@ -12794,7 +12795,8 @@ static bool library_file_turn(CettaLibraryContext *ctx, const CettaImportPlan *p
     uint64_t outermost;
     return library_load_turn(
         &ctx->imported_files,
-        imported_file_name(cetta_library_program_space(ctx, space), plan->canonical_path),
+        imported_file_name(space_instance_id(cetta_library_program_space(ctx, space)),
+                           plan->canonical_path),
         !(eval_transaction_number && eval_transaction_number(&outermost)), turn);
 }
 
@@ -13162,7 +13164,7 @@ static bool library_space_copied_module(CettaLibraryContext *ctx, Space *space,
                                         const Space *module) {
     space = cetta_library_program_space(ctx, space);
     for (uint32_t i = 0u; i < ctx->imported_file_len; i++) {
-        if (ctx->imported_files[i].space != space ||
+        if (ctx->imported_files[i].instance != space_instance_id(space) ||
             !imported_file_found(&ctx->imported_files[i]))
             continue;
         const CettaLoadedModule *known =

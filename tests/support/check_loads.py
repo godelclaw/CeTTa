@@ -290,6 +290,11 @@ CASES = {
 !(collapse (match &self (taken) 1))
 !(collapse (get-atoms &notes))""", r"^\(\(did 1 \(\)\) true\)\n\(1\)\n\(\)$", []),
 
+    # A later one can lie where an earlier one was.
+    "a file is loaded into one space after another that a branch has made": (f"""
+(= (loads) (let* (($made (new-space)) ($_ (import! $made five))) (collapse (match $made (row $x) $x))))
+""" + "\n".join([beside("(loads)", "(transaction (loads))", "(loads)")] * 8), r"\A(\(\(5\) \(5\) \(5\)\)\n){8}\Z", []),
+
     # Two files at once.
     "two files are loaded at once": (HEAD + f"""
 {beside("(import! &self one)", "(import! &self other)")}
