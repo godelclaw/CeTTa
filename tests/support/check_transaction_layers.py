@@ -349,6 +349,17 @@ DEEPENED = """!(bind! &s (new-space))
 !(println! (left (length (collapse (match &s $x $x)))))
 """
 
+# There are faster ways to join and to count, but none of them for a layer.
+JOINED = """!(bind! &s (new-space))
+(= (fill $n) (if (== $n 0) done
+  (let* (($m (% $n 100)) ($_1 (add-atom &s (p $n $m))) ($_2 (add-atom &s (q $m $n))))
+    (fill (- $n 1)))))
+(= (ask $n $sum) (if (== $n 0) $sum
+  (let $c (size-atom (collapse (match &s (, (p $x 7) (q 7 $y)) $x))) (ask (- $n 1) (+ $sum $c)))))
+!(fill 5000)
+!(println! (joined (transaction (let $_ (add-atom &s (other 1)) (ask 2000 0)))))
+"""
+
 
 def seconds(binary, path, program, copies, answer):
     """The processor time of PROGRAM, which must say ANSWER; None where it does not."""
@@ -367,7 +378,9 @@ def check_cost(binary, directory):
     """The processor time that 400 transactions add to a program with 60,000 rows."""
     path = os.path.join(directory, "cost.metta")
     for does, program, answer in (("takes 12,000 rows away", EMPTIED, "(left 0)"),
-                                  ("works through 16,000 rows", DEEPENED, "(left 201)")):
+                                  ("works through 16,000 rows", DEEPENED, "(left 201)"),
+                                  ("joins 5,000 rows 2,000 times", JOINED,
+                                   "(joined 5000000)")):
         laid, copied = (seconds(binary, path, program, copies, answer)
                         for copies in (False, True))
         if laid is None or copied is None:

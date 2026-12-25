@@ -4362,12 +4362,6 @@ bool space_replay_onto(Space *s, const SpaceReplay *replay) {
 static bool space_overlay_base_index_removed(const Space *s, CettaIndex idx);
 static CettaCount space_overlay_visible_base_count(const Space *s);
 
-/* The layer S has gone out of its way for so many occurrences more. */
-static inline void space_layer_detour(const Space *s, uint64_t occurrences) {
-    _Atomic uint64_t *detours = &((Space *)s)->layer_detours;
-    atomic_store_explicit(detours, atomic_load_explicit(detours, memory_order_relaxed) +
-                                       occurrences, memory_order_relaxed);
-}
 /* Moving so many of the positions that a layer keeps costs as much as passing over one
  * occurrence. */
 enum { SPACE_LAYER_POSITIONS_MOVED = 128 };
@@ -6179,13 +6173,19 @@ space_occurrence_cursor_next_shown(SpaceOccurrenceCursor *cursor,
                 space_layer_detour(cursor->occurrences->space, 1u);
             continue;
         }
+        if (cursor->occurrences && cursor->occurrences->space)
+            space_layer_read(cursor->occurrences->space);
         if (logical_index_out)
             *logical_index_out = index - gone;
         return step;
     }
     SpaceOccurrenceCursorStep step = space_occurrence_cursor_next_own(cursor, &index);
-    if (step == SPACE_OCCURRENCE_CURSOR_ITEM && logical_index_out)
-        *logical_index_out = b->shown + index;
+    if (step == SPACE_OCCURRENCE_CURSOR_ITEM) {
+        if (cursor->occurrences && cursor->occurrences->space)
+            space_layer_read(cursor->occurrences->space);
+        if (logical_index_out)
+            *logical_index_out = b->shown + index;
+    }
     return step;
 }
 
@@ -26081,6 +26081,7 @@ AtomId space_get_atom_id_at64(const Space *s, CettaIndex idx) {
         return CETTA_ATOM_ID_NONE;
     if (!space_has_overlay_base(s))
         return space_match_backend_get_atom_id_at64(s, idx);
+    space_layer_read(s);
     CettaCount base_visible = space_overlay_visible_base_count(s);
     if (idx < base_visible) {
         CettaIndex raw = 0;
@@ -26098,6 +26099,7 @@ static __attribute__((noinline)) Atom *space_get_projected_at64(
             s, idx, space_match_backend_get_atom_id_at64(s, idx));
         return decoration ? decoration : space_match_backend_get_at64(s, idx);
     }
+    space_layer_read(s);
     CettaCount base_visible = space_overlay_visible_base_count(s);
     if (idx < base_visible) {
         CettaIndex raw = 0;

@@ -481,7 +481,7 @@ typedef struct Space {
     CettaIndex overlay_removed_base_len;
     CettaIndex overlay_removed_base_cap;
     /* What being a layer has cost: the occurrences beneath that were passed over because
-     * it shows them no more, and what else that took, in these terms. */
+     * it shows them no more, and what else that took, in these terms; and its reading. */
     _Atomic uint64_t layer_detours;
     uint64_t payload_owner_epoch;
     uint64_t payload_export_owner_epoch;
@@ -2312,6 +2312,19 @@ static inline bool space_has_base(const Space *s) { return s->overlay_base != NU
  * for them reads what lies beneath by itself. */
 static inline bool space_is_transaction_layer(const Space *s) {
     return s->laid_by_transaction && s->overlay_base != NULL;
+}
+/* The layer S has gone out of its way for so many occurrences more. */
+static inline void space_layer_detour(const Space *s, uint64_t occurrences) {
+    _Atomic uint64_t *detours = &((Space *)s)->layer_detours;
+    atomic_store_explicit(detours, atomic_load_explicit(detours, memory_order_relaxed) +
+                                       occurrences, memory_order_relaxed);
+}
+/* An occurrence of S was read by its place.  The faster ways to join and to count do not
+ * read a layer; so where a transaction has read as much as a copy costs, the copy is made. */
+enum { SPACE_LAYER_READ = 2 };
+static inline void space_layer_read(const Space *s) {
+    if (s->laid_by_transaction)
+        space_layer_detour(s, SPACE_LAYER_READ);
 }
 
 /* The steps of the journal GENERATION (serial >> 32) that a reader has made itself. */

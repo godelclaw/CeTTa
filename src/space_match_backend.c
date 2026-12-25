@@ -11768,6 +11768,7 @@ static CettaIndex space_layer_candidates(Space *s, Atom *pattern,
         free(beneath);
         beneath = NULL;
     }
+    space_layer_detour(s, 4u + count / 32u);
     if (out)
         *out = beneath;
     else
