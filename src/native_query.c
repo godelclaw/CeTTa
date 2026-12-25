@@ -2980,6 +2980,14 @@ CettaNativeQueryStatus cetta_native_query_run(
         variables.len = cetta_relational_plan_variable_count(plan);
         for (size_t i = 0u; i < variables.len; i++)
             variables.ids[i] = cetta_relational_plan_variable_at(plan, i);
+        /* What is added to a space whose rows are read where they stand
+         * waits until all are read: a head that takes its relation in the
+         * meantime takes its earlier rows out of the list, and those after
+         * them move up. */
+        for (size_t effect = 0u; cetta_relational_plan_reads_rows(plan) &&
+             effects && effect < query->effect_count; effect++)
+            deferred |= space_mutation_target(query->effects[effect].target) ==
+                space_mutation_target(query->source);
     } else {
         /* A selective query, or one whose atoms the plan cannot key, such as
          * atoms holding variables inside a column, which the loops read one

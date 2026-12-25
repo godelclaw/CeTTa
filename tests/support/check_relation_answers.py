@@ -9,10 +9,10 @@ CETTA_SPACE_DENSE=off a space keeps all as rows, and with eager it begins relati
 the first fact, so the three must be the same store to every reader.
 
 The programs written out here put rows that no relation takes before, among and after
-many that one does.  The others are made at random from a seed: they add rows one by one,
-in batches and by the thousand, take them away by value and by pattern, copy them from
-space to space, match, join, count and fold.  Answers and contents must be the same bags:
-no order of rows is promised.
+many that one does, or add to the space they read.  The others are made at random from a
+seed: they add rows one by one, in batches and by the thousand, take them away by value and
+by pattern, copy them from space to space, match, join, count and fold.  Answers and
+contents must be the same bags: no order of rows is promised.
 """
 import argparse
 import collections
@@ -29,13 +29,14 @@ SETTINGS = ("off", None, "eager")
 
 FILL = """(= (fill $s $n) (if (== $n 0) done (let $u (add-atom $s (p 0 $n)) (fill $s (- $n 1)))))
 (= (deep $s $n) (if (== $n 0) done (let $u (add-atom $s (p $n (d $n))) (deep $s (- $n 1)))))
+(= (rows $s $n) (if (== $n 0) done (let $u (add-atom $s (r (d $n) 2)) (rows $s (- $n 1)))))
 """
 SEVEN = "!(println! (seven (collapse (match &s (p 7 $z) $z))))\n"
 JOINED = "!(println! (joined (collapse (match &s (, (p 0 7) (p 7 $z)) $z))))\n"
 COUNTED = "!(println! (counted (length (collapse (match &s (p $x $y) 1)))))\n"
 ASK = SEVEN + JOINED + COUNTED
 
-# (what it is about, language, program, the answers).  A space remembers the last head that
+# (what it is about, languages, program, the answers).  A space remembers the last head that
 # kept its rows, and asks it no more: the rows of r leave p to take a relation.
 WRITTEN = (
     ("rows from before the relation", "petta",
@@ -66,6 +67,15 @@ WRITTEN = (
      "!(println! (one (collapse (match &s (p one $q) $q))))\n"
      "!(println! (two (collapse (match &s (p two $q) $q))))\n",
      ("(one ((d ($x $y))))", "(two ((d ($x $y))))")),
+    # A head that takes its relation takes its earlier rows out of the list, and those after
+    # them move up.  No question may be reading the list then.
+    ("facts added to the space that is being read", "petta he",
+     "!(bind! &s (new-space KIND))\n!(add-atom &s (r 1 1))\n!(add-atom &s (p 0 (d 1002)))\n"
+     "!(rows &s 4097)\n"
+     "!(let $all (collapse (match &s (r $x $y) (add-atom &s (p $x (d $y)))))"
+     " (println! (seen (size-atom $all))))\n"
+     "!(let $all (collapse (match &s (p $x $y) 1)) (println! (added (size-atom $all))))\n",
+     ("(seen 4098)", "(added 4099)")),
 )
 
 
@@ -156,7 +166,7 @@ class Program:
             x, y = self.var(), self.var()
             say("!(println! (copied%d %s))" % (self.name(), self.count(
                 "(match %s %s (add-atom %s %s))" % (
-                    space, self.leg(self.value(), x), rng.choice(self.spaces),
+                    space, self.leg(rng.choice((self.value(), y)), x), rng.choice(self.spaces),
                     self.leg(x, "(d %s)" % x)))))
         else:
             self.question(space)
@@ -267,7 +277,7 @@ def main():
             return found and "FAIL: %s (%s): %s" % (about, lang, found)
         jobs = [("%s, %s" % (about, kind or "bag"), lang,
                  FILL + program.replace(" KIND", " " + kind if kind else ""), wanted)
-                for about, lang, program, wanted in WRITTEN
+                for about, langs, program, wanted in WRITTEN for lang in langs.split()
                 for kind in (("", "set") if "KIND" in program else ("set",))]
         for seed in range(options.seed, options.seed + options.programs):
             lang = "he" if seed % 4 == 0 else "petta"
