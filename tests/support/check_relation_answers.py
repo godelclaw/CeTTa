@@ -67,6 +67,13 @@ WRITTEN = (
      "!(println! (one (collapse (match &s (p one $q) $q))))\n"
      "!(println! (two (collapse (match &s (p two $q) $q))))\n",
      ("(one ((d ($x $y))))", "(two ((d ($x $y))))")),
+    # Asked before the removal, or with a number in the pattern, the question gives the
+    # relation back or takes another way, and shows nothing.
+    ("an open row in the relation stays when the one beside it goes", "petta",
+     "!(bind! &s (new-space set))\n!(deep &s 5000)\n!(add-atom &s (p seven (d $any)))\n"
+     "!(add-atom &s (r $any one))\n!(remove-atom &s (r two one))\n"
+     "!(println! (none (== () (collapse (once (match &s (p seven (d nine)) yes))))))\n" + COUNTED,
+     ("(none false)", "(counted 5001)")),
     # A head that takes its relation takes its earlier rows out of the list, and those after
     # them move up.  No question may be reading the list then.
     ("facts added to the space that is being read", "petta he",
