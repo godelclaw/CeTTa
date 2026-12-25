@@ -744,6 +744,9 @@ Space *eval_whole_space_read(Space *space) __attribute__((weak));
 Space *eval_named_space(const Atom *atom, bool writes) __attribute__((weak));
 /* The space that SPACE is a transaction's own copy of, or SPACE itself. */
 Space *eval_original_space(Space *space) __attribute__((weak));
+/* A file is about to be loaded into SPACE.  Where the calling thread has made that for a new
+ * name, the other branches know it by its name from now on. */
+void eval_import_begins(Arena *a, Space *space) __attribute__((weak));
 /* The rules that wait at SPACE, as a space that the caller may change; NULL where none
  * ever has. */
 Space *eval_waiting_rules(Space *space) __attribute__((weak));

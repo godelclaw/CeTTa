@@ -246,6 +246,10 @@ bool space_claim_waits(const CettaClaim *claim, bool waited);
 bool space_claim_wait(CettaClaim *claim, CettaLook *look);
 /* The same until its step may act outside. */
 bool space_claim_act(CettaClaim *claim, CettaLook *look);
+/* Stand in line for the name with the symbol ID in TABLE, which *CLAIM takes, whatever the
+ * calling thread's look is told meanwhile, and KEEP it until *CLAIM ends.  In a circle
+ * another can be keeping it.  False where the evaluation stops. */
+bool space_claim_name(CettaClaim **claim, const void *table, SymbolId id, bool keeps);
 /* How the match that CLAIM would take stands for a search, which can go on to another
  * one: free, or CLAIMED by somebody for his turn (space_claim_waits), or KEPT by one that
  * has acted outside.  From then on RULE, the look of a rule or NULL, is told once that one

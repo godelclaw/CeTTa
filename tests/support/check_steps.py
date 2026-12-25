@@ -420,7 +420,7 @@ AT_ONCE = {
        for which, spaces, wanted in (("first it finds", ("&there", "&jobs"), ["acted"]),
                                      ("second it finds", ("&jobs", "&there"), ["acted"]),
                                      ("second it has found", ("&jobs", "&there", "&third"), ["acted", "slowly"]))},
-    # A file that is loaded holds up all the others, and so its rule waits for no turn of theirs.
+    # A rule that a file leaves waits for the turn of another as any rule does.
     "a file leaves a rule, one job is kept, and it is somebody's turn for the other": (STAYS + """
 !(add-atom &jobs (job 2))
 (= (fails)
@@ -657,13 +657,13 @@ PROGRAMS = {
      left))
 !(collapse (hyperpose ((catch (stays)) (leaves))))
 !(add-atom &jobs (job 2))""", r"(?s)\A\(did 2\)\n.*^\(\(stayed 1 seen\) left\)$", []),
-    # Who holds the world, as a file that is loaded does, never waits.  So this one goes on, and
-    # the other can come to nothing.
+    # It waits until that one has ended, who waits in vain for the file to be loaded.
     "a file takes what another keeps": (STAYS + """
 (= (loads)
    (let* (($_ (until READ 4000)) ($_ (import! &self parts/takes)) ($_ (fs:append-text CHANGED "x"))) loaded))
-!(collapse (hyperpose ((catch (stays)) (loads))))""".replace("parts", str(PARTS)),
-        rf"^\((?:\(stayed 1 seen\)|{REMAINS}) loaded\)$", []),
+!(collapse (hyperpose ((catch (stays)) (loads))))
+!(collapse (match &marks (taken $n) $n))""".replace("parts", str(PARTS)),
+        r"^\(\(stayed 1 never\) loaded\)\n\(\)$", []),
     "a file leaves a rule for what another keeps": (STAYS + """
 (= (leaves)
    (let* (($_ (until READ 4000)) ($_ (import! &self parts/wants)) ($_ (fs:append-text CHANGED "x"))) left))

@@ -13506,7 +13506,8 @@ static bool dispatch_native_invocation(Space *s, Arena *a,
         hyperpose_thread_barrier_head(atom_symbol_current_id(head), head)) {
         if (eval_current_language_id() == CETTA_LANGUAGE_PETTA) {
             /* PeTTa permits every operation.  One on the program itself, its
-               imports and settings, is one step of all of it. */
+               imports and settings, is one step of all of it, but for the
+               forms of a file, which run as any others (library.c). */
             if (hyperpose_global_shared_head(atom_symbol_current_id(head)))
                 cetta_world_section_open(&shared_operation_transition);
         } else if (eval_mark_hyperpose_thread_unsafe()) {
@@ -29209,12 +29210,17 @@ typedef struct {
     Space *space;
     SymbolId bind_key;
     bool is_fresh;
+    const SharedName *names;    /* the last one that a branch had given before */
 } ImportDestination;
+
+/* What this branch has made last for a new name, until the import into it is over. */
+static _Thread_local ImportDestination g_import_destination;
 
 static Arena *eval_names_arena(const Registry *names, Arena *a);
 
 static ImportDestination resolve_import_destination(Arena *a, Atom *target, Atom **error_out) {
     ImportDestination dest = {0};
+    g_import_destination.space = NULL;
     /* A module's `&self` arrives as its space. HE's ImportOp accepts that
      * value only when it denotes the active runner module, not another
      * module's captured space or an arbitrary space value. */
@@ -29291,28 +29297,51 @@ static ImportDestination resolve_import_destination(Arena *a, Atom *target, Atom
     dest.bind_key = bind_key;
     dest.is_fresh = true;
     /* A name of PeTTa's stands for a space before anything is there, and what is to be
-     * loaded may use it.  The other branches find it once that is. */
+     * loaded may use it. */
     if (active_language_id() == CETTA_LANGUAGE_PETTA)
         registry_bind_id(g_registry, bind_key,
                          atom_space(eval_names_arena(g_registry, a), ns));
+    if (g_registry->shared) {
+        dest.names = atomic_load_explicit(&g_registry->shared->latest, memory_order_acquire);
+        g_import_destination = dest;
+    }
     return dest;
 }
 
-/* An import into a new name has loaded: the name means what it loaded, in a
- * branch for every branch (a transaction's names, once it is kept). */
-static void import_destination_name(Arena *a, const ImportDestination *dest) {
+/* An import gives its new name, which means what it loads from now on, in a branch for
+ * every branch (a transaction's names, once it is kept).  False: another branch has given
+ * the name meanwhile, and it means that one's space. */
+static bool import_destination_name(Arena *a, const ImportDestination *dest) {
+    CETTA_SCOPED_SHARED_TRANSITION(naming);
+    if (dest != &g_import_destination)
+        g_import_destination.space = NULL;
+    SharedNames *shared = g_registry->shared;
+    const SharedName *other = NULL;
+    for (const SharedName *at = shared
+             ? atomic_load_explicit(&shared->latest, memory_order_acquire) : NULL;
+         at && at != dest->names; at = at->earlier) {
+        if (atom_symbol_current_id(at->symbol) != dest->bind_key)
+            continue;
+        if (at->space == dest->space)
+            return true;        /* given when its file began to load */
+        other = other ? other : at;
+    }
     Arena *storage = eval_names_arena(g_registry, a);
-    Atom *value = atom_space(storage, dest->space);
+    Atom *value = atom_space(storage, other ? other->space : dest->space);
     if (eval_storage_is_persistent(storage))
         cetta_provenance_assert_not_transient(
             value, "import.registry.fresh-space");
-    if (g_registry->shared) {
-        CETTA_SCOPED_SHARED_TRANSITION(naming);
-        if (!petta_share_name(g_registry, atom_symbol_id(a, dest->bind_key),
-                              dest->space, true, false))
-            eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
-    }
+    if (shared && !other &&
+        !petta_share_name(g_registry, atom_symbol_id(a, dest->bind_key),
+                          dest->space, true, false))
+        eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
     registry_bind_id(g_registry, dest->bind_key, value);
+    return !other;
+}
+
+void eval_import_begins(Arena *a, Space *space) {
+    if (space && g_import_destination.space == space && g_registry && g_registry->shared)
+        (void)import_destination_name(a, &g_import_destination);
 }
 
 /* The space that was made for a new name is not what the name is to mean.  In PeTTa it
@@ -29337,7 +29366,7 @@ static void import_destination_failed(Arena *a, const ImportDestination *dest) {
         return;
     import_destination_unused(dest);
     if (active_language_id() == CETTA_LANGUAGE_PETTA)
-        import_destination_name(a, dest);
+        (void)import_destination_name(a, dest);
 }
 
 /* Upstream reports a failure inside an imported module by its message alone:
@@ -117767,8 +117796,11 @@ static __attribute__((noinline, cold)) EvalImportStep eval_import_form(
         if (!error && imported) {
             if (language_id == CETTA_LANGUAGE_PETTA)
                 petta_specializer_note_import(dest.space);
-            if (dest.is_fresh)
-                import_destination_name(a, &dest);
+            /* Where the name is no new one any more this is an import into it. */
+            if (dest.is_fresh && !import_destination_name(a, &dest)) {
+                *next = atom;
+                return EVAL_IMPORT_CONTINUE;
+            }
             for (uint32_t index = 0u;
                  index < import_result_count; index++) {
                 outcome_set_add(
@@ -122202,8 +122234,11 @@ petta_lowered_to_shared_form:
             preserve_bindings, os, &next);
         if (step == EVAL_IMPORT_ANSWERED)
             return;
-        if (step == EVAL_IMPORT_CONTINUE)
+        if (step == EVAL_IMPORT_CONTINUE) {
+            /* What is left is an import, or several, which hold the world themselves. */
+            cetta_guard_section_close(&shared_operation_transition);
             TAIL_REENTER(next);
+        }
     }
 
     Atom *storage_tail = NULL;

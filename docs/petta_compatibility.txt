@@ -25,6 +25,13 @@ remain in effect, as with separately written imports. Repeating an import
 does not replay its module in the same space. Importing it into another space
 installs its definitions there as well.
 
+With several threads (--num-threads) branches load files side by side. The same
+file is loaded into the same space once: another branch that imports it waits
+until it is loaded, unless each would wait for the other. The rest of the program
+goes on meanwhile and sees the rows as they come, under a new name from the
+first one on. A file that is imported in a transaction appears to it at one
+moment. The rows that a file had brought before an error stay there.
+
 Authority and reference
 -----------------------
 

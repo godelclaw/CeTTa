@@ -5646,6 +5646,12 @@ SUITE_CORRECTNESS_GATES += test-transaction-steps
 test-transaction-steps: $(BIN)
 	@$(CETTA_SCRIPT_RUN_ENV) $(PYTHON) tests/support/check_steps.py $(CETTA_SCRIPT_BIN)
 
+# Files that branches load while others work.
+.PHONY: test-loads-beside-branches
+SUITE_CORRECTNESS_GATES += test-loads-beside-branches
+test-loads-beside-branches: $(BIN)
+	@$(CETTA_SCRIPT_RUN_ENV) $(PYTHON) tests/support/check_loads.py $(CETTA_SCRIPT_BIN)
+
 # A transaction that lays its changes over a space answers as one that copies it
 # (CETTA_TRANSACTION_COPY_REFERENCE=1), and costs no more when the space is long.
 .PHONY: test-transaction-layers

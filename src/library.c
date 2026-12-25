@@ -2873,11 +2873,16 @@ static void imported_files_trim(CettaLibraryContext *ctx) {
         ctx->imported_file_len--;
 }
 
-/* A load that found BEFORE notes has failed: what it has noted since is not loaded. */
+/* A load that found BEFORE notes has failed: what it has noted since is not loaded.  Beside
+ * other branches a file that has been loaded whole meanwhile is, and its rows are there:
+ * others can have found it.  Only what a transaction has loaded goes with that. */
 static void rollback_imported_files(CettaLibraryContext *ctx, uint64_t before) {
-    for (uint32_t i = 0u; i < ctx->imported_file_len; i++)
-        if (library_noted_since(ctx, ctx->imported_files[i].note, before))
-            imported_file_forget(&ctx->imported_files[i]);
+    for (uint32_t i = 0u; i < ctx->imported_file_len; i++) {
+        CettaImportedFile *file = &ctx->imported_files[i];
+        if (library_noted_since(ctx, file->note, before) &&
+            (file->loader || !CETTA_COORDINATION_ACTIVE()))
+            imported_file_forget(file);
+    }
     imported_files_trim(ctx);
 }
 
@@ -2975,11 +2980,16 @@ static void remove_loaded_module(CettaLibraryContext *ctx, uint32_t index) {
     free(module);
 }
 
-/* The same of the modules, the last one first. */
-static void rollback_loaded_modules(CettaLibraryContext *ctx, uint64_t before) {
-    for (uint32_t i = ctx->loaded_module_len; i--;)
-        if (library_noted_since(ctx, ctx->loaded_modules[i]->note, before))
+/* The same of the modules, the last one first: beside other branches only of the one that
+ * has FAILED, if that is new. */
+static void rollback_loaded_modules(CettaLibraryContext *ctx, const CettaLoadedModule *failed,
+                                    uint64_t before) {
+    for (uint32_t i = ctx->loaded_module_len; i--;) {
+        const CettaLoadedModule *module = ctx->loaded_modules[i];
+        if (library_noted_since(ctx, module->note, before) &&
+            (module == failed || !CETTA_COORDINATION_ACTIVE()))
             remove_loaded_module(ctx, i);
+    }
 }
 
 /* A default-profile failed initializer does not invalidate independently
@@ -11310,6 +11320,16 @@ static bool cetta_library_petta_execute_listed_document_ids(
             /* A reader finds a rule with its plan or not at all. */
             CETTA_SCOPED_SPACE_WRITE(row, work_space);
             AtomId block_atom_id = atom_ids[block_index];
+            /* It waits for whoever has claimed the row, as any other that is written. */
+            if (CETTA_COORDINATION_ACTIVE() && space_claimed(work_space) &&
+                !space_claim_pass(&row, work_space, NULL,
+                                  term_universe_get_atom(work_space->native.universe,
+                                                         block_atom_id), false)) {
+                petta_program_declaration_block_free(block);
+                if (failure_out)
+                    *failure_out = CETTA_PETTA_DOCUMENT_EVAL_FAILED;
+                return false;
+            }
             /* A fact is only stored: the program reads equations and type
              * declarations, so nothing else is decoded for it. */
             bool kept = block && petta_program_form_id_may_affect_metadata(
@@ -12316,6 +12336,8 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
                               persistent_arena, registry, source,
                               last_results, error_out);
     } else {
+        /* The forms of a file of PeTTa's run while others have the world (library_lets_go). */
+        bool paused = ctx->session.language_id == CETTA_LANGUAGE_PETTA && cetta_world_pause();
         int n = ctx->session.language_id == CETTA_LANGUAGE_PRIME
             ? source
                 ? prime_semantics_read_source_bytes_ids(NULL, source->bytes, source->length,
@@ -12357,6 +12379,8 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
                 }
             }
         }
+        if (paused)
+            cetta_shared_transition_resume(1u);
     }
 
     loads->loads_for = loads_for;
@@ -12429,15 +12453,14 @@ static bool load_module_file_transactional(CettaLibraryContext *ctx, const char 
     /* A branch reads the file straight into the program all branches share,
      * a row at a time, as the reference's consult does in a thread: a
      * private copy put in its place at the end would undo what the others
-     * wrote meanwhile.  The rows read before a fault stay. */
+     * wrote meanwhile.  The rows read before a fault stay, and so do the files
+     * loaded by then. */
     if (cetta_shared_transition_scope_active() && !straight) {
         loads->include_fault_keeps_prefix = false;
         bool loaded = load_module_file(ctx, path, logical, target, eval_arena,
                                        persistent_arena, registry, fuel, source,
                                        last_results, error_out);
         loads->include_fault_keeps_prefix = false;
-        if (!loaded)
-            rollback_imported_files(ctx, before);
         return loaded;
     }
     /* Where the file is loaded straight, WORK_SPACE is what there is again after a fault. */
@@ -12695,6 +12718,9 @@ static bool transform_import_pending(CettaLibraryContext *ctx, const char *path)
  * the space calls. */
 static bool record_transform_import(CettaLibraryContext *ctx, Space *space,
                                     CettaCount before) {
+    /* Another branch can have loaded the library into another space meanwhile. */
+    if (ctx->transform_program_valid)
+        return true;
     library_transform_register_heads();
     CETTA_SCOPED_SPACE_DEFINITIONS(program_space, space);
     CETTA_TRANSFORM_PROGRAM_SECTION(ctx);
@@ -12711,6 +12737,59 @@ static bool library_file_is_loaded(CettaLibraryContext *ctx, Space *space, const
     return slot >= 0 && !ctx->imported_files[slot].loading;
 }
 
+/* Whether the forms of PLAN's file run while others have the world.  They can need what
+ * another branch does first, and so nobody is to wait until they are done but who wants the
+ * same file.  SWI-Prolog, too, holds its lock for loading files only where a load begins and
+ * ends (boot/init.pl, '$mt_load_file'). */
+static bool library_lets_go(const CettaLibraryContext *ctx, const CettaImportPlan *plan) {
+    return CETTA_COORDINATION_ACTIVE() &&
+        ctx->session.language_id == CETTA_LANGUAGE_PETTA &&
+        plan->format.kind == CETTA_MODULE_FORMAT_METTA;
+}
+
+/* Wait until nobody else loads what has NAME in TABLE, and KEEP the name by *TURN until this
+ * one is loaded.  In a circle of loads the one that would close it goes on: it finds the other
+ * file as far as that is, as in a circle of one branch alone.  False where the evaluation
+ * stops. */
+static bool library_load_turn(const void *table, SymbolId name, bool keeps, CettaClaim **turn) {
+    if (!cetta_world_pause())
+        return true;
+    bool goes_on = space_claim_name(turn, table, name, keeps);
+    cetta_shared_transition_resume(1u);
+    if (!keeps || !goes_on)
+        space_claim_end(turn);
+    return goes_on;
+}
+
+/* The same for the file of PLAN, which is loaded AGAIN or if it is not yet.  Nobody else
+ * finds what a transaction loads, and so that keeps nothing. */
+static bool library_file_turn(CettaLibraryContext *ctx, const CettaImportPlan *plan, Arena *a,
+                              bool again, CettaClaim **turn) {
+    if (!library_lets_go(ctx, plan))
+        return true;
+    Space *space = plan->execution_target_space;
+    {
+        /* Whoever asks here asks again once it is his turn. */
+        CETTA_LOOK_COVER(asked);
+        if (!again && library_file_is_loaded(ctx, space, plan->canonical_path))
+            return true;
+    }
+    if (eval_import_begins)
+        eval_import_begins(a, space);
+    uint64_t outermost;
+    return library_load_turn(
+        &ctx->imported_files,
+        imported_file_name(cetta_library_program_space(ctx, space), plan->canonical_path),
+        !(eval_transaction_number && eval_transaction_number(&outermost)), turn);
+}
+
+/* PLAN's file could not be loaded into a space. */
+static void library_file_failed(CettaLibraryContext *ctx, const CettaImportPlan *plan,
+                                uint64_t before) {
+    const CettaLoadedModule *entry = loaded_module_lookup(ctx, plan->canonical_path);
+    rollback_loaded_modules(ctx, entry && !entry->space ? entry : NULL, before);
+}
+
 static bool execute_import_plan_body(CettaLibraryContext *ctx, const CettaImportPlan *plan,
                                 Arena *eval_arena,
                                 Arena *persistent_arena, Registry *registry,
@@ -12722,9 +12801,10 @@ static bool execute_import_plan_body(CettaLibraryContext *ctx, const CettaImport
     }
     Space *target = plan->execution_target_space;
     uint64_t outermost;
+    bool step = eval_transaction_number && eval_transaction_number(&outermost);
     /* A transaction loads a file into its own copy of the space, where the file finds what
      * it has written so far, and which goes with the transaction. */
-    if (eval_transaction_number && eval_transaction_number(&outermost)) {
+    if (step) {
         if (!last_results && !transform &&
             library_file_is_loaded(ctx, target, plan->canonical_path))
             return true;
@@ -12743,24 +12823,26 @@ static bool execute_import_plan_body(CettaLibraryContext *ctx, const CettaImport
                 ctx, plan->canonical_path, plan->execution_target_space,
                 eval_arena, persistent_arena, error_out)) {
             rollback_imported_files(ctx, before);
-            rollback_loaded_modules(ctx, before);
+            library_file_failed(ctx, plan, before);
             return false;
         }
         return true;
     }
-    /* What PeTTa's import has made stays, and is empty after a fault. */
+    /* What PeTTa's import has made stays, and is empty after a fault, unless other branches
+     * know it: then it is a space as any of theirs. */
     bool made = plan->target_is_fresh && ctx->session.language_id == CETTA_LANGUAGE_PETTA;
+    bool known = !step && library_lets_go(ctx, plan);
     if ((plan->transactional || made) &&
         plan->logical_target_space == plan->execution_target_space) {
         bool ok = load_module_file_transactional(ctx, plan->canonical_path,
                                                  plan->logical_target_space, target,
-                                                 made || target->stands_for,
+                                                 (made && !known) || target->stands_for,
                                                  eval_arena, persistent_arena,
                                                  registry, fuel,
                                                  plan->source_image ? &plan->source_image->source : NULL,
                                                  last_results, error_out);
         if (!ok) {
-            rollback_loaded_modules(ctx, before);
+            library_file_failed(ctx, plan, before);
             return false;
         }
         if (transform && !record_transform_import(ctx, target, defined)) {
@@ -12776,7 +12858,7 @@ static bool execute_import_plan_body(CettaLibraryContext *ctx, const CettaImport
         if (plan->target_is_fresh) {
             rollback_imported_files(ctx, before);
         }
-        rollback_loaded_modules(ctx, before);
+        library_file_failed(ctx, plan, before);
         return false;
     }
     if (transform && !record_transform_import(ctx, target, defined)) {
@@ -12790,6 +12872,9 @@ static bool execute_import_plan(CettaLibraryContext *ctx, const CettaImportPlan 
     Arena *eval_arena, Arena *persistent_arena, Registry *registry, int fuel,
     ResultSet *last_results, Atom **error_out) {
     LIBRARY_SCOPED_LOADS(own_loads, ctx);
+    __attribute__((cleanup(space_claim_end))) CettaClaim *turn = NULL;
+    if (!library_file_turn(ctx, plan, eval_arena, last_results != NULL, &turn))
+        return false;
     if (ctx->module_sources) {
         bool member = false;
         for (const struct CettaModuleSourceImage *image = ctx->module_sources->images;
@@ -12820,6 +12905,10 @@ static bool execute_import_plan(CettaLibraryContext *ctx, const CettaImportPlan 
         *error_out = atom_symbol(eval_arena, "ModuleSourceContextChanged");
         return false;
     }
+    /* The file has one record for all spaces, and it can have gone with a load into another
+     * that has failed. */
+    if (ok && library_lets_go(ctx, plan))
+        ok = remember_loaded_module(ctx, plan, NULL, eval_arena, error_out) != NULL;
     return ok;
 }
 
@@ -13741,6 +13830,15 @@ static CettaLoadedModule *ensure_loaded_module_ex(CettaLibraryContext *ctx,
                                                   Registry *registry,
                                                   int fuel, Atom **error_out) {
     LIBRARY_SCOPED_LOADS(own_loads, ctx);
+    __attribute__((cleanup(space_claim_end))) CettaClaim *turn = NULL;
+    if (library_lets_go(ctx, plan)) {
+        /* The one instance is the program's, whoever loads it. */
+        const CettaLoadedModule *known = loaded_module_lookup(ctx, plan->canonical_path);
+        if (!(known && known->space && !known->loading) &&
+            !library_load_turn(&ctx->loaded_modules,
+                               symbol_intern_cstr(g_symbols, plan->canonical_path), true, &turn))
+            return NULL;
+    }
     if (ctx->session.language_id == CETTA_LANGUAGE_HE &&
         plan->spec.kind == CETTA_MODULE_SPEC_REGISTERED_ROOT &&
         (plan->provider_kind == CETTA_MODULE_PROVIDER_RELATIVE_FILE ||
@@ -13837,7 +13935,7 @@ static CettaLoadedModule *ensure_loaded_module_ex(CettaLibraryContext *ctx,
             if (!library_noted_since(ctx, entry->note, before))
                 discard_module_instance(ctx, entry);
             rollback_imported_files(ctx, before);
-            rollback_loaded_modules(ctx, before);
+            rollback_loaded_modules(ctx, entry, before);
         }
         return NULL;
     }
@@ -14701,7 +14799,8 @@ static bool library_import_native(CettaLibraryContext *ctx, const char *name,
         }
     }
     if (!plan_ok) {
-        if (!previously_active) {
+        /* Beside other branches another can have imported it meanwhile. */
+        if (!previously_active && !CETTA_COORDINATION_ACTIVE()) {
             ctx->active_mask &= ~import_bit;
             space_global_mutation_epoch_advance();
         }
@@ -15852,6 +15951,8 @@ static bool library_import_as_shared_module(
         *error_out = atom_symbol(eval_arena, "import-as! reads MeTTa documents");
         return false;
     }
+    /* Another import can say another one while this loads the module. */
+    Atom *destination = ctx->import_as_destination;
     CettaLoadedModule *entry = ensure_loaded_module_ex(
         ctx, plan, true, eval_arena, persistent_arena, registry, fuel, error_out);
     if (!entry)
@@ -15871,8 +15972,8 @@ static bool library_import_as_shared_module(
     const CettaImportAsView *record = import_as_view_record(view);
     if (record && import_as_importer_holds_given(space, record, &clash,
                                                  &clash_arity)) {
-        Atom *destination = ctx->import_as_destination
-            ? ctx->import_as_destination : atom_space(eval_arena, space);
+        if (!destination)
+            destination = atom_space(eval_arena, space);
         *error_out = ctx->session.language_id == CETTA_LANGUAGE_PETTA
             ? petta_semantics_import_into_error(
                   eval_arena, destination, clash, (int64_t)clash_arity)
@@ -16078,6 +16179,11 @@ static bool library_import_module(CettaLibraryContext *ctx, const char *spec,
         loaded_module_lookup(ctx, plan.canonical_path);
     if (already_shared && already_shared->space &&
         already_shared->import_as_view_len > 0u) {
+        __attribute__((cleanup(space_claim_end))) CettaClaim *turn = NULL;
+        if (!library_file_turn(ctx, &plan, eval_arena, false, &turn))
+            return false;
+        if (library_file_is_loaded(ctx, logical_space, plan.canonical_path))
+            return true;
         return library_copy_loaded_module_own_atoms(
             ctx, already_shared, logical_space, space, plan.canonical_path,
             eval_arena, error_out);

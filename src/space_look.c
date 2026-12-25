@@ -1752,6 +1752,14 @@ bool space_claim_act(CettaClaim *claim, CettaLook *look) {
     return claim_wait(claim, look, CLAIM_ACTS);
 }
 
+bool space_claim_name(CettaClaim **claim, const void *table, SymbolId id, bool keeps) {
+    Question name;
+    question_name(&name, id);
+    claim_change_at(claim, table, true, &name, true);
+    return claim_wait(*claim, cetta_look, CLAIM_STAYS) &&
+        (!keeps || claim_wait(*claim, NULL, CLAIM_ACTS));
+}
+
 CettaSearchWait space_claim_search(CettaClaim *claim, CettaLook *look, bool rests) {
     if (claim_wait(claim, look, rests ? CLAIM_RESTS
                    : look && look->goes_on ? CLAIM_STAYS : CLAIM_WAITS))
