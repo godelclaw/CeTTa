@@ -97,11 +97,13 @@ request, or send its answer on, the one that is committed first does it, and the
 finds it as that has left it.
 
 What it has done outside cannot be undone.  So nobody else gets what it took before that,
-or sets a state that it read and set, until it has ended: take first, and act then.  A rule
-that wants it rests meanwhile, and looks again when it has ended; whoever asks for it at
-once waits.  Where two have acted and only afterwards take the same atom, neither can have
-come first, and one of them ends with the error OutsideEffectRemains, which says what it had
-done.  The questions of a rule that is having its turn are a transaction in this respect.
+or sets a state that it read and set, until it has ended, and what it takes later it keeps
+as well, unless another that has acted had taken it before: take first, and act then.  A
+rule that wants such an atom rests meanwhile, and looks again when that one has ended;
+whoever asks for it at once waits.  Where two have acted, and each then takes what the other
+has, neither can have come first, and one of them ends with the error OutsideEffectRemains,
+which says what it had done.  The questions of a rule that is having its turn are a
+transaction in this respect.
 
 Processes
 ---------

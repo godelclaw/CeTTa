@@ -196,11 +196,13 @@ static inline void space_look_uncover(uint32_t *cover) {
  * To act outside a step is given a turn for all that it is on by then, which
  * lasts for a second at least, whatever it asks after that, and from then on it
  * waits for nobody who could begin again, but only for others that act.  What it
- * has taken stays its own until it is decided or laid aside, since nobody can take
- * the same before or after it.  Who only reads what it changes can come before it,
- * and who changes what it has read after it, and it may be waiting outside for one
- * of them: no claim on these can last until the step is over, since nothing tells
- * that wait from work outside which ends by itself.
+ * has taken it keeps until it is decided or laid aside, since nobody can take the
+ * same before or after it.  What it takes later it keeps at once where nobody else
+ * does, and otherwise from the moment at which that one keeps it no longer, unless
+ * another was before it in the line.  Who only reads what it changes can come before
+ * it, and who changes what it has read after it, and it may be waiting outside for one
+ * of them: no claim on these can last until the step is over, since nothing tells that
+ * wait from work outside which ends by itself.
  *
  * Who holds a guard goes on at once.  In a circle of waiting one goes on too: one
  * that does not wait for what another keeps, and only where all of them do the one
@@ -214,9 +216,10 @@ static inline void space_look_uncover(uint32_t *cover) {
 typedef struct CettaClaim CettaClaim;
 
 /* The step of LOOK ran in vain, and is to begin again: *CLAIM, NULL at first,
- * is on what LOOK asked, and changes nothing yet.  Unless one of its tries has
- * ACTED outside, it has no turn to do so any more.  False where so little was lost
- * that it is not worth one, or where this was said of LOOK before. */
+ * is on what LOOK asked, and changes nothing yet.  Where one of its tries has ACTED
+ * outside it goes on keeping what it kept, and otherwise it has no turn to do so any
+ * more.  False where so little was lost that it is not worth one, or where this was
+ * said of LOOK before. */
 bool space_claim_again(CettaClaim **claim, CettaLook *look, bool acted);
 /* *CLAIM is also on what LOOK has asked and what it will ask. */
 void space_claim_look(CettaClaim **claim, CettaLook *look);
