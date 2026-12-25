@@ -27,6 +27,29 @@ typedef struct EvalOutcome EvalOutcome;
 #define CETTA_MAX_CMDLINE_ARGS 256
 #define CETTA_IMPORT_PREFIX_MAX 128
 
+/* What belongs to the files that one thread is loading.  The library context has what the
+ * program's thread uses; one that loads beside other branches has its own, which goes on
+ * from there. */
+typedef struct {
+    char (*import_dirs)[PATH_MAX];
+    uint32_t import_dir_len, import_dir_cap;
+    bool borrows_import_dirs;   /* they are the program's */
+    /* Set while an he-compat include that met a syntax fault keeps the
+       statements it had already read. */
+    bool include_fault_keeps_prefix;
+    /* The tokens of the HE module being loaded, read into each statement
+       as it is reached; NULL outside a module load. */
+    Registry *module_token_scope;
+    /* The program's own space as long as a file is being loaded, else NULL. */
+    const Space *loads_for;
+} CettaLibraryLoads;
+
+/* When something was noted of a module or a file, and by whose loads. */
+typedef struct {
+    uint64_t number;
+    const CettaLibraryLoads *by;
+} CettaLibraryNote;
+
 /* One name of a module instance (import-as!): the space that shows the
  * instance's own atoms with the module's definitions under PREFIX.  Its
  * atoms are derived from the instance's at each change of the instance, and
@@ -76,10 +99,12 @@ typedef struct {
        asked for its names. NULL for other modules. */
     CettaForeignHEModule *provider;
     struct CettaHEProviderExport *exports;
+    CettaLibraryNote note;
 } CettaLoadedModule;
 
 typedef struct {
     Space *space;
+    CettaLibraryNote note;
     bool loading;
     /* The transaction that has loaded it, by its number, until that is decided;
      * 0: it is the program's (cetta_library_settle_files). */
@@ -245,8 +270,8 @@ typedef struct CettaLibraryContext {
     char working_dir[PATH_MAX];
     char script_path[PATH_MAX];
     char script_dir[PATH_MAX];
-    char (*import_dirs)[PATH_MAX];
-    uint32_t import_dir_len, import_dir_cap;
+    CettaLibraryLoads loads;
+    uint64_t notes;             /* how many were made (CettaLibraryNote) */
     /* Registered module roots. A record keeps its address while the
        inventory of pointers grows. */
     CettaModuleMount **module_mounts;
@@ -254,9 +279,6 @@ typedef struct CettaLibraryContext {
     CettaPettaLibraryPathRelation petta_library_paths;
     CettaImportedFile *imported_files;
     uint32_t imported_file_len, imported_file_cap;
-    /* Set while an he-compat include that met a syntax fault keeps the
-       statements it had already read. */
-    bool include_fault_keeps_prefix;
     /* When true in PeTTa, import! loads each MeTTa module once in its own
        linked space (as in HE) instead of copying its atoms into the importer. */
     bool petta_linked_import;
@@ -287,15 +309,10 @@ typedef struct CettaLibraryContext {
        joins or leaves loaded_modules (cetta_native_modules_note_loaded),
        while other branches ask. */
     _Atomic uint32_t native_modules_loaded;
-    /* The tokens of the HE module being loaded, read into each statement
-       as it is reached; NULL outside a module load. */
-    Registry *module_token_scope;
     struct CettaHEModuleFailure *he_module_failures;
     CettaHEModuleRunScope *he_module_run_scope;
     struct CettaImportFailureScope *import_failure_scope;
     struct CettaDocumentSourceScope *document_source_scope;
-    /* The program's own space as long as a file is being loaded, else NULL. */
-    const Space *loads_for;
     CettaLibraryResourceScope *resource_scope;
     /* HE's top module space, named `top`. */
     const Space *top_module_space;
