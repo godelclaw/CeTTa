@@ -10493,9 +10493,9 @@ static SpaceDenseHead *space_dense_entry_new(Space *s, SymbolId head,
         dense = calloc(1u, sizeof(*dense));
         if (!dense)
             return NULL;
-        for (CettaIndex slot = 0u; !dense->open_occurrences && slot < s->native.len; slot++) {
+        for (CettaIndex slot = 0u; slot < s->native.len; slot++) {
             const AtomId id = space_get_atom_id_at64(s, slot);
-            dense->open_occurrences = space_dense_occurrence_head_open(s->native.universe, id);
+            dense->open_occurrences |= space_dense_occurrence_head_open(s->native.universe, id);
             space_dense_count_occurrence(
                 dense, space_dense_occurrence_head(s->native.universe, id));
         }
