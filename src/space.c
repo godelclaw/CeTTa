@@ -11730,10 +11730,10 @@ static bool space_dense_take_publishing(Space *s, SpaceDenseHead *head,
     return true;
 }
 
-void space_dense_prepare_adds(Space *s, const AtomId *ids, CettaCount count) {
-    s = space_mutation_target(s);
-    if (!s || !ids || count < space_dense_threshold(s) || !space_dense_admits(s))
-        return;
+/* The heads that have facts enough with the COUNT rows IDS take their relations: rows
+ * about to be added, or, PRESENT, all rows of S, which holds them already. */
+static void space_dense_take_batch(Space *s, const AtomId *ids, CettaCount count,
+                                   bool present) {
     /* A batch is mostly runs of one head: the first fact of a run says
      * whether its head could take a relation, and the rest count by their
      * headers.  Promotion is policy only: a fact no relation can hold stays
@@ -11764,13 +11764,60 @@ void space_dense_prepare_adds(Space *s, const AtomId *ids, CettaCount count) {
             head->batch++;
     }
     struct SpaceDense *dense = s->native.dense;
+    const uint64_t held = space_length64(s);
     for (uint32_t i = 0u; dense && i < dense->len; i++) {
         SpaceDenseHead *entry = &dense->heads[i];
-        if (entry->batch != 0u && entry->state == SPACE_DENSE_COUNTING &&
-            entry->occurrence_count + entry->batch >= space_dense_threshold(s))
-            space_dense_promote(s, entry);
+        const CettaCount batch = entry->batch;
         entry->batch = 0u;
+        if (batch == 0u || entry->state != SPACE_DENSE_COUNTING)
+            continue;
+        if (present)
+            entry->occurrence_count = batch;
+        else if (entry->occurrence_count > held)
+            entry->occurrence_count = held;
+        if (entry->occurrence_count + (present ? 0u : batch) >= space_dense_threshold(s))
+            space_dense_promote(s, entry);
     }
+}
+
+void space_dense_prepare_adds(Space *s, const AtomId *ids, CettaCount count) {
+    s = space_mutation_target(s);
+    if (s && ids && count >= space_dense_threshold(s) && space_dense_admits(s))
+        space_dense_take_batch(s, ids, count, false);
+}
+
+static void space_dense_free(Space *s);
+
+/* S has got its rows all at once, none of them in a relation, from a space whose heads may
+ * have had some: they are counted anew, for a head that gave its relation back takes no
+ * other. */
+static void space_dense_take_present(Space *s) {
+    const CettaIndex rows = space_length64(s);
+    if (rows < space_dense_threshold(s) || rows > SIZE_MAX / sizeof(AtomId) ||
+        s->native.dense_facts != 0u || !space_dense_admits(s))
+        return;
+    AtomId *ids = malloc((size_t)rows * sizeof(*ids));
+    if (!ids)
+        return;
+    for (CettaIndex i = 0u; i < rows; i++)
+        ids[i] = space_get_atom_id_at64(s, i);
+    space_dense_free(s);
+    s->native.dense_occurrences_head = SYMBOL_ID_NONE;
+    space_dense_take_batch(s, ids, rows, true);
+    free(ids);
+}
+
+/* Whether one more fact gives HEAD, which is counting, the facts to take its relation.
+ * Those that have left S again are no reason for one: no more are the head's than S
+ * holds, and the count goes on from there. */
+static bool space_dense_count_suffices(const Space *s, SpaceDenseHead *head) {
+    const uint64_t threshold = space_dense_threshold(s);
+    if (head->occurrence_count + 1u < threshold)
+        return false;
+    const uint64_t held = space_length64(s);
+    if (head->occurrence_count > held)
+        head->occurrence_count = held;
+    return head->occurrence_count + 1u >= threshold;
 }
 
 /* Route an added occurrence whose fact is deep (an expression in a column): count
@@ -11787,16 +11834,18 @@ static bool space_dense_route_deep(Space *s, SpaceDenseHead *head,
         return false;
     if (!head) {
         head = space_dense_deep_head(s, h, head_id, atom_id);
-        if (head && ++head->occurrence_count >= space_dense_threshold(s))
-            (void)space_dense_deep_promote(s, head, atom_id);
-        return false;
+        if (!head)
+            return false;
     }
     if (!head->skeleton || head->state == SPACE_DENSE_OCCURRENCES)
         return false;
     if (head->state == SPACE_DENSE_COUNTING) {
         /* A fact of another length is an occurrence the relation never counts. */
-        if (cetta_skeleton_generalize(head->skeleton, universe, atom_id) &&
-            ++head->occurrence_count >= space_dense_threshold(s))
+        if (!cetta_skeleton_generalize(head->skeleton, universe, atom_id))
+            return false;
+        const bool suffices = space_dense_count_suffices(s, head);
+        head->occurrence_count++;
+        if (suffices)
             (void)space_dense_deep_promote(s, head, atom_id);
         return false;
     }
@@ -11859,7 +11908,7 @@ static bool space_dense_route_add(Space *s, AtomId atom_id,
         return false;
     }
     if (head->state == SPACE_DENSE_COUNTING) {
-        if (head->occurrence_count + 1u < space_dense_threshold(s)) {
+        if (!space_dense_count_suffices(s, head)) {
             head->occurrence_count++;
             return false;
         }
@@ -21470,6 +21519,8 @@ bool space_layer_fill(Space *s) {
     const uint64_t revision = space_revision(s);
     bool ok = space_replace_contents_classified(
         s, whole, SPACE_MUTATION_EQUATION_PROJECTION_DATA_ONLY);
+    if (ok)
+        space_dense_take_present(s);
     /* What was read of it stands: only where its rows lie has changed. */
     if (ok)
         atomic_store_explicit(&s->revision, revision, memory_order_relaxed);
