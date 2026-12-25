@@ -90,7 +90,21 @@ FILES = {
 !(let $sign (until CHANGED 200) (add-atom &notes (loaded $sign)))""",
     # It wants the job that another keeps.
     "takes": """!(import! &self (library lib_transform))
-!(let $n (once (transform &jobs (take (job $n)) $n)) (add-atom &notes (took $n)))""",
+!(let $n (once (transform &jobs (take (job $n)) $n)) (add-atom &notes (took $n)))
+(taken)""",
+    # Fails where it finds that row, once it is loaded into another space, too.
+    "fails_here": """!(import! &self signs)
+!(if (== (collapse (match &self (here) 1)) ()) (progn (gives READ) (until CHANGED 4000)) (progn (until READ 4000) (/ 1 0)))""",
+    # Imports nothing itself.
+    "until_noted": """(= (spins $left) (if (== $left 0) never (if (__cetta_lib_fs_exists NOTES) seen (spins (- $left 1)))))
+!(__cetta_lib_fs_append_text CHANGED "x\n")
+!(spins 200000)""",
+    # Each names the other as a module, once both are being loaded.
+    **{f"names_{one}": f"""!(import! &self signs)
+!(gives {sign})
+!(until {other} 200)
+!(import-as! &self names_{following} {following})""" for one, sign, other, following in (
+        ("a", "READ", "CHANGED", "b"), ("b", "CHANGED", "READ", "a"))},
     # The program has one of its own by that name.
     "clashes": "!(import! &self signs)\n(= (price $n) $n)\n!(gives READ)\n!(until CHANGED 4000)",
 }
@@ -240,6 +254,19 @@ CASES = {
 !(msort (collapse (match &self (a $x) $x)))
 !(msort (collapse (match &self (b $x) $x)))""", r"^\(true true\)\n\(1 2\)\n\(1 2\)$", []),
 
+    "modules name each other, and each is loaded by another branch": (HEAD + f"""
+(= (names $file $prefix) (case (catch (import-as! &self $file $prefix)) (((Error $_ ($what $_)) $what) ($_ loaded))))
+{beside("(names names_a k)", "(names names_b m)")}""", r"^\(ModuleImportCycle ModuleImportCycle\)$", []),
+    # The file waits for the job, and who keeps that wants the file.
+    "who keeps what a file waits for wants the file": (HEAD + f"""!(import! &self (library lib_transform))
+!(add-atom &jobs (job 1))
+(= (keeps)
+   (transaction (let* (($n (once (transform &jobs (take (job 1)) 1))) ($_ (gives READ)) ($_ (io:sleep 300)) ($_ (import! &self takes)))
+     (did $n (collapse (match &self (taken) 1))))))
+{beside("(keeps)", "(let $_ (until READ 4000) (import! &self takes))")}
+!(collapse (match &self (taken) 1))
+!(collapse (get-atoms &notes))""", r"^\(\(did 1 \(\)\) true\)\n\(1\)\n\(\)$", []),
+
     # Two files at once.
     "two files are loaded at once": (HEAD + f"""
 {beside("(import! &self one)", "(import! &self other)")}
@@ -284,6 +311,15 @@ CASES = {
 {ROWS}
 !(let $all (module-inventory!) (msort (collapse (match $all (loaded-module $name $_ relative-file) $name))))""",
         r'^\(failed \(\)\)\ntrue\n\(5 6\)\n\("five" "signs"\)$', []),
+    "a file fails, and another loads it into another space": (HEAD + f"""!(add-atom &self (here))
+{beside(FAILS.format("(import! &self fails_here)") .replace("failed)", "(let $_ (gives CHANGED) failed))"),
+        "(progn (io:sleep 100) (import! &there fails_here))")}
+!(let $all (module-inventory!) (msort (collapse (match $all (loaded-module $name $_ relative-file) $name))))""",
+        r'^\(failed true\)\n\("fails_here" "signs"\)$', []),
+    "a library fails, and another has imported it": ("(mine k:find k:abs k:bit-count)\n" + "\n".join(
+        beside(FAILS.format(f"(import-as! &self (library {library}) k)"), f"(import! &self (library {library}))")
+        for library in ("str", "float", "integer")) + """
+!((str:find "abcd" "c") (float:abs -1.5) (integer:bit-count 7))""", r"^\(failed true\)\n\(2 1.5 3\)$", []),
     "a file fails, and another has named the same module": (HEAD + f"""
 {beside(FAILS.format("(import! &self names_and_fails)"),
         "(let* (($_ (until READ 4000)) ($_ (import-as! &self priced m)) ($_ (gives CHANGED))) named)")}
@@ -316,6 +352,10 @@ CASES = {
 (= (clash) (case (catch (import-as! &self clashes k)) (((Error $what $_) (failed $what)) ($_ loaded))))
 {beside("(clash)", "(let* (($_ (until READ 4000)) ($_ (import-as! &made five k)) ($_ (gives CHANGED))) other)")}""",
         r"^\(\(failed \(permission_error \(import_into &self\) .*\)\) other\)$", []),
+    "a module has a clash while another is imported": (HEAD + SPACE + f"""!(add-atom &self (= (k:price $n) 7))
+(= (clash) (case (catch (import-as! &self clashes k)) (((Error $what $_) (progn (gives NOTES) (failed $what))) ($_ loaded))))
+{beside("(clash)", "(let* (($_ (until READ 4000)) ($_ (import-as! &there until_noted k))) other)")}""",
+        r"^\(\(failed \(permission_error \(import_into &self\) .*\)\) other\)$", ["x"]),
 }
 
 
