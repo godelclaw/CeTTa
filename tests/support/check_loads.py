@@ -48,6 +48,7 @@ FILES = {
 (row 2)
 (= (price $n) (* 10 $n))""",
     "only_acts": "!(import! &self signs)\n!(gives NOTES)\n!(io:sleep 200)",
+    "outer_acts": "!(import! &self only_acts)",
     "acts_long": "!(import! &self signs)\n(row 1)\n!(gives NOTES)\n!(gives READ)\n!(io:sleep 1300)\n(row 2)",
     # The first who loads it finds that nothing is ready.
     "fails_once": """!(import! &self signs)
@@ -71,6 +72,10 @@ FILES = {
 (row 1)
 !(if (== (collapse (match &self (slowly) 1)) ()) ()
      (let $sign (until CHANGED 200) (add-atom &self (the-file $sign))))""",
+    # Acts only where it finds the row that a transaction has written, and otherwise waits for that.
+    "acts_if_told": """!(import! &self signs)
+!(if (== (collapse (match &self (acting) 1)) ()) (until READ 4000)
+     (progn (gives NOTES) (progn (gives READ) (until CHANGED 200))))""",
     # Each imports the next, once all are being loaded.
     **{f"ring_{one}": f"""!(import! &self signs)
 ({one} 1)
@@ -219,9 +224,27 @@ CASES = {
         (", each in a transaction, into a new space", "(transaction (import! &made acts))", "&made"))},
     "it takes more than a second": (HEAD + f"""(= (loads) (let $_ (import! &self acts_long) (msort (collapse (match &self (row $x) $x)))))
 {beside("(loads)", "(let $_ (until READ 4000) (loads))")}""", r"^\(\(1 2\) \(1 2\)\)$", ["x"]),
-    "transactions load the same file at once, which leaves nothing": (HEAD + f"""
-(= (loads) (transaction (progn (import! &self only_acts) loaded)))
-{beside(*["(loads)"] * 3)}""", r"^\(loaded loaded loaded\)$", ["x"]),
+
+    # Who has acted outside keeps what it has loaded until it is decided, and longer than a
+    # turn: whoever wants the same file finds it loaded then, and need not act again.
+    **{f"transactions load a file whose form acts, {which}": (HEAD + f"""
+(= (loads $sign) (transaction {does}))
+{beside("(loads READ)", "(loads CHANGED)")}""", r"^\(loaded loaded\)$", ["x"]) for which, does in (
+        ("which leaves nothing", "(progn (import! &self only_acts) loaded)"),
+        ("and go on", "(progn (import! &self only_acts) (progn (io:sleep 1300) loaded))"),
+        ("each after another act", "(progn (gives $sign) (progn (import! &self only_acts) (progn (io:sleep 1300) loaded)))"),
+        ("each in a transaction inside", "(progn (transaction (import! &self only_acts)) (progn (io:sleep 1300) loaded))"),
+        ("which a file loads", "(progn (import! &self outer_acts) (progn (io:sleep 1300) loaded))"),
+        ("into a new space", "(progn (import! &made only_acts) (progn (io:sleep 1300) loaded))"))},
+    "a transaction has loaded a file whose form acts, and a branch wants it": (HEAD + f"""
+{beside("(transaction (progn (import! &self only_acts) (progn (gives READ) (progn (io:sleep 1300) loaded))))",
+        "(let* (($_ (until READ 4000)) ($_ (import! &self only_acts))) other)")}""", r"^\(loaded other\)$", ["x"]),
+    "it fails, and that branch loads the file itself": (HEAD + f"""
+{beside(FAILS.format("(transaction (progn (import! &self only_acts) (progn (gives READ) (progn (io:sleep 300) (/ 1 0)))))"),
+        "(let* (($_ (until READ 4000)) ($_ (import! &self only_acts))) other)")}""", r"^\(failed other\)$", ["x", "x"]),
+    "of two transactions that load the same file one acts": (HEAD + f"""
+{beside("(transaction (progn (add-atom &self (acting)) (progn (import! &self acts_if_told) loaded)))",
+        "(let* (($sees (transaction (import! &self acts_if_told))) ($_ (gives CHANGED))) other)")}""", r"^\(loaded other\)$", ["x"]),
     "a transaction and another branch load the same file at once": (HEAD + f"""
 (= (loads) (progn (import! &self acts) loaded))
 {beside("(transaction (loads))", "(loads)", "(transaction (loads))")}
@@ -312,7 +335,7 @@ CASES = {
 !(let $all (module-inventory!) (msort (collapse (match $all (loaded-module $name $_ relative-file) $name))))""",
         r'^\(failed \(\)\)\ntrue\n\(5 6\)\n\("five" "signs"\)$', []),
     "a file fails, and another loads it into another space": (HEAD + f"""!(add-atom &self (here))
-{beside(FAILS.format("(import! &self fails_here)") .replace("failed)", "(let $_ (gives CHANGED) failed))"),
+{beside(FAILS.format("(import! &self fails_here)").replace("failed)", "(let $_ (gives CHANGED) failed))"),
         "(progn (io:sleep 100) (import! &there fails_here))")}
 !(let $all (module-inventory!) (msort (collapse (match $all (loaded-module $name $_ relative-file) $name))))""",
         r'^\(failed true\)\n\("fails_here" "signs"\)$', []),

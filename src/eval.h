@@ -717,9 +717,9 @@ void eval_outside_changed(const void *context, uint64_t subject) __attribute__((
 /* The transaction that the caller is in, and the outermost one around it, by number: what
  * begins later has a greater one, and what begins again keeps its own.  0: there is none. */
 uint64_t eval_transaction_number(uint64_t *outermost) __attribute__((weak));
-/* The number of the transaction that the caller is in, or 0, which has a file loaded in it
- * from now on: it tells how it has ended (cetta_library_settle_files). */
-uint64_t eval_transaction_loads(void) __attribute__((weak));
+/* The number of the transaction that the caller is in, or 0, which loads the file that TABLE
+ * knows by NAME, and tells it how it has ended (cetta_library_settle_files). */
+uint64_t eval_transaction_loads(const void *table, SymbolId name) __attribute__((weak));
 /* Whether the caller is in the transaction with this NUMBER, or in one inside it. */
 bool eval_transaction_around(uint64_t number) __attribute__((weak));
 /* LET_GO is called after all of those, once the transaction that the caller is in has failed

@@ -521,6 +521,13 @@ Space *cetta_library_loaded_into(const CettaLibraryContext *ctx, const Space *sp
  * step is told that has asked for one; where it does not STAND they are not loaded. */
 void cetta_library_settle_files(CettaLibraryContext *ctx, uint64_t transaction,
                                 uint64_t into, bool stands);
+/* *CLAIM is also on the files that TRANSACTION has loaded (space_claim_change_name): nobody
+ * else loads them where it has acted outside. */
+struct CettaClaim;
+void cetta_library_claim_files(CettaLibraryContext *ctx, uint64_t transaction,
+                               struct CettaClaim **claim);
+/* Whether anybody may have a claim on a file. */
+bool cetta_library_files_claimed(const CettaLibraryContext *ctx);
 
 bool cetta_library_register_module(CettaLibraryContext *ctx, const char *path,
                                    Arena *eval_arena, Arena *persistent_arena,

@@ -82728,6 +82728,8 @@ static void petta_eval_step_claim_changes(PettaEvalTransaction *step,
         space_claim_change_name(&step->claim, registry_states_subject(step->named_states),
                                 registry_state_symbol(&step->registry, i));
     for (; transaction; transaction = transaction->parent) {
+        if (transaction->loads)
+            cetta_library_claim_files(g_library_context, transaction->number, &step->claim);
         for (size_t i = 0u; i < transaction->deed_len; i++)
             if (transaction->deeds[i].turn)
                 space_claim_change_name(&step->claim, transaction->deeds[i].context,
@@ -82760,6 +82762,7 @@ static void petta_eval_step_claim_changes(PettaEvalTransaction *step,
 static bool petta_eval_step_meets_claims(const PettaEvalTransaction *step) {
     bool claimed = petta_eval_step_states(step) != 0u &&
         space_claimed(registry_states_subject(step->named_states));
+    claimed = claimed || (step->loads && cetta_library_files_claimed(g_library_context));
     for (size_t i = 0u; !claimed && i < step->deed_len; i++)
         claimed = step->deeds[i].turn && space_claimed(step->deeds[i].context);
     for (size_t i = 0u; !claimed && i < step->state_len; i++)
