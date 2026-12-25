@@ -731,6 +731,9 @@ Space *eval_transaction_space(Space *space, bool writes) __attribute__((weak));
 /* Every space among ARGS is one whose rows are all its own: a transaction's that lies over
  * another becomes a copy.  False: there was no memory for it. */
 bool eval_operand_spaces_fill(Atom **args, uint32_t nargs) __attribute__((weak));
+/* The same of SPACE, as eval_resolve_space_read gives it, for one that stands inside an
+ * argument. */
+Space *eval_whole_space_read(Space *space) __attribute__((weak));
 /* The space that ATOM names where a name is a value of its own, as in PeTTa. */
 Space *eval_named_space(const Atom *atom, bool writes) __attribute__((weak));
 /* The space that SPACE is a transaction's own copy of, or SPACE itself. */

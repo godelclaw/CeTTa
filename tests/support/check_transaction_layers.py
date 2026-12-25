@@ -316,6 +316,48 @@ def check_midway(binary, directory):
     return True
 
 
+# A version of a space that was noted before a transaction, or within it, is that of no
+# other content, whatever it lays over the space.
+VERSIONS = """!(let* (($s (new-space)) ($_1 (add-atom $s (a 1)))
+        ($before (_minimal-space-revision $s))
+        ($within (transaction (let* (($_2 (add-atom $s (a 2)))
+                                     ($version (_minimal-space-revision $s))
+                                     ($_3 (add-atom $s (a 3)))) $version)))
+        ($after (_minimal-space-revision $s)))
+   (println! (the-same (== $before $within) (== $within $after) (== $before $after))))
+"""
+
+# A library that goes through the rows by itself finds them, also those of a space that
+# stands within what it is given.
+WITHIN = """!(import! &self (library postings))
+!(let* (($s (new-space)) ($_1 (add-atom $s (Block ("a") 1 2))) ($_2 (add-atom $s (Other x))))
+   (transaction
+     (let* (($_3 (remove-atom $s (Other x))) ($_4 (add-atom $s (Block ("b") 2 3)))
+            ($blocks (postings:prepare-space-blocks-attempt $s
+                       (Postings:BlockLayout Block 4 1 2 3 ("base") (Overlay)))))
+       (println! (case $blocks (((NativeHandle $kind $id) (found (postings:inspect-table $blocks)))
+                                ($other (found $other))))))))
+"""
+
+
+def check_spaces(binary, directory):
+    """What the random programs do not ask: versions, and spaces that libraries read."""
+    path = os.path.join(directory, "spaces.metta")
+    right = True
+    for program, answer in (
+            (VERSIONS, "(the-same false false false)"),
+            (WITHIN, '(found (("base" ((1 (2)) (2 (3)))) ("a" ((1 (2)))) ("b" ((2 (3))))))')):
+        with open(path, "w") as out:
+            out.write(program)
+        for copies in (False, True):
+            code, output = run(binary, path, {}, copies)
+            if code or output.strip() != answer:
+                print("FAIL: %s: exit %d, %s in place of %s" % (
+                    "copied" if copies else "laid over", code, output.strip()[:300], answer))
+                right = False
+    return right
+
+
 COST = """!(bind! &s (new-space))
 (= (fill $n) (if (== $n 0) done (let $_ (add-atom &s (row $n 7)) (fill (- $n 1)))))
 (= (turn $k) (transaction (let $_ (remove-atom &s (row $k 7)) (add-atom &s (row $k 8)))))
@@ -411,6 +453,7 @@ def main():
     binary = os.path.abspath(options.binary)
     with tempfile.TemporaryDirectory() as directory:
         spent, midway = check_cost(binary, directory), check_midway(binary, directory)
+        midway = check_spaces(binary, directory) and midway
         seeds = range(options.seed, options.seed + options.programs)
         said = check_answers(binary, directory, seeds, options.blocks, options.jobs)
     if spent is None or said is None or not midway:

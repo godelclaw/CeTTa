@@ -1612,6 +1612,12 @@ bool space_length_u32_checked(const Space *s, uint32_t *out_len);
 static inline uint64_t space_revision(const Space *s) {
     return s ? atomic_load_explicit(&s->revision, memory_order_relaxed) : 0u;
 }
+/* S counts its versions on from REVISION at least, one of another space which it stands
+ * for or whose changes it takes over: no number is then a version of two contents. */
+static inline void space_revision_at_least(Space *s, uint64_t revision) {
+    if (space_revision(s) < revision)
+        atomic_store_explicit(&s->revision, revision, memory_order_relaxed);
+}
 static inline uint64_t space_own_prefix_epoch(const Space *s) {
     return s ? atomic_load_explicit(&s->own_prefix_epoch, memory_order_relaxed)
              : 0u;

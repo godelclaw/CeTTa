@@ -81140,6 +81140,7 @@ static Space *petta_eval_transaction_clone_local_space(
         working = space_heap_clone_shallow(space);
     if (!working)
         return NULL;
+    space_revision_at_least(working, space_revision(space));
     if (transaction->step) {
         cetta_guard_set_alone(&working->guard);
         working->stands_for = space;
@@ -81545,6 +81546,10 @@ bool eval_operand_spaces_fill(Atom **args, uint32_t nargs) {
             args[i]->ground.ptr && !petta_eval_space_filled(args[i]->ground.ptr))
             return false;
     return true;
+}
+
+Space *eval_whole_space_read(Space *space) {
+    return petta_eval_space_filled(payload_resolve_space_read(space));
 }
 
 Space *eval_transaction_space(Space *space, bool writes) {
@@ -82391,6 +82396,8 @@ static bool petta_eval_transaction_changes_publish(PettaEvalTransaction *transac
     const SpaceReplay *replay = &entry->replay;
     size_t gained = replay->gained_len;
     bool ok = space_replay_onto(space, replay);
+    if (gained || replay->row_len)
+        space_revision_at_least(space, space_revision(entry->working));
     for (size_t i = 0u; i < replay->row_len; i++) {
         const SpaceReplayedRow *row = &replay->rows[i];
         Atom *was = term_universe_get_atom(space->native.universe, row->was);
