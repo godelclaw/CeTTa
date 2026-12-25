@@ -478,7 +478,48 @@ AT_ONCE = {
                        (let* (($_ (goes 200)) ($_ (fs:append-text CHANGED "x"))) ended))))""",
         r"^\(\(kept 3 true\) \(kept 4 true\) \(popped \(job 6\)\) ended\)$", ["x"]),
     "one has acted, and takes a job after that, which somebody else wants": (LATER + """
-!(collapse (hyperpose ((catch (takes-more NOTES 400)) (wants 100))))""", r"^\(\(has 1 true\) \(found none\)\)$", ["acted"]),
+!(collapse (hyperpose ((catch (takes-more NOTES 1300)) (wants 100))))""", r"^\(\(has 1 true\) \(found none\)\)$", ["acted"]),
+    # The same with a state: the other one has read it and set it first.
+    "one has acted, and sets a state after that, for which another has acted": (STAYS + """
+!(progn (change-state! left 1) (change-state! right 1))
+(= (sets-more)
+   (transaction
+     (let* (($a (get-state left)) ($_ (change-state! left 2)) ($_ (fs:append-text NOTES "acted\\n")) ($_ (until READ 4000))
+            ($b (get-state right)) ($_ (change-state! right (+ $b 10))) ($_ (io:sleep 400)))
+       (had $a $b))))
+(= (sets)
+   (let $_ (until NOTES 4000)
+     (transaction
+       (let* (($b (get-state right)) ($_ (change-state! right (+ $b 1))) ($_ (fs:append-text READ "x")) ($_ (io:sleep 150))
+              ($marks (collapse (match &marks (mark $m) $m))) ($_ (io:sleep 50)))
+         (had $b $marks)))))
+!(await (transform &go (take one) (println! (catch (sets-more)))))
+!(await (transform &go (take two) (println! (catch (sets)))))
+!(progn (add-atom &go one) (add-atom &go two))
+!(now (get-state left) (get-state right))""", r"(?s)^\(had 1 \(0\)\)\n\(had 1 2\)\n.*^\(now 2 12\)$", ["acted"]),
+    # Who sets it without having read it waits, too, however long that one stays.
+    "somebody sets a state that another has read and set, and has acted for": (STAYS + """
+!(change-state! left 1)
+(= (counts)
+   (transaction
+     (let* (($a (get-state left)) ($_ (change-state! left (+ $a 1))) ($_ (fs:append-text READ "x")) ($sign (until CHANGED 4000)))
+       (had $a $sign))))
+(= (sets) (let* (($_ (until READ 4000)) ($_ (change-state! left 5))) set))
+(= (ends) (let* (($_ (until READ 4000)) ($_ (io:sleep 1300)) ($_ (fs:append-text CHANGED "x"))) ended))
+!(await (transform &go (take one) (println! (catch (counts)))))
+!(await (transform &go (take two) (println! (sets))))
+!(await (transform &go (take three) (println! (ends))))
+!(progn (add-atom &go one) (add-atom &go two) (add-atom &go three))
+!(now (get-state left))""", r"(?s)\A(?=.*^\(had 1 seen\)$)(?=.*^set$).*^\(now 5\)$", []),
+    # Another job like it is no news to the one who has it, and may be what he waits for.
+    "somebody adds the same job once more, and the one who keeps it waits for that": (STAYS + """
+(= (stays-long)
+   (transaction
+     (let* (($n (once (transform &jobs (take (job 1)) 1))) ($_ (fs:append-text READ "x")) ($sign (until CHANGED 4000)))
+       (stayed $n $sign))))
+(= (adds) (let* (($_ (until READ 4000)) ($_ (add-atom &jobs (job 1))) ($_ (fs:append-text CHANGED "x"))) added))
+!(collapse (hyperpose ((catch (stays-long)) (adds))))
+!(collapse (get-atoms &jobs))""", r"^\(\(stayed 1 seen\) added\)\n\(\(job 1\)\)$", []),
     # The first has taken it, too, before somebody else wants it, and has acted.
     "one that has acted for a job gives it up, and another has taken it, and somebody wants it": (LATER + """
 !(collapse (hyperpose ((catch (takes-more READ 1500)) (collapse (keeps fails)) (wants 100))))""",

@@ -175,6 +175,34 @@ static void later_takes(void) {
     space_claim_end(&other);
 }
 
+/* While a step is laid aside somebody else takes the same: its turn is over then, however
+ * short it has been. */
+static void turn_is_over(void) {
+    next_turn();
+    CettaClaim *own = who_keeps(job), *other = NULL;
+    assert(space_claim_settled(own));
+    space_claim_aside(own, true);
+    second_comes_with(act_and_take_more, &other);
+    space_claim_aside(own, false);
+    assert(!space_claim_settled(own) && space_claim_waits(own, true));
+    space_claim_end(&other);
+    assert(!space_claim_waits(own, true));
+    space_claim_end(&own);
+}
+
+/* What a question has acted for is kept on where its step becomes part of one that is
+ * laid aside. */
+static void part_of_one_aside(void) {
+    next_turn();
+    CettaClaim *around = who_keeps(other_job);
+    space_claim_aside(around, true);
+    CettaClaim *question = who_keeps(job);
+    space_claim_take_over(&around, &question);
+    second_comes(look_for_the_job);
+    assert(kept && !question);
+    space_claim_end(&around);
+}
+
 int main(void) {
     SymbolTable symbols;
     VarInternTable variables;
@@ -264,6 +292,8 @@ int main(void) {
                 space_look_end(&three[i]);
     }
     later_takes();
+    turn_is_over();
+    part_of_one_aside();
     /* A step that has acted begins again. */
     unsigned beginnings = 0u;
     for (chosen = 0u;; chosen++) {
@@ -287,7 +317,8 @@ int main(void) {
     }
     next_turn();
     space_look_end(&look);
-    assert(moments >= WAYS && beginnings != 0u && !space_claims_any());
+    assert(moments >= WAYS && beginnings != 0u);
+    assert(!space_claims_any() && !space_claimed(&desk));
 
     cetta_shared_transition_scope_leave();
     space_free(&desk);
