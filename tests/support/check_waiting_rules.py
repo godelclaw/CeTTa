@@ -23,6 +23,8 @@ PROFILES = {
 # that gives a name that has a space another.
 ONLY = {program: ("extended", "ai")
         for program in ("he/branches", "petta/renamed", "petta/kept_in_order", "emptied", "laid_together")}
+# In these what metta answers is evaluated to its end.
+ONLY["he/written_elsewhere"] = ("", "extended", "ai")
 # An uncaught error of PeTTa's ends the run with status 2.
 STATUS = {"petta/failing": 2}
 
