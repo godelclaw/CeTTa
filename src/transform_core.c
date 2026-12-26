@@ -9350,12 +9350,12 @@ static CettaTransformOutcome tf_run_start(CettaTransformRun *run, TfSection *ste
         tf_candidate_cursor_open(NULL, &run->attempt, run->propose,
                                  run->host, &run->plan, &run->cursor);
     if (run->streaming) {
-        /* This observer stops at the first successful destination count, so
-         * its reader is done once a firing is about to write, and then keeps
-         * no space from being written in place.  A declined firing writes
-         * nothing, and the same reader goes on past it. */
+        /* This observer stops at the first firing, so its reader is done once
+         * one is about to write, and then keeps no space from being written in
+         * place.  A declined firing writes nothing, and the same reader goes on
+         * past it; one that another branch then keeps from firing looks again. */
         run->release_before_write = run->demand == CETTA_TRANSFORM_FIRST &&
-            run->target && !run->host->spend && !cetta_shared_transition_scope_active();
+            (run->target || run->first_firing) && !run->host->spend;
         return CETTA_TRANSFORM_FIRED;
     }
     TfPlan entry = run->plan;
@@ -9708,6 +9708,10 @@ static CettaTransformOutcome tf_run_next(CettaTransformRun *run, Atom **value) {
             continue;
         }
         if (outcome == CETTA_TRANSFORM_NONE) {
+            if (run->streaming && !run->cursor) {
+                tf_run_again(run);
+                continue;
+            }
             /* The questions of a rule that waits all said yes, and one of them has
              * changed what another had read, or what is to be there still.  No
              * news will come of that, so they are asked once more. */
@@ -9722,9 +9726,10 @@ static CettaTransformOutcome tf_run_next(CettaTransformRun *run, Atom **value) {
         }
         if (outcome != CETTA_TRANSFORM_FIRED) {
             *value = fired;
+            /* Where the writing itself failed the reader has gone, too. */
             if (outcome == CETTA_TRANSFORM_ERROR &&
                 run->host->dialect == CETTA_TRANSFORM_DIALECT_HE &&
-                tf_run_goes_past_errors(run))
+                (!run->streaming || run->cursor) && tf_run_goes_past_errors(run))
                 return outcome;
             return tf_run_stop(run, outcome);
         }
