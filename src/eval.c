@@ -86854,13 +86854,16 @@ static const PettaPlanNode *petta_eval_translation_plan_current(
 }
 
 /* NEXT, which the evaluator has made of TEXT, runs in its place.  Where the plan of TEXT was
- * known NEXT gets one, which tells what is a value in it. */
+ * known NEXT gets one, which tells what is a value in it.  NEXT is the directive if TEXT was. */
 static void petta_eval_rewritten(Space *space, const Atom *text, Atom *next) {
     if (text != g_petta_source_plan_atom || !g_petta_source_plan)
         return;
+    const bool directive = petta_is_directive(text);
     g_petta_source_plan = petta_eval_translation_plan_current(
         g_library_context, space, next, NULL, NULL, 0u);
     g_petta_source_plan_atom = g_petta_source_plan ? next : NULL;
+    if (!directive)
+        g_petta_inner_plan_atom = g_petta_source_plan_atom;
 }
 
 /* TEXT, a form that is to be rewritten, with the values that variables have put into it in
