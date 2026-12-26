@@ -756,6 +756,13 @@ void eval_import_begins(Arena *a, Space *space) __attribute__((weak));
 /* The rules that wait at SPACE, as a space that the caller may change; NULL where none
  * ever has. */
 Space *eval_waiting_rules(Space *space) __attribute__((weak));
+/* The innermost transaction that the caller is in, or NULL; and the space whose waiting
+ * rules LIST holds as that transaction LEVEL has them, or as they are if LEVEL is NULL.
+ * NULL for any other space. */
+const void *eval_transaction_level(void) __attribute__((weak));
+const Space *eval_rules_home(Space *list, const void *level) __attribute__((weak));
+/* The row ID that the transaction LEVEL has written to its copy of SPACE, as others know it. */
+AtomId eval_row_outside(const void *level, Space *space, AtomId id) __attribute__((weak));
 /* The space that ATOM is or names, as an operation reads or writes it that is
  * given ATOM; NULL: there is none. */
 static inline Space *eval_operand_space(const Atom *atom, bool writes) {

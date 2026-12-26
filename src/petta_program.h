@@ -611,6 +611,8 @@ bool petta_program_pattern_keeps_form(SymbolId head);
  */
 bool petta_program_predeclare_equation(
     PettaProgram *program, Space *space, Atom *atom);
+/* ATOM, which has been registered so, does not come. */
+void petta_program_undeclare_equation(PettaProgram *program, Space *space, Atom *atom);
 bool petta_program_source_arity(PettaProgram *, Space *, SymbolId, CettaExprLen);
 
 /*

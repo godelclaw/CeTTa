@@ -33,8 +33,29 @@ the other's file as far as it is loaded; import-as!, which names a whole module,
 raises ModuleImportCycle there. The rest of the program goes on meanwhile and
 sees the rows as they come, under a new name from the first one on. A file that
 is imported in a transaction appears to it at one moment. git-import! holds up
-the other branches until it has fetched and built. The rows that a file had
-brought before an error stay there.
+the other branches until it has fetched and built.
+
+A file that fails takes back what it has written itself; a file that it has
+loaded whole is loaded, and stays. What it takes back are its rows and functions,
+what its forms have added or removed in the space where it was being loaded, the
+prefixes that they have given there, and the rules that they have left waiting
+there. What it has written elsewhere stays, and so does what others have written
+there meanwhile; until it fails they see its rows. So a set or a map is as if the
+file had done nothing, but for those that it has loaded. In a bag the file takes
+away as many copies of a row as it has brought, and brings back those it took.
+For an ordinary bag the first removal saves the order. A failed load restores
+that order among the surviving rows, including equations, before later arrivals.
+This also applies when the file puts back a row it removed. A queue, stack or
+map saves the order at the start of the load.
+
+The order guarantee for bags does not cover rows added after the first
+removal, overlapping failed loads, or bags with per-copy type evidence.
+What is done in a transaction counts as it would without one. If a change cannot
+be taken back, the error of the import says so (ImportUndoIncomplete).
+
+A row that a file brings is a row like any other. In the default profile, where
+tables follow the definitions alone, it leaves them as they are, as add-atom does;
+what a file defines renews them.
 
 Authority and reference
 -----------------------

@@ -30,6 +30,8 @@ ONLY = {program: ("extended", "ai")
 ONLY["petta/many_that_wait"] = ("extended",)
 # In these what metta answers is evaluated to its end.
 ONLY["he/written_elsewhere"] = ("", "extended", "ai")
+# In the others an include ends at an error as upstream's does: what stands before it stays.
+ONLY["he/undone"] = ("", "extended", "ai")
 # An uncaught error of PeTTa's ends the run with status 2.
 STATUS = {"petta/failing": 2}
 

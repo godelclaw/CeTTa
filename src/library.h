@@ -33,15 +33,32 @@ typedef struct {
     char (*import_dirs)[PATH_MAX];
     uint32_t import_dir_len, import_dir_cap;
     bool borrows_import_dirs;   /* they are the program's */
-    /* Set while an he-compat include that met a syntax fault keeps the
-       statements it had already read. */
-    bool include_fault_keeps_prefix;
     /* The tokens of the HE module being loaded, read into each statement
        as it is reached; NULL outside a module load. */
     Registry *module_token_scope;
     /* The program's own space as long as a file is being loaded, else NULL. */
     const Space *loads_for;
 } CettaLibraryLoads;
+
+/* What the file that the calling thread is loading has changed itself, which goes again if the
+ * file fails (SPACE_CHANGES_TOLD_TO_FILE, space.h).  A thread that works for another loads
+ * nothing, or what that one was loading. */
+struct CettaOwnChanges;
+typedef struct {
+    struct CettaOwnChanges *own;
+    uint32_t told;
+} CettaLoading;
+struct CettaOwnChanges *cetta_library_loading(void);
+CettaLoading cetta_library_loading_begin(struct CettaOwnChanges *own);
+void cetta_library_loading_end(CettaLoading before);
+/* WORKING is the copy of SPACE that a transaction has, which a form of FILE runs, or none.
+ * What is said there about files that are being loaded into SPACE is said of that when the
+ * transaction is committed, and else of nothing. */
+void cetta_library_copy_begins(Space *working, Space *space, struct CettaOwnChanges *file);
+bool cetta_library_copy_says(const Space *working);
+void cetta_library_copy_lands(const void *transaction, Space *space, Space *working);
+void cetta_library_copy_landed(Space *space, Space *working);
+void cetta_library_copy_ends(Space *working);
 
 /* When something was noted of a module or a file, and by whose loads. */
 typedef struct {

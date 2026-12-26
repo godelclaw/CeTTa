@@ -5634,6 +5634,12 @@ SUITE_CORRECTNESS_GATES += test-loads-beside-branches
 test-loads-beside-branches: $(BIN)
 	@$(CETTA_SCRIPT_RUN_ENV) $(PYTHON) tests/support/check_loads.py $(CETTA_SCRIPT_BIN)
 
+# What a file that fails takes back, whatever others have written there meanwhile.
+.PHONY: test-files-that-fail
+SUITE_CORRECTNESS_GATES += test-files-that-fail
+test-files-that-fail: $(BIN)
+	@$(CETTA_SCRIPT_RUN_ENV) $(PYTHON) tests/support/check_failed_files.py $(CETTA_SCRIPT_BIN)
+
 # A transaction that lays its changes over a space answers as one that copies it
 # (CETTA_TRANSACTION_COPY_REFERENCE=1), and costs no more when the space is long.
 .PHONY: test-transaction-layers
@@ -21602,6 +21608,7 @@ NORMAL_TEST_TARGETS := \
 
 NORMAL_TEST_TARGETS += test-outcome-kernel
 NORMAL_TEST_TARGETS += test-import-errors
+NORMAL_TEST_TARGETS += test-import-fails
 NORMAL_TEST_TARGETS += test-native-sha256
 .PHONY: test test-test-target-scope
 test: $(NORMAL_TEST_TARGETS)
@@ -37835,6 +37842,33 @@ test-import-errors: $(BIN) tests/petta/import_errors.metta tests/petta/import_er
 		exit 1; \
 	fi; \
 	echo "PASS: a PeTTa import or include raises its module's error, loads past returned Error values and answers true"
+
+.PHONY: test-import-fails
+test-import-fails: $(BIN) $(wildcard tests/petta/import_fails*.metta tests/petta/import_fails*.expected tests/petta/import_fails/*.metta \
+		tests/petta/import_tables* \
+		tests/he/import_fails*.metta tests/he/import_fails*.expected tests/he/import_fails/*.metta)
+	@set -eu; \
+	for run in "import_fails --profile petta@1.1.c" "import_fails --profile ai" "import_fails_text --profile petta@1.1.c" \
+			"import_fails_text --profile ai" "import_fails_kinds --profile extended" "import_fails_kinds --profile ai" \
+			"import_tables --profile petta@1.1.c" "import_tables --profile extended" \
+			"import_fails_order --profile extended" "import_fails_order --profile ai" \
+			"import_fails_steps --profile petta@1.1.c" "import_fails_steps --profile ai"; do \
+		set -- $$run; fixture=$$1; expected=tests/petta/$$1.expected; shift; \
+		[ ! -f tests/petta/$$fixture.$$2.expected ] || expected=tests/petta/$$fixture.$$2.expected; \
+		for threads in 1 4; do \
+			actual=$$($(CETTA_BIN_INVOKE) --lang petta "$$@" --num-threads $$threads --no-results tests/petta/$$fixture.metta 2>&1); \
+			if [ "$$actual" != "$$(cat $$expected)" ]; then \
+				echo "FAIL: a file that fails ($$run, $$threads threads)"; \
+				diff $$expected <(printf '%s\n' "$$actual") | head -20; \
+				exit 1; \
+			fi; \
+		done; \
+	done; \
+	for run in "he import_fails" "extended import_fails" "ai import_fails" "he-compat import_fails.compat" "he-dtt import_fails.compat"; do \
+		set -- $$run; \
+		$(CETTA_BIN_INVOKE) --lang he --profile $$1 --no-results tests/he/import_fails.metta | diff -u tests/he/$$2.expected -; \
+	done; \
+	echo "PASS: a file that fails takes back what it has written itself, and what it has loaded whole stays"
 
 .PHONY: test-import-as
 test-import-as: $(BIN) tests/petta/import_as.metta tests/petta/import_as.expected tests/petta/import_as.he.expected tests/petta/import_as_lib.metta tests/petta/import_as_ns_lib.metta tests/petta/import_as_state_lib.metta tests/petta/import_as_view_writes.metta tests/petta/import_as_view_writes.expected \

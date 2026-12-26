@@ -2516,25 +2516,6 @@ static bool library_reserve_module_mount(CettaLibraryContext *ctx) {
     return true;
 }
 
-static bool library_reserve_import_alias(CettaLibraryContext *ctx) {
-    if (ctx->import_space_alias_len < ctx->import_space_alias_cap)
-        return true;
-    if (ctx->import_space_alias_len == UINT32_MAX)
-        return false;
-    uint32_t next = ctx->import_space_alias_cap
-        ? (ctx->import_space_alias_cap > UINT32_MAX / 2u
-            ? UINT32_MAX : ctx->import_space_alias_cap * 2u) : 8u;
-    if ((size_t)next > SIZE_MAX / sizeof(*ctx->import_space_aliases))
-        return false;
-    void *records = realloc(ctx->import_space_aliases,
-                            (size_t)next * sizeof(*ctx->import_space_aliases));
-    if (!records)
-        return false;
-    ctx->import_space_aliases = records;
-    ctx->import_space_alias_cap = next;
-    return true;
-}
-
 static bool library_reserve_loaded_module(CettaLibraryContext *ctx) {
     if (ctx->loaded_module_len < ctx->loaded_module_cap)
         return true;
@@ -2823,53 +2804,6 @@ Space *cetta_library_import_execution_space(const CettaLibraryContext *ctx,
     return space;
 }
 
-static bool cetta_library_push_import_alias(CettaLibraryContext *ctx,
-                                            Space *work_space,
-                                            Space *logical_space) {
-    if (!library_reserve_import_alias(ctx))
-        return false;
-    Space *source = logical_import_space(ctx, logical_space);
-    for (uint32_t i = 0u; i < ctx->module_own_view_len; i++) {
-        if (ctx->module_own_views[i].source != source)
-            continue;
-        if (space_module_own_view_select(ctx->module_own_views[i].view, work_space))
-            continue;
-        /* No module code has run. Previously switched views still watch the
-           enclosing storage, so rollback here cannot require allocation. */
-        Space *previous = cetta_library_import_execution_space(ctx, source);
-        for (uint32_t j = 0u; j < i; j++) {
-            if (ctx->module_own_views[j].source != source)
-                continue;
-            bool restored = space_module_own_view_select(
-                ctx->module_own_views[j].view, previous);
-            assert(restored);
-            space_module_own_view_release(ctx->module_own_views[j].view, work_space);
-        }
-        return false;
-    }
-    ctx->import_space_aliases[ctx->import_space_alias_len].work_space = work_space;
-    ctx->import_space_aliases[ctx->import_space_alias_len].logical_space = logical_space;
-    ctx->import_space_alias_len++;
-    return true;
-}
-
-static void cetta_library_pop_import_alias(CettaLibraryContext *ctx) {
-    if (ctx->import_space_alias_len > 0) {
-        Space *work = ctx->import_space_aliases[ctx->import_space_alias_len - 1].work_space;
-        Space *source = logical_import_space(ctx, work);
-        ctx->import_space_alias_len--;
-        Space *previous = cetta_library_import_execution_space(ctx, source);
-        for (uint32_t i = 0u; i < ctx->module_own_view_len; i++) {
-            if (ctx->module_own_views[i].source != source)
-                continue;
-            bool restored = space_module_own_view_select(
-                ctx->module_own_views[i].view, previous);
-            assert(restored);
-            space_module_own_view_release(ctx->module_own_views[i].view, work);
-        }
-    }
-}
-
 static void imported_file_forget(CettaImportedFile *file) {
     file->instance = 0u;
     file->loading = false;
@@ -2880,19 +2814,6 @@ static void imported_files_trim(CettaLibraryContext *ctx) {
     while (ctx->imported_file_len &&
            ctx->imported_files[ctx->imported_file_len - 1u].path[0] == '\0')
         ctx->imported_file_len--;
-}
-
-/* A load that found BEFORE notes has failed: what it has noted since is not loaded.  Beside
- * other branches a file that has been loaded whole meanwhile is, and its rows are there:
- * others can have found it.  Only what a transaction has loaded goes with that. */
-static void rollback_imported_files(CettaLibraryContext *ctx, uint64_t before) {
-    for (uint32_t i = 0u; i < ctx->imported_file_len; i++) {
-        CettaImportedFile *file = &ctx->imported_files[i];
-        if (library_noted_since(ctx, file->note, before) &&
-            (file->loader || !CETTA_COORDINATION_ACTIVE()))
-            imported_file_forget(file);
-    }
-    imported_files_trim(ctx);
 }
 
 /* Reserve rollback records before HE module code can expose space handles.
@@ -2994,14 +2915,15 @@ static void remove_loaded_module(CettaLibraryContext *ctx, uint32_t index) {
     free(module);
 }
 
-/* The same of the modules, the last one first: beside other branches only of the one that
- * has FAILED, if that is new. */
+/* A load that found BEFORE notes has FAILED: the module is not loaded, if that is new.  What
+ * it has loaded whole is, but not in the compatibility profile, as in the reference. */
 static void rollback_loaded_modules(CettaLibraryContext *ctx, const CettaLoadedModule *failed,
                                     uint64_t before) {
+    const bool all = cetta_language_uses_rust_he_compat_semantics(
+        ctx->session.language_id, ctx->session.profile);
     for (uint32_t i = ctx->loaded_module_len; i--;) {
         const CettaLoadedModule *module = ctx->loaded_modules[i];
-        if (library_noted_since(ctx, module->note, before) &&
-            (module == failed || !CETTA_COORDINATION_ACTIVE()))
+        if (library_noted_since(ctx, module->note, before) && (module == failed || all))
             remove_loaded_module(ctx, i);
     }
 }
@@ -11042,6 +10964,8 @@ typedef struct {
     TermUniverse *universe;     /* whose ids they are */
     AtomId *ids;
     int count;
+    bool files;                 /* the file that is being loaded has this text, */
+    int read;                   /* and so many of them have been read */
 } CettaLibraryDocumentRoots;
 
 static bool cetta_library_petta_execute_listed_document_ids(
@@ -11089,6 +11013,634 @@ static bool cetta_library_document_follows(CettaLibraryDocumentRoots *document,
     return ok;
 }
 
+/* ── What a file changes where it is loaded ───────────────────────────────
+ *
+ * A file that fails takes back what it has written itself; a file that it has loaded whole
+ * is loaded.  So a change belongs to the innermost file whose form is running, on the thread
+ * that loads it or in a branch that the form has begun: the form ends with the last of its
+ * branches.  What others write there meanwhile is theirs, and stays. */
+
+/* In a bag so many copies of an atom have come, or left.  Where an atom is held once, and
+ * among the links of a space, the last word on it counts: a file has one on each atom that
+ * it has written, and of these those are OLD that had been there before anybody wrote about
+ * them who can still fail. */
+typedef struct {
+    Space *came, *left, *old;   /* NULL: none yet */
+    bool unnamed;               /* and something else, which no atom says */
+} LibraryOwnCounts;
+
+enum { LIBRARY_OWN_ROWS, LIBRARY_OWN_LINKS, LIBRARY_OWN_RULES, LIBRARY_OWN_KINDS };
+
+/* BY, a file that can still fail, or NULL for anybody else, has said of an atom of KIND that
+ * DELTA copies more are there, and whether it was THERE before. */
+typedef struct {
+    struct CettaOwnChanges *by;
+    int64_t delta;
+    uint8_t kind;
+    bool there;
+} LibraryOwnWord;
+
+struct CettaOwnChanges {
+    CettaLoading outer;             /* what the thread was loading before */
+    struct CettaOwnChanges *next;   /* of another file that is being loaded into SPACE */
+    Space *space;                   /* NULL: it goes whole if the file fails */
+    CettaLibraryDocumentRoots text; /* the file's: it says which rows have come from there */
+    const Space *home;              /* the space of the program that it is, or is a copy of, */
+    const void *level;              /* in this transaction */
+    Space *list;                    /* the rules that have waited there before */
+    Space *before;                  /* what it held, where a row has its place */
+    LibraryOwnCounts of[LIBRARY_OWN_KINDS];
+    /* A step in a transaction means what it means by itself.  So the copy that one has of a
+     * space where files are being loaded has a record, too, whose SPACE is NULL: what is said
+     * there is said again of the space, in the same order, when the transaction is committed. */
+    struct CettaOwnChanges *file;   /* whose form runs it, if it writes there for the file */
+    Space *said;                    /* the atoms, a row for each word */
+    LibraryOwnWord *words;
+    size_t word_cap;
+    CettaIndex first;               /* of a file that is loaded into a copy: its first word */
+};
+static _Thread_local struct CettaOwnChanges *library_loading;
+
+static Space *library_space_link(const Space *s, uint32_t index);
+static bool library_space_links_to(const Space *s, const Space *other);
+
+struct CettaOwnChanges *cetta_library_loading(void) {
+    return space_changes_told & SPACE_CHANGES_TOLD_TO_FILE ? library_loading : NULL;
+}
+
+CettaLoading cetta_library_loading_begin(struct CettaOwnChanges *own) {
+    CettaLoading before = {library_loading, space_changes_told & SPACE_CHANGES_TOLD_TO_FILE};
+    library_loading = own;
+    space_changes_told = (space_changes_told & ~SPACE_CHANGES_TOLD_TO_FILE) |
+        (own ? SPACE_CHANGES_TOLD_TO_FILE : 0u);
+    return before;
+}
+
+void cetta_library_loading_end(CettaLoading before) {
+    library_loading = before.own;
+    space_changes_told = (space_changes_told & ~SPACE_CHANGES_TOLD_TO_FILE) | before.told;
+}
+
+/* The record of the copy that SPACE is, or NULL. */
+static struct CettaOwnChanges *library_own_copy(const Space *space) {
+    struct CettaOwnChanges *own = space->loads;
+    while (own && own->space)
+        own = own->next;
+    return own;
+}
+
+/* MINE, if what it changes in SPACE is its own: it is loaded into it, or into what it is a
+ * copy of, or these are the rules there. */
+static struct CettaOwnChanges *library_own_writer(Space *space, struct CettaOwnChanges *mine) {
+    if (!mine || space == mine->space)
+        return mine;
+    const struct CettaOwnChanges *copy = library_own_copy(space);
+    return (copy && copy->file == mine) ||
+        (space->waits && eval_rules_home(space, mine->level) == mine->home) ? mine : NULL;
+}
+
+/* Row I of FROM, as the store UNIVERSE has it. */
+static AtomId library_own_row(TermUniverse *universe, const Space *from, CettaIndex i) {
+    return from->native.universe == universe ? space_get_atom_id_at64(from, i)
+        : term_universe_store_atom_id(universe, NULL, space_get_at64(from, i));
+}
+
+static void library_own_count_end(Space *count) {
+    if (count)
+        space_free(count);
+    free(count);
+}
+
+/* A count for SPACE in its store, which goes on from OLD; where SPACE is a map a KEYED one has
+ * a key once, too.  Whoever has SPACE to himself has it. */
+static Space *library_own_count(const Space *space, bool keyed, Space *old) {
+    TermUniverse *universe = space->native.universe;
+    Space *count = cetta_malloc(sizeof(*count));
+    space_init_inner(count, universe);
+    cetta_guard_set_alone(&count->guard);
+    if (keyed && space_is_map(space))
+        space_copy_kind(count, space);
+    for (CettaIndex i = 0u, len = old ? space_length64(old) : 0u; i < len; i++)
+        space_add_atom_id(count, library_own_row(universe, old, i));
+    library_own_count_end(old);
+    return count;
+}
+
+/* OWN counts in the store of SPACE, which can be another by now (space_add_dependency). */
+static void library_own_counts_follow(LibraryOwnCounts *own, const Space *space) {
+    if (own->came && own->came->native.universe == space->native.universe)
+        return;
+    own->came = library_own_count(space, true, own->came);
+    own->left = library_own_count(space, false, own->left);
+    own->old = library_own_count(space, true, own->old);
+}
+
+/* As what COUNT has ID, or CETTA_ATOM_ID_NONE.  An atom that names a space or a state gets a
+ * new id each time that it is stored, as at a commit: so one that is equal counts for it. */
+static AtomId library_own_found(Space *count, AtomId id) {
+    TermUniverse *universe = count->native.universe;
+    const CettaCount len = space_length64(count);
+    if (!len || id == CETTA_ATOM_ID_NONE)
+        return CETTA_ATOM_ID_NONE;
+    if (space_holds_atom_id_exact(count, id))
+        return id;
+    Atom *atom = tu_hdr(universe, id) ? NULL : term_universe_get_atom(universe, id);
+    bool (*same)(Atom *, Atom *) = atom && atom_has_vars(atom) ? atom_alpha_eq : atom_eq;
+    for (CettaIndex i = 0u; atom && i < len; i++) {
+        AtomId other = space_get_atom_id_at64(count, i);
+        if (!tu_hdr(universe, other) && same(atom, term_universe_get_atom(universe, other)))
+            return other;
+    }
+    return CETTA_ATOM_ID_NONE;
+}
+
+static bool library_own_has(Space *count, AtomId id) {
+    return library_own_found(count, id) != CETTA_ATOM_ID_NONE;
+}
+
+static bool library_own_drop(Space *count, AtomId id) {
+    id = library_own_found(count, id);
+    return id != CETTA_ATOM_ID_NONE && space_remove_atom_id(count, id);
+}
+
+static void library_own_put(Space *count, AtomId id) {
+    if (!library_own_has(count, id))
+        space_add_atom_id(count, id);
+}
+
+/* As what ID is counted: where an atom is held once, its variants are the same. */
+static AtomId library_own_key(const Space *space, AtomId id) {
+    TermUniverse *universe = space->native.universe;
+    AtomId key = space_holds_once(space) && tu_has_vars(universe, id)
+        ? term_universe_alpha_key_id(universe, id) : CETTA_ATOM_ID_NONE;
+    return key != CETTA_ATOM_ID_NONE ? key : id;
+}
+
+/* DELTA copies more of ID, as SPACE, a bag, has it. */
+static void library_own_note(LibraryOwnCounts *own, Space *space, AtomId id, int64_t delta) {
+    library_own_counts_follow(own, space);
+    for (int64_t copies = llabs(delta); copies > 0; copies--)
+        if (!library_own_drop(delta > 0 ? own->left : own->came, id))
+            space_add_atom_id(delta > 0 ? own->came : own->left, id);
+}
+
+/* The last word on ID, one of KIND that SPACE has once: it COMES or leaves.  MINE, a file
+ * that can still fail, says so, and it was THERE; or, for NULL, one who cannot, and it is
+ * THERE now: then the others have none, but one whose word is newer.  What comes under the
+ * key of a map takes the place of what had that before anybody who can still fail. */
+static void library_own_say(Space *space, struct CettaOwnChanges *mine, int kind, AtomId id,
+                            bool there, bool comes) {
+    const bool keyed = comes && kind == LIBRARY_OWN_ROWS && space_is_map(space);
+    bool said = false, old = there;
+    AtomId before = CETTA_ATOM_ID_NONE;
+    for (struct CettaOwnChanges *own = space->loads; own; own = own->next) {
+        LibraryOwnCounts *of = &own->of[kind];
+        if (!of->came)
+            continue;
+        library_own_counts_follow(of, space);
+        AtomId first = keyed ? space_map_atom_like(of->old, id) : CETTA_ATOM_ID_NONE;
+        if (first != CETTA_ATOM_ID_NONE && first != id) {
+            before = first;
+            if (!mine) {
+                library_own_drop(of->old, first);
+                library_own_drop(of->left, first);
+            }
+        }
+        if (!mine && keyed && there)
+            library_own_drop(of->came, space_map_atom_like(of->came, id));
+        if (!library_own_has(of->came, id) && !library_own_has(of->left, id))
+            continue;
+        if (mine) {
+            said = true;
+            old = library_own_has(of->old, id);
+            continue;
+        }
+        library_own_drop(of->old, id);
+        if (there != comes) {
+            if (comes)
+                space_add_atom_id(of->old, id);
+        } else if (!library_own_drop(of->came, id)) {
+            library_own_drop(of->left, id);
+        }
+    }
+    if (!mine || (!said && there == comes))
+        return;
+    LibraryOwnCounts *own = &mine->of[kind];
+    library_own_counts_follow(own, space);
+    const AtomId had = keyed ? space_map_atom_like(own->came, id) : CETTA_ATOM_ID_NONE;
+    if (had != CETTA_ATOM_ID_NONE && had != id && library_own_drop(own->came, had))
+        library_own_put(own->left, had);
+    if (before != CETTA_ATOM_ID_NONE) {
+        library_own_put(own->left, before);
+        library_own_put(own->old, before);
+    }
+    library_own_drop(comes ? own->left : own->came, id);
+    library_own_put(comes ? own->came : own->left, id);
+    if (old)
+        library_own_put(own->old, id);
+}
+
+/* As LibraryOwnWord says: ID is one of KIND that SPACE has. */
+static void library_own_word(Space *space, struct CettaOwnChanges *by, int kind, AtomId id,
+                             bool there, int64_t delta) {
+    const bool once = kind == LIBRARY_OWN_LINKS || space_holds_once(space);
+    struct CettaOwnChanges *copy = library_own_copy(space);
+    const bool of_file = copy && by && by == copy->file;
+    if (of_file || (copy && once)) {
+        if (!copy->said || copy->said->native.universe != space->native.universe)
+            copy->said = library_own_count(space, false, copy->said);
+        const size_t len = (size_t)space_length64(copy->said);
+        if (len == copy->word_cap) {
+            copy->word_cap = len ? 2u * len : 8u;
+            copy->words = cetta_realloc(copy->words, copy->word_cap * sizeof(*copy->words));
+        }
+        copy->words[len] = (LibraryOwnWord){by, delta, (uint8_t)kind, there};
+        space_add_atom_id(copy->said, id);
+    }
+    if (once && !of_file)
+        library_own_say(space, by, kind, id, by ? there : delta > 0, delta > 0);
+    else if (by && !of_file)
+        library_own_note(&by->of[kind], space, id, delta);
+}
+
+/* BY has changed something of KIND in SPACE that no atom says. */
+static void library_own_unnamed(Space *space, struct CettaOwnChanges *by, int kind) {
+    struct CettaOwnChanges *copy = library_own_copy(space);
+    if (by)
+        (copy && copy->file == by ? copy : by)->of[kind].unnamed = true;
+}
+
+void cetta_library_note_change(Space *space, const SpaceChange *change) {
+    struct CettaOwnChanges *mine = library_own_writer(space, cetta_library_loading());
+    const int kind = space->waits ? LIBRARY_OWN_RULES : LIBRARY_OWN_ROWS;
+    if (change->id == CETTA_ATOM_ID_NONE)
+        library_own_unnamed(space, mine, kind);
+    else
+        library_own_word(space, mine, kind, library_own_key(space, change->id),
+                         change->delta < 0, change->delta);
+}
+
+/* A bag is normally only extended during a load. Save its order lazily,
+ * before the first removal. A transaction reports that removal just before
+ * its copy lands, while the original still holds the old rows. */
+static void library_keep_places(Space *space, struct CettaOwnChanges *own) {
+    if (!own || own->space != space || own->before || space_is_set(space) ||
+        space->native.decorations)
+        return;
+    CETTA_LOOK_COVER(reads_nothing);
+    own->before = space_heap_clone_shallow(space);
+    if (!own->before) {
+        own->of[LIBRARY_OWN_ROWS].unnamed = true;
+        return;
+    }
+    /* A copy can itself keep some facts in relations. Its physical
+     * positions must reflect arrival order when used as a restore list. */
+    space_dense_settle(own->before, SYMBOL_ID_NONE);
+    space_oldest_first(own->before, NULL);
+}
+
+void cetta_library_note_leaving(Space *space) {
+    library_keep_places(space, cetta_library_loading());
+}
+
+/* Somebody wants ID, or ATOM, in SPACE, which has an atom once and perhaps this one already. */
+void cetta_library_note_wanted(Space *space, AtomId id, Atom *atom) {
+    TermUniverse *universe = space->native.universe;
+    if (atom)
+        id = atom_has_identity_grounded(atom) ? term_universe_store_atom_id(universe, NULL, atom)
+            : atom_has_vars(atom) ? term_universe_store_alpha_key(universe, atom)
+            : term_universe_lookup_atom_id(universe, atom);
+    if (id != CETTA_ATOM_ID_NONE && space_contains_for_add_nodup(
+            space, atom ? atom : term_universe_get_atom(universe, id)))
+        library_own_word(space, library_own_writer(space, cetta_library_loading()),
+                         LIBRARY_OWN_ROWS, library_own_key(space, id), true, 1);
+}
+
+/* The file has failed: the rows of its text that have been read are its own, and the
+ * functions that it has announced are none. */
+static void library_own_text(CettaLibraryContext *ctx, struct CettaOwnChanges *own) {
+    const CettaLibraryDocumentRoots *text = &own->text;
+    TermUniverse *from = text->universe, *to = own->space->native.universe;
+    for (int i = 0; i < text->count; i++) {
+        AtomId id = text->ids[i];
+        if (i + 1 < text->count && tu_kind(from, id) == ATOM_SYMBOL &&
+            tu_sym(from, id) == g_builtin_syms.bang) {
+            i++;
+            continue;
+        }
+        if (i < text->read)
+            library_own_note(&own->of[LIBRARY_OWN_ROWS], own->space, from == to ? id
+                : term_universe_store_atom_id(to, NULL, term_universe_get_atom(from, id)), 1);
+        if (ctx->petta_program && petta_program_form_id_may_affect_metadata(from, id))
+            petta_program_undeclare_equation(ctx->petta_program, own->space,
+                                             term_universe_get_atom(from, id));
+    }
+}
+
+/* A link to MODULE counts as an atom with its number. */
+static AtomId library_link_id(const Space *space, const Space *module) {
+    return tu_intern_int(space->native.universe, (int64_t)space_instance_id(module));
+}
+
+/* SPACE is to link MODULE, and what that links.  A file that asks for that itself, MINE, by
+ * import-as!, takes it back if it fails. */
+static void library_links_wanted(Space *space, struct CettaOwnChanges *mine, Space *module) {
+    Space *link = module;
+    for (uint32_t d = 0u; link; link = library_space_link(module, d++)) {
+        CETTA_SCOPED_SPACE_WRITE(links, space);
+        library_own_word(space, mine, LIBRARY_OWN_LINKS, library_link_id(space, link),
+                         library_space_links_to(space, link), 1);
+    }
+}
+
+/* Whether ID, one of KIND that SPACE has once, is to be there without the file that has
+ * failed and written OWN.  Of several others the one counts that has brought it: which of
+ * them has written last is not known. */
+static bool library_own_stays(Space *space, const LibraryOwnCounts *own, int kind, AtomId id) {
+    bool stays = library_own_has(own->old, id);
+    for (struct CettaOwnChanges *other = space->loads; other; other = other->next) {
+        LibraryOwnCounts *of = &other->of[kind];
+        if (!of->came)
+            continue;
+        library_own_counts_follow(of, space);
+        if (library_own_has(of->came, id))
+            return true;
+        stays = stays && !library_own_has(of->left, id);
+    }
+    return stays;
+}
+
+/* What BEFORE held of SPACE comes first there, in that order, and the others behind it. */
+static bool library_rows_in_place(Space *space, const Space *before) {
+    TermUniverse *universe = space->native.universe;
+    Space now;
+    {
+        CETTA_SPACE_CHANGES_UNTOLD(filling);
+        space_init_with_universe(&now, universe);
+        space_copy_kind(&now, space);
+        Space *rest = library_own_count(space, false, NULL);
+        for (CettaIndex i = 0u, len = space_length64(space); i < len; i++)
+            space_add_atom_id(rest, library_own_key(space, space_get_atom_id_at64(space, i)));
+        for (int part = 0; part < 2; part++) {
+            const Space *from = part ? space : before;
+            for (CettaIndex i = 0u, len = space_length64(from); i < len; i++) {
+                AtomId id = library_own_row(universe, from, i);
+                if (library_own_drop(rest, library_own_key(space, id)))
+                    space_add_atom_id(&now, id);
+            }
+        }
+        library_own_count_end(rest);
+    }
+    bool ok = space_replace_contents(space, &now);
+    space_free(&now);
+    return ok;
+}
+
+/* OWN is taken back from SPACE.  BEFORE, if there is one, says where a row has its place. */
+static bool library_own_rows_undo(LibraryOwnCounts *own, Space *space, const Space *before) {
+    if (!own->came)
+        return !own->unnamed;
+    CETTA_SCOPED_SPACE_WRITE(undoing, space);
+    library_own_counts_follow(own, space);
+    petta_specializer_note_import(space);   /* what has been derived there goes first */
+    const bool once = space_holds_once(space);
+    const size_t came = (size_t)space_length64(own->came);
+    SpaceReplayedRow *rows = cetta_malloc((came + 1u) * sizeof(*rows));
+    size_t row = came;
+    /* Of equal copies the last ones are the file's, once all stand in the order in which they
+     * came. */
+    space_dense_settle(space, SYMBOL_ID_NONE);
+    space_oldest_first(space, NULL);
+    for (CettaIndex at = space_length64(space), first = space_imported_length(space);
+         at > first && space_length64(own->came);) {
+        AtomId id = space_get_atom_id_at64(space, --at), key = library_own_key(space, id);
+        if (library_own_drop(own->came, key) &&
+            !(once && library_own_stays(space, own, LIBRARY_OWN_ROWS, key)))
+            rows[--row] = (SpaceReplayedRow){.row = at, .was = id, .is = CETTA_ATOM_ID_NONE};
+    }
+    /* What another file has taken of it does not come back if that one fails, too. */
+    for (struct CettaOwnChanges *other = once ? NULL : space->loads; other; other = other->next) {
+        LibraryOwnCounts *counts = &other->of[LIBRARY_OWN_ROWS];
+        library_own_counts_follow(counts, space);
+        for (CettaIndex i = 0u; i < space_length64(own->came);) {
+            AtomId id = space_get_atom_id_at64(own->came, i);
+            if (!library_own_drop(counts->left, id) || !library_own_drop(own->came, id))
+                i++;
+        }
+    }
+    for (CettaIndex i = 0u; once && i < space_length64(own->left);) {
+        AtomId id = space_get_atom_id_at64(own->left, i);
+        if (library_own_stays(space, own, LIBRARY_OWN_ROWS, id) ||
+            !library_own_drop(own->left, id))
+            i++;
+    }
+    const size_t back = (size_t)space_length64(own->left);
+    AtomId *ids = cetta_malloc((back + 1u) * sizeof(*ids));
+    for (size_t i = 0u; i < back; i++)
+        ids[i] = space_get_atom_id_at64(own->left, i);
+    const SpaceReplay replay = {.rows = rows + row, .row_len = came - row};
+    /* What comes back is whose it was. */
+    struct CettaOwnChanges *others = space->loads;
+    space->loads = NULL;
+    bool ok = space_replay_onto(space, &replay);
+    const bool keyed = space_is_map(space);
+    if (ok && !keyed && back)
+        ok = space_add_atom_ids_batch(space, ids, back);
+    for (size_t i = 0u; ok && keyed && i < back; i++)   /* under a key that is free */
+        if (space_map_atom_like(space, ids[i]) == CETTA_ATOM_ID_NONE)
+            space_add_atom_id(space, ids[i]);
+    /* A file can remove a row and put it back itself, leaving a zero
+     * balance but changing which match comes first. */
+    ok = ok && (!before || library_rows_in_place(space, before));
+    space->loads = others;
+    free(rows);
+    free(ids);
+    return ok && !own->unnamed;
+}
+
+/* A module that SPACE links, but only by OWN, or NULL. */
+static Space *library_own_link(LibraryOwnCounts *own, Space *space) {
+    CETTA_SCOPED_SPACE_WRITE(links, space);
+    for (uint32_t d = 0u; own->came && d < space_dependency_count(space); d++) {
+        library_own_counts_follow(own, space);
+        AtomId id = library_link_id(space, space_dependency_at(space, d));
+        if (library_own_has(own->came, id) &&
+            !library_own_stays(space, own, LIBRARY_OWN_LINKS, id))
+            return space_dependency_at(space, d);
+    }
+    return NULL;
+}
+
+/* (WHAT (SPACE ATOM COPIES) ...) */
+static Atom *library_not_undone(Arena *a, const char *what, Space *space) {
+    return atom_expr2(a, atom_symbol(a, what), atom_expr(a, (Atom *[]){
+        atom_space(a, space), atom_var(a, "atom"), atom_var(a, "copies")}, 3));
+}
+
+/* The file is loaded whole: what it has written of KIND where an atom is held once are no
+ * longer the words of one who can fail. */
+static void library_own_settles(Space *space, LibraryOwnCounts *own, int kind) {
+    library_own_counts_follow(own, space);
+    for (int comes = 0; comes < 2; comes++) {
+        Space *of = comes ? own->came : own->left;
+        for (CettaIndex i = 0u, len = space_length64(of); i < len; i++) {
+            AtomId id = space_get_atom_id_at64(of, i);
+            library_own_say(space, NULL, kind, id, kind == LIBRARY_OWN_LINKS ||
+                space_contains_for_add_nodup(
+                    space, term_universe_get_atom(space->native.universe, id)), comes);
+        }
+    }
+}
+
+/* WORKING is the copy of SPACE that a transaction has, which a form of FILE runs, or none. */
+void cetta_library_copy_begins(Space *working, Space *space, struct CettaOwnChanges *file) {
+    file = library_own_writer(space, file);
+    if (!file && !space->loads)
+        return;
+    working->loads = cetta_malloc(sizeof(*working->loads));
+    *working->loads = (struct CettaOwnChanges){.file = file};
+}
+
+/* Whether anything has been said there. */
+bool cetta_library_copy_says(const Space *working) {
+    const struct CettaOwnChanges *copy = library_own_copy(working);
+    bool says = copy && copy->said;
+    for (int kind = 0; copy && kind < LIBRARY_OWN_KINDS; kind++)
+        says = says || copy->of[kind].unnamed;
+    return says;
+}
+
+/* TRANSACTION is committed: what was said there is said of SPACE, and until
+ * cetta_library_copy_landed nothing of what then comes of it. */
+void cetta_library_copy_lands(const void *transaction, Space *space, Space *working) {
+    CETTA_LOOK_COVER(asked);
+    struct CettaOwnChanges *copy = library_own_copy(working);
+    for (int kind = 0; kind < LIBRARY_OWN_KINDS; kind++)
+        if (copy->of[kind].unnamed)
+            library_own_unnamed(space, copy->file, kind);
+    for (CettaIndex i = 0u, len = copy->said ? space_length64(copy->said) : 0u; i < len; i++) {
+        const LibraryOwnWord *word = &copy->words[i];
+        if (word->kind == LIBRARY_OWN_ROWS && word->delta < 0)
+            library_keep_places(space, word->by);
+        AtomId id = library_own_row(space->native.universe, copy->said, i);
+        if (word->delta)
+            library_own_word(space, word->by, word->kind, eval_row_outside(transaction, space, id),
+                             word->there, word->delta);
+    }
+    copy->next = space->loads;
+    space->loads = NULL;
+}
+
+void cetta_library_copy_landed(Space *space, Space *working) {
+    struct CettaOwnChanges *copy = library_own_copy(working);
+    space->loads = copy->next;
+    copy->next = NULL;
+}
+
+void cetta_library_copy_ends(Space *working) {
+    struct CettaOwnChanges *copy = library_own_copy(working);
+    if (copy) {
+        library_own_count_end(copy->said);
+        free(copy->words);
+    }
+    free(copy);
+    working->loads = NULL;
+}
+
+/* A file is being loaded into SPACE from now on; or for NULL into one that goes whole if the
+ * file fails.  False: there is no memory. */
+static bool library_own_begin(CettaLibraryContext *ctx, struct CettaOwnChanges *own,
+                              Space *space) {
+    *own = (struct CettaOwnChanges){.space = space};
+    if (space) {
+        own->home = cetta_library_program_space(ctx, space);
+        own->level = eval_transaction_level ? eval_transaction_level() : NULL;
+        own->list = eval_waiting_rules ? eval_waiting_rules(space) : NULL;
+        CETTA_LOOK_COVER(reads_nothing);
+        CETTA_SCOPED_SPACE_WRITE(begins, space);
+        if (space_occurrences_in_kind_order(space) &&
+            !(own->before = space_heap_clone_shallow(space)))
+            return false;
+        const struct CettaOwnChanges *copy = library_own_copy(space);
+        own->first = copy && copy->said ? space_length64(copy->said) : 0u;
+        own->next = space->loads;
+        space->loads = own;
+        /* A rule that leaves and comes back is the same. */
+        space_waiting_hold(own->list, true);
+    }
+    own->outer = cetta_library_loading_begin(space ? own : NULL);
+    return true;
+}
+
+/* It is loaded and KEEPS what it has done, or that is taken back: *ERROR says why, and what
+ * could not be. */
+static void library_own_end(CettaLibraryContext *ctx, struct CettaOwnChanges *own, bool keeps,
+                            Arena *arena, Atom **error) {
+    Space *space = own->space;
+    cetta_library_loading_end(own->outer);
+    if (!space)
+        return;
+    CETTA_SPACE_CHANGES_NO_FILES(back_as_it_was);
+    CETTA_LOOK_COVER(asked);
+    bool ok = true;
+    {
+        CETTA_SCOPED_SPACE_WRITE(ends, space);
+        struct CettaOwnChanges **at = &space->loads;
+        while (*at != own)
+            at = &(*at)->next;
+        *at = own->next;
+        /* Its words there are now those of one who cannot fail, or none. */
+        struct CettaOwnChanges *copy = library_own_copy(space);
+        for (CettaIndex i = own->first, len = copy && copy->said ? space_length64(copy->said) : 0u;
+             i < len; i++)
+            if (copy->words[i].by == own) {
+                copy->words[i].by = NULL;
+                copy->words[i].delta = keeps ? copy->words[i].delta : 0;
+            }
+        if (!keeps) {
+            library_own_text(ctx, own);
+            ok = library_own_rows_undo(&own->of[LIBRARY_OWN_ROWS], space, own->before);
+            if (ok && own->before && ctx->petta_program)
+                ok = petta_program_synchronize_space(ctx->petta_program, space);
+        }
+        if (keeps && space->loads) {
+            if (space_holds_once(space))
+                library_own_settles(space, &own->of[LIBRARY_OWN_ROWS], LIBRARY_OWN_ROWS);
+            library_own_settles(space, &own->of[LIBRARY_OWN_LINKS], LIBRARY_OWN_LINKS);
+        }
+    }
+    if (!keeps) {
+        Space *list = eval_waiting_rules ? eval_waiting_rules(space) : NULL;
+        ok = (!list || library_own_rows_undo(&own->of[LIBRARY_OWN_RULES], list, NULL)) && ok;
+        for (Space *link; (link = library_own_link(&own->of[LIBRARY_OWN_LINKS], space));)
+            space_remove_dependency(space, link);
+    }
+    space_waiting_hold(own->list, false);
+    for (int kind = 0; kind < LIBRARY_OWN_KINDS; kind++) {
+        library_own_count_end(own->of[kind].came);
+        library_own_count_end(own->of[kind].left);
+        library_own_count_end(own->of[kind].old);
+    }
+    library_own_count_end(own->before);
+    if (!ok)
+        *error = atom_expr(arena, (Atom *[]){
+            atom_symbol(arena, "ImportUndoIncomplete"), *error,
+            library_not_undone(arena, "lost", space), library_not_undone(arena, "left", space)}, 4);
+}
+
+/* Row AT of DOCUMENT comes to SPACE.  The file need not hear of it, since its text says it;
+ * but where an atom is held once it can be there already. */
+static void cetta_library_document_row(CettaLibraryDocumentRoots *document, Space *space,
+                                       int at) {
+    if (!document->files || space_holds_once(space)) {
+        space_add_atom_id(space, document->ids[at]);
+        return;
+    }
+    CETTA_SPACE_CHANGES_NO_FILES(the_text_says_it);
+    space_add_atom_id(space, document->ids[at]);
+    document->read = at + 1;
+}
+
 /* ATOM_IDS were read into UNIVERSE, the store of WORK_SPACE then. */
 static bool cetta_library_petta_execute_document_ids(
     CettaLibraryContext *ctx, Space *work_space, TermUniverse *universe,
@@ -11099,18 +11651,22 @@ static bool cetta_library_petta_execute_document_ids(
     CettaDocumentExecution *execution,
     CettaPettaDocumentFailure *failure_out,
     Atom **detail_out) {
-    CettaLibraryDocumentRoots roots = {.universe = universe, .ids = atom_ids,
-                                       .count = atom_ids ? atom_count : 0};
+    /* The first text that is run for a file is its own; a form can run others. */
+    struct CettaOwnChanges *file = cetta_library_loading();
+    CettaLibraryDocumentRoots other, *roots = file && !file->text.ids ? &file->text : &other;
+    *roots = (CettaLibraryDocumentRoots){.universe = universe, .ids = atom_ids,
+                                         .count = atom_ids ? atom_count : 0,
+                                         .files = roots != &other};
     if (universe)
         (void)term_universe_add_root_provider(
-            universe, cetta_library_document_roots, &roots);
+            universe, cetta_library_document_roots, roots);
     bool ok = cetta_library_petta_execute_listed_document_ids(
-        ctx, work_space, eval_arena, persistent_arena, registry, &roots, atom_ids,
+        ctx, work_space, eval_arena, persistent_arena, registry, roots, atom_ids,
         atom_count, runnable_results, last_results, observer,
         observer_context, execution, failure_out, detail_out);
     if (universe)
         term_universe_remove_root_provider(
-            roots.universe, cetta_library_document_roots, &roots);
+            roots->universe, cetta_library_document_roots, roots);
     return ok;
 }
 
@@ -11432,7 +11988,7 @@ static bool cetta_library_petta_execute_listed_document_ids(
             bool kept = block && petta_program_form_id_may_affect_metadata(
                 universe, block_atom_id);
             if (block && !kept && !space_theory_any_head_authority_seals_active()) {
-                space_add_atom_id(work_space, block_atom_id);
+                cetta_library_document_row(document, work_space, block_index);
                 continue;
             }
             Atom *source = NULL;
@@ -11477,7 +12033,7 @@ static bool cetta_library_petta_execute_listed_document_ids(
             if (definition_error) {
                 /* PeTTa stores the equation atom before its compiler's
                  * assertz rejects the protected executable predicate. */
-                space_add_atom_id(work_space, block_atom_id);
+                cetta_library_document_row(document, work_space, block_index);
                 petta_program_declaration_block_free(block);
                 if (failure_out)
                     *failure_out = CETTA_PETTA_DOCUMENT_EVAL_FAILED;
@@ -11485,7 +12041,7 @@ static bool cetta_library_petta_execute_listed_document_ids(
                     *detail_out = definition_error;
                 return false;
             }
-            space_add_atom_id(work_space, block_atom_id);
+            cetta_library_document_row(document, work_space, block_index);
             if (block && !cetta_library_petta_publish(
                     ctx, work_space, registry, NULL, source,
                     code[block_index - index] == block_atom_id
@@ -12307,7 +12863,8 @@ static bool load_he_document(CettaLibraryContext *ctx, const char *path,
                               Space *space, Arena *eval_arena,
                               Arena *persistent_arena, Registry *registry,
                               const CettaModuleSource *source,
-                              ResultSet *last_results, Atom **error_out) {
+                              ResultSet *last_results, AtomId **ids_out, bool *keeps,
+                              Atom **error_out) {
     char diagnostic[512] = {0};
     AtomId *ids = NULL;
     int count = 0;
@@ -12325,7 +12882,7 @@ static bool load_he_document(CettaLibraryContext *ctx, const char *path,
     bool ok = cetta_library_petta_execute_document_ids(
         ctx, space, universe, eval_arena, persistent_arena, registry,
         ids, count, NULL, last_results, NULL, NULL, NULL, &failure, &detail);
-    free(ids);
+    *ids_out = ids;
     if (!ok) {
         *error_out = detail ? detail : module_reason(
             ctx, eval_arena,
@@ -12337,8 +12894,7 @@ static bool load_he_document(CettaLibraryContext *ctx, const char *path,
         *error_out = module_reason(ctx, eval_arena, "ModuleParseFailed", path);
         ok = false;
         /* Upstream's include has added the statements before the fault. */
-        if (last_results)
-            library_loads(ctx)->include_fault_keeps_prefix = true;
+        *keeps = last_results != NULL;
     }
     return ok;
 }
@@ -12355,6 +12911,8 @@ static void imported_file_ends(CettaLibraryContext *ctx, uint64_t number, bool l
     }
 }
 
+/* WORK_SPACE is LOGICAL_SPACE or a transaction's copy of it.  The file is loaded there in
+ * place, a row at a time, as the reference's consult does in a thread. */
 static bool load_module_file(CettaLibraryContext *ctx, const char *path,
                              Space *logical_space, Space *work_space,
                              Arena *eval_arena,
@@ -12411,6 +12969,14 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
         return false;
     }
     ctx->imported_files[slot].depth = loads->import_dir_len;
+    CettaLoadedModule *loaded = loaded_module_lookup(ctx, path);
+    struct CettaOwnChanges own;
+    if (!library_own_begin(ctx, &own, loaded && loaded->space == work_space ? NULL : work_space)) {
+        if (!source_scoped) cetta_library_pop_dir(ctx);
+        imported_file_ends(ctx, number, false);
+        *error_out = atom_symbol(eval_arena, "module transaction allocation failed");
+        return false;
+    }
 
     Atom *prev_self = NULL;
     const Space *loads_for = loads->loads_for;
@@ -12433,12 +12999,11 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
         .kind = CETTA_MODULE_FORMAT_METTA,
         .foreign_backend = CETTA_FOREIGN_BACKEND_NONE,
     };
-    CettaLoadedModule *loaded = loaded_module_lookup(ctx, path);
     if (loaded) {
         format = loaded->format;
     }
 
-    bool ok = true;
+    bool ok = true, keeps = false, paused = false;
     if (format.kind == CETTA_MODULE_FORMAT_FOREIGN) {
         ok = cetta_foreign_load_module(ctx->foreign_runtime, path, work_space,
                                        persistent_arena, error_out);
@@ -12457,10 +13022,10 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
                 loaded->provider_kind != CETTA_MODULE_PROVIDER_STDLIB_FILE)) {
         ok = load_he_document(ctx, path, work_space, eval_arena,
                               persistent_arena, registry, source,
-                              last_results, error_out);
+                              last_results, &atom_ids, &keeps, error_out);
     } else {
         /* The forms of a file of PeTTa's run while others have the world (library_lets_go). */
-        bool paused = ctx->session.language_id == CETTA_LANGUAGE_PETTA && cetta_world_pause();
+        paused = ctx->session.language_id == CETTA_LANGUAGE_PETTA && cetta_world_pause();
         TermUniverse *universe = work_space ? work_space->native.universe : NULL;
         int n = ctx->session.language_id == CETTA_LANGUAGE_PRIME
             ? source
@@ -12507,9 +13072,10 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
                 }
             }
         }
-        if (paused)
-            cetta_shared_transition_resume(1u);
     }
+    if (paused)
+        cetta_shared_transition_resume(1u);
+    library_own_end(ctx, &own, ok || keeps, eval_arena, error_out);
 
     loads->loads_for = loads_for;
     if (registry) {
@@ -12525,118 +13091,6 @@ static bool load_module_file(CettaLibraryContext *ctx, const char *path,
 
     imported_file_ends(ctx, number, ok);
     return ok;
-}
-
-static void library_free_space(CettaLibraryContext *ctx, Space *space) {
-    if (!space)
-        return;
-    if (ctx->petta_program)
-        petta_program_forget_space(ctx->petta_program, space);
-    space_free(space);
-    free(space);
-}
-
-/* The rules that wait at the space that a file is loaded into.  What the file does to them
- * is done where they wait, and after a fault they are again those that have been there. */
-typedef struct {
-    Space *list, *before;       /* NULL: none has waited there yet */
-} LibraryRules;
-
-static bool library_rules_hold(LibraryRules *rules, Space *target) {
-    rules->list = eval_waiting_rules ? eval_waiting_rules(target) : NULL;
-    rules->before = rules->list ? space_heap_clone_shallow(rules->list) : NULL;
-    space_waiting_hold(rules->list, true);
-    return !rules->list || rules->before;
-}
-
-/* The file is loaded.  KEEPS: what it has done stays.  False: there is no memory. */
-static bool library_rules_release(CettaLibraryContext *ctx, LibraryRules *rules,
-                                  Space *target, bool keeps) {
-    bool ok = true;
-    if (!keeps) {
-        Space *now = eval_waiting_rules ? eval_waiting_rules(target) : NULL;
-        Space *none = now && !rules->list
-            ? space_new_data_view(now->native.universe, NULL, 0u) : NULL;
-        Space *before = rules->list ? rules->before : none;
-        ok = !now || (before && space_replace_contents(now, before));
-        library_free_space(ctx, none);
-    }
-    space_waiting_hold(rules->list, false);
-    library_free_space(ctx, rules->before);
-    return ok;
-}
-
-/* STRAIGHT: nobody else knows TARGET, a step's copy or a space that the import has made.
- * The file is loaded into it then, and otherwise by way of a second space, which takes its
- * place. */
-static bool load_module_file_transactional(CettaLibraryContext *ctx, const char *path,
-                                           Space *logical, Space *target, bool straight,
-                                           Arena *eval_arena,
-                                           Arena *persistent_arena, Registry *registry,
-                                           int fuel, const CettaModuleSource *source,
-                                           ResultSet *last_results,
-                                           Atom **error_out) {
-    const uint64_t before = ctx->notes;
-    CettaLibraryLoads *loads = library_loads(ctx);
-    /* A branch reads the file straight into the program all branches share,
-     * a row at a time, as the reference's consult does in a thread: a
-     * private copy put in its place at the end would undo what the others
-     * wrote meanwhile.  The rows read before a fault stay, and so do the files
-     * loaded by then. */
-    if (cetta_shared_transition_scope_active() && !straight) {
-        loads->include_fault_keeps_prefix = false;
-        bool loaded = load_module_file(ctx, path, logical, target, eval_arena,
-                                       persistent_arena, registry, fuel, source,
-                                       last_results, error_out);
-        loads->include_fault_keeps_prefix = false;
-        return loaded;
-    }
-    /* Where the file is loaded straight, WORK_SPACE is what there is again after a fault. */
-    Space *work_space = space_heap_clone_shallow(target);
-    LibraryRules rules;
-    if (!library_rules_hold(&rules, target) || !work_space ||
-        (!straight && !cetta_library_push_import_alias(ctx, work_space, target))) {
-        library_rules_release(ctx, &rules, target, true);
-        library_free_space(ctx, work_space);
-        *error_out = atom_symbol(eval_arena, "module transaction allocation failed");
-        return false;
-    }
-    if (ctx->petta_program &&
-        !petta_program_clone_space(ctx->petta_program, target, work_space)) {
-        if (!straight)
-            cetta_library_pop_import_alias(ctx);
-        library_rules_release(ctx, &rules, target, true);
-        library_free_space(ctx, work_space);
-        *error_out = atom_symbol(eval_arena, "PeTTaProgramCloneFailed");
-        return false;
-    }
-
-    loads->include_fault_keeps_prefix = false;
-    bool ok = load_module_file(ctx, path, straight ? logical : target,
-                               straight ? target : work_space, eval_arena,
-                               persistent_arena, registry, fuel, source, last_results, error_out);
-    if (!straight)
-        cetta_library_pop_import_alias(ctx);
-    bool keeps = ok || loads->include_fault_keeps_prefix;
-    loads->include_fault_keeps_prefix = false;
-
-    bool settled = true;
-    if (keeps != straight) {
-        SpaceReplacement publication = {.destination = target, .source = work_space};
-        settled = space_prepare_replacements(&publication, 1, NULL, NULL) &&
-            (!ctx->petta_program ||
-             petta_program_replace_space(ctx->petta_program, target, work_space));
-        if (settled)
-            space_commit_replacement(&publication);
-        space_discard_replacement(&publication);
-    }
-    if (!keeps || !settled)
-        rollback_imported_files(ctx, before);
-    settled = library_rules_release(ctx, &rules, target, keeps && settled) && settled;
-    library_free_space(ctx, work_space);
-    if (!settled)
-        *error_out = atom_symbol(eval_arena, "PeTTaProgramCommitFailed");
-    return ok && settled;
 }
 
 static bool transform_native_head(SymbolId head) {
@@ -12912,13 +13366,6 @@ static bool library_file_turn(CettaLibraryContext *ctx, const CettaImportPlan *p
         !(eval_transaction_number && eval_transaction_number(&outermost)), turn);
 }
 
-/* PLAN's file could not be loaded into a space. */
-static void library_file_failed(CettaLibraryContext *ctx, const CettaImportPlan *plan,
-                                uint64_t before) {
-    const CettaLoadedModule *entry = loaded_module_lookup(ctx, plan->canonical_path);
-    rollback_loaded_modules(ctx, entry && !entry->space ? entry : NULL, before);
-}
-
 static bool execute_import_plan_body(CettaLibraryContext *ctx, const CettaImportPlan *plan,
                                 Arena *eval_arena,
                                 Arena *persistent_arena, Registry *registry,
@@ -12944,50 +13391,19 @@ static bool execute_import_plan_body(CettaLibraryContext *ctx, const CettaImport
         }
     }
     CettaCount defined = transform ? transform_definition_count(target) : 0u;
-    if (plan->format.kind == CETTA_MODULE_FORMAT_MORK_ACT &&
-        plan->target_is_fresh &&
-        target == plan->execution_target_space &&
-        !plan->transactional) {
-        if (!load_module_act_file_fresh(
-                ctx, plan->canonical_path, plan->execution_target_space,
-                eval_arena, persistent_arena, error_out)) {
-            rollback_imported_files(ctx, before);
-            library_file_failed(ctx, plan, before);
-            return false;
-        }
-        return true;
-    }
-    /* What PeTTa's import has made stays, and is empty after a fault, unless other branches
-     * know it: then it is a space as any of theirs. */
-    bool made = plan->target_is_fresh && ctx->session.language_id == CETTA_LANGUAGE_PETTA;
-    bool known = !step && library_lets_go(ctx, plan);
-    if ((plan->transactional || made) &&
-        plan->logical_target_space == plan->execution_target_space) {
-        bool ok = load_module_file_transactional(ctx, plan->canonical_path,
-                                                 plan->logical_target_space, target,
-                                                 (made && !known) || target->stands_for,
-                                                 eval_arena, persistent_arena,
-                                                 registry, fuel,
-                                                 plan->source_image ? &plan->source_image->source : NULL,
-                                                 last_results, error_out);
-        if (!ok) {
-            library_file_failed(ctx, plan, before);
-            return false;
-        }
-        if (transform && !record_transform_import(ctx, target, defined)) {
-            *error_out = module_reason(ctx, eval_arena, "ModuleInitError", plan->canonical_path);
-            return false;
-        }
-        return true;
-    }
-    if (!load_module_file(ctx, plan->canonical_path, plan->logical_target_space, target,
-                          eval_arena, persistent_arena, registry, fuel,
-                          plan->source_image ? &plan->source_image->source : NULL,
-                          last_results, error_out)) {
-        if (plan->target_is_fresh) {
-            rollback_imported_files(ctx, before);
-        }
-        library_file_failed(ctx, plan, before);
+    /* What PeTTa's import has made stays, and is empty after a fault. */
+    bool ok = plan->format.kind == CETTA_MODULE_FORMAT_MORK_ACT && plan->target_is_fresh &&
+            target == plan->execution_target_space
+        ? load_module_act_file_fresh(ctx, plan->canonical_path, target, eval_arena,
+                                     persistent_arena, error_out)
+        : load_module_file(ctx, plan->canonical_path, plan->logical_target_space, target,
+                           eval_arena, persistent_arena, registry, fuel,
+                           plan->source_image ? &plan->source_image->source : NULL,
+                           last_results, error_out);
+    if (!ok) {
+        CettaLoadedModule *entry = loaded_module_lookup(ctx, plan->canonical_path);
+        if (entry && !entry->space && library_noted_since(ctx, entry->note, before))
+            rollback_one_loaded_module(ctx, entry);
         return false;
     }
     if (transform && !record_transform_import(ctx, target, defined)) {
@@ -14061,7 +14477,6 @@ static CettaLoadedModule *ensure_loaded_module_ex(CettaLibraryContext *ctx,
             /* A record from before stays: the file is loaded elsewhere. */
             if (!library_noted_since(ctx, entry->note, before))
                 discard_module_instance(ctx, entry);
-            rollback_imported_files(ctx, before);
             rollback_loaded_modules(ctx, entry, before);
         }
         return NULL;
@@ -16174,6 +16589,10 @@ static bool library_import_as_shared_module(
                   eval_arena, destination, clash, (int64_t)clash_arity);
         return false;
     }
+    struct CettaOwnChanges *mine = cetta_library_loading();
+    if (mine && cetta_library_program_space(ctx, space) != mine->home)
+        mine = NULL;
+    library_links_wanted(mine ? mine->space : space, mine, view);
     if (!library_link_he_module(ctx, space, view, eval_arena, error_out))
         return false;
     space->links_import_as_views = true;
@@ -16184,6 +16603,8 @@ static bool library_copy_loaded_module_own_atoms(
         CettaLibraryContext *ctx, CettaLoadedModule *entry, Space *logical_space,
         Space *target, const char *canonical_path,
         Arena *eval_arena, Atom **error_out) {
+    /* The module is loaded whole. */
+    CETTA_SPACE_CHANGES_NO_FILES(of_the_module);
     __attribute__((cleanup(cetta_guard_section_close)))
     CettaGuardSection copying;
     space_guard_section_open2(&copying, target, CETTA_GUARD_WRITE, entry->space,
@@ -16207,8 +16628,8 @@ static bool library_copy_loaded_module_own_atoms(
     for (CettaCount i = 0u; i < own_count; i++) {
         AtomId id = space_get_atom_id_at64(entry->space, start + i);
         /* Each atom is copied as a write adds it: one a seal on the target
-         * refuses ends the import with the write's refusal, the atoms before
-         * it kept, as an import that runs the document keeps them. */
+         * refuses ends the import with the write's refusal, and the atoms
+         * before it stay. */
         if (__builtin_expect(sealed, 0)) {
             Atom *atom = space_get_at64(entry->space, start + i);
             const char *reason = NULL;
@@ -16270,8 +16691,10 @@ static bool library_copy_loaded_module_own_atoms(
     free(copied);
     cetta_guard_section_close(&copying);
     Space *dep;
-    for (uint32_t d = 0u; ok && (dep = library_space_link(entry->space, d)); d++)
+    for (uint32_t d = 0u; ok && (dep = library_space_link(entry->space, d)); d++) {
+        library_links_wanted(target, NULL, dep);
         ok = library_link_he_module(ctx, target, dep, eval_arena, error_out);
+    }
     if (ok && !note_canonical_document(ctx, logical_space, canonical_path)) {
         *error_out = atom_symbol(eval_arena, "module file inventory allocation failed");
         return false;
@@ -17283,7 +17706,7 @@ bool cetta_library_call_native(CettaLibraryContext *ctx, Space *space,
     } else {
         CettaOutsideCall outside;
         /* A step that is not decided yet reads through a look. */
-        bool kept = (cetta_look || space_changes_told) &&
+        bool kept = (cetta_look || (space_changes_told & ~SPACE_CHANGES_TOLD_TO_FILE)) &&
             (library_native_head(head) || library_native_changes(head));
         if (!kept || cetta_eval_outside_call_begin(&outside, a, head, args, nargs, NULL, out)) {
             bool known = library_call_in_turn(ctx, space, a, head, args, nargs, out);

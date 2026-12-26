@@ -585,6 +585,10 @@ typedef struct Space {
     struct WaitingList *rules;
     /* Its atoms that some rule remembers, their copies counted (rule_memory.h). */
     struct SpaceCopies *copies;
+    /* What each file that is being loaded into it has changed there itself (library.c). */
+    struct CettaOwnChanges *loads;
+    /* It is a waiting list, or a transaction's copy of one. */
+    bool waits;
 } Space;
 
 /* NativeFlatWorldV1. Source headers, their TermUniverse generation and the
@@ -917,6 +921,8 @@ static inline void space_settle_marks(Space *s) {
    there.  False on allocation failure or for a space importing itself.  A
    change of the list advances the importer's revisions. */
 bool space_add_dependency(Space *importer, Space *dependency);
+/* IMPORTER links DEPENDENCY no longer. */
+void space_remove_dependency(Space *importer, Space *dependency);
 /* The space `s` is an overlay of, NULL for none: asked with or without the
  * guard of `s`. */
 static inline const Space *space_base(const Space *s) {
@@ -1509,6 +1515,10 @@ static inline bool space_plan_is_bag(const Space *s) {
 static inline bool space_is_map(const Space *s) {
     return space_plan(s)->keyed;
 }
+/* Whether an atom and its variants are held once: by a set or a map. */
+static inline bool space_holds_once(const Space *s) {
+    return space_is_set(s) || space_is_map(s);
+}
 /* A map space's policy for an atom whose key another atom holds, declared
  * when it is made. */
 void space_set_map_policy(Space *s, SpaceMapPolicy policy);
@@ -1550,6 +1560,8 @@ bool space_admits_firing(Space *s, Atom *const *taken, size_t taken_count,
 /* The atom of map space S holding KEY, an id of its universe, or
  * CETTA_ATOM_ID_NONE; space_map_lookup reads it by an atom, NULL for none. */
 AtomId space_map_atom_of_key(Space *s, AtomId key);
+/* The one that holds the key of ATOM. */
+AtomId space_map_atom_like(Space *s, AtomId atom);
 /* The atom of map space S holding KEY and its logical position. */
 bool space_map_find(Space *s, AtomId key, AtomId *atom_out, CettaIndex *pos_out);
 /* Candidate logical positions in map order, including unifiable open
@@ -2329,7 +2341,9 @@ void space_entry_end(SpaceEntry *entry);
 Atom *space_entry_point(Arena *arena, const SpaceEntry *entry);
 bool space_entry_from_point(const Atom *point, SpaceEntry *entry);
 /* How many questions of the thread are to hear, through eval_note_space_change, of
- * each atom that the thread itself brings to a space or takes from it. */
+ * each atom that the thread itself brings to a space or takes from it; and whether
+ * a file that it loads is to hear what changes where it is loaded (library.c). */
+#define SPACE_CHANGES_TOLD_TO_FILE (UINT32_C(1) << 31u)
 extern _Thread_local uint32_t space_changes_told;
 /* What they hear. */
 typedef struct SpaceChange {
@@ -2339,6 +2353,19 @@ typedef struct SpaceChange {
     uint64_t kept;      /* where the journal could not note which atom it was: from
                          * which serial on it had known all until then; else 0 */
 } SpaceChange;
+/* The files hear a change of S, and that somebody wants ID, or ATOM, in S, which has an atom
+ * once and perhaps this one already. */
+void cetta_library_note_change(Space *s, const SpaceChange *change) __attribute__((weak));
+void cetta_library_note_wanted(Space *s, AtomId id, Atom *atom) __attribute__((weak));
+void cetta_library_note_leaving(Space *s) __attribute__((weak));
+static inline void space_note_leaving(Space *s) {
+    if (__builtin_expect(s && s->loads != NULL, 0))
+        cetta_library_note_leaving(s);
+}
+static inline void space_note_wanted(Space *s, AtomId id, Atom *atom) {
+    if (__builtin_expect(s && s->loads != NULL, 0) && space_holds_once(s))
+        cetta_library_note_wanted(s, id, atom);
+}
 static inline void cetta_space_changes_told_again(const uint32_t *told) {
     space_changes_told = *told;
 }
@@ -2348,6 +2375,12 @@ static inline void cetta_space_changes_told_again(const uint32_t *told) {
     __attribute__((cleanup(cetta_space_changes_told_again))) const uint32_t name = \
         space_changes_told; \
     space_changes_told = 0u
+/* To the end of the block no file hears it: it is not the file that does it, or what it
+ * does changes no row of the space. */
+#define CETTA_SPACE_CHANGES_NO_FILES(name) \
+    __attribute__((cleanup(cetta_space_changes_told_again))) const uint32_t name = \
+        space_changes_told; \
+    space_changes_told &= ~SPACE_CHANGES_TOLD_TO_FILE
 /* Whether the space was written since the reader began. */
 bool space_entry_written(const SpaceEntry *entry);
 /* The same of a point not held, for a read of S, the space its pattern

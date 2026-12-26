@@ -1697,6 +1697,8 @@ static bool petta_program_space_pending(
         const PettaProgramSpace *entry, SymbolId head);
 static bool petta_program_space_declare_pending(
         PettaProgramSpace *entry, SymbolId head);
+static void petta_program_space_settle_pending(
+        PettaProgramSpace *entry, SymbolId head);
 
 bool petta_program_predeclare_equation(
     PettaProgram *program, Space *space, Atom *atom) {
@@ -1728,6 +1730,17 @@ bool petta_program_predeclare_equation(
     return entry && petta_program_space_declare_pending(entry, head) &&
            petta_callability_insert_named(
                &program->predeclared_callability, head);
+}
+
+void petta_program_undeclare_equation(PettaProgram *program, Space *space, Atom *atom) {
+    CETTA_SCOPED_SPACE_DEFINITIONS(program_space, space);
+    PETTA_PROGRAM_SECTION(program);
+    SymbolId head = SYMBOL_ID_NONE;
+    if (!atom || !petta_program_equation_view(program, atom, NULL, NULL, &head))
+        return;
+    program->predeclared_generation++;
+    space_global_mutation_epoch_advance();
+    petta_program_space_settle_pending(petta_program_find_space(program, space), head);
 }
 
 bool petta_program_source_arity(PettaProgram *program, Space *space, SymbolId head,

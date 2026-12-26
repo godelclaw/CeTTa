@@ -31,6 +31,8 @@ FILES = {
 !(let $sign (until CHANGED 200) (add-atom &self (the-file $sign)))
 (row 2)""",
     "five": "(row 5)",
+    "brings": "(x 1)",
+    "brings_and_stops": "(x 1)\n!(/ 1 0)",
     # The first half waits a while for somebody who sees it.
     "halves": """!(import! &self signs)
 (half 1)
@@ -61,6 +63,35 @@ FILES = {
 !(import-as! &self priced k)
 !(gives READ)
 !(until CHANGED 4000)
+!(/ 1 0)""",
+    # The same in a file that is loaded whole while that one waits, and in one that fails, too.
+    **{f"names_too_and_{ends}": f"""!(import! &self signs)
+!(until READ 4000)
+!(import-as! &self priced k)
+!(gives CHANGED)
+!(until NOTES 4000)
+!({does})""" for ends, does in (("stands", "gives READ"), ("fails", "/ 1 0"))},
+    # One of its branches goes on when another has raised an error.
+    "branches_and_fails": """!(import! &self signs)
+(row 1)
+!(hyperpose ((progn (io:sleep 100) (add-atom &self (row 2)) (io:sleep 300) (add-atom &self (row 3)) done)
+             (progn (io:sleep 200) (/ 1 0))))
+(row 4)""",
+    # Everything can take it: it has one function, for a map holds one row that begins with `=`.
+    "brings_and_fails": """(= (until $sign $left)
+   (if (== $left 0) never
+       (if (__cetta_lib_fs_exists $sign) seen (let $_ (__cetta_lib_io_wait_ready 5) (until $sign (- $left 1))))))
+(x 1)
+(y 2)
+!(__cetta_lib_fs_append_text READ "x")
+!(until CHANGED 4000)
+!(/ 1 0)""",
+    # Its space goes to the module's store when it is linked there.
+    "links_and_fails": """(row 1)
+!(add-atom &self (row 2))
+!(import-as! &self priced k)
+!(add-atom &self (row 3))
+!(remove-atom &self (row 0))
 !(/ 1 0)""",
     # Only the first who loads it waits.
     "first_waits": """!(import! &self signs)
@@ -144,6 +175,13 @@ def waits(loads, does="(transaction (add-atom &marks (mark 1)))", space="&self")
 GONE_ON = (r"^\(loaded did\)\n\(seen\)$", [])
 
 
+def wanted(made, does, there="(collapse (get-atoms &there))"):
+    """One branch DOES something to a space, which is MADE so, when a file that is to fail has brought it."""
+    return HEAD + f"""!(bind! &there {made})
+{beside(FAILS.format("(import! &there brings_and_fails)"), f"(let* (($_ (until READ 4000)) ($_ (collapse {does})) ($_ (gives CHANGED))) did)")}
+!{there}"""
+
+
 def appears(loads, seen="(match &self (half $x) $x)", look="(halves-there)", way="transaction", whole="(1 2)"):
     """One branch LOADS the halves, while the other LOOKs all the time at what is there."""
     return HEAD + f"""(= (halves-there) (msort (collapse {seen})))
@@ -158,7 +196,7 @@ def appears(loads, seen="(match &self (half $x) $x)", look="(halves-there)", way
 
 
 SPACE = "!(add-atom &there (row 0))\n"
-FAILS = "(case (catch {}) (((Error $_ $_) failed) ($_ loaded)))"
+FAILS = "(case (catch {}) (((Error $_ (ImportUndoIncomplete $_ $_ $_)) half-undone) ((Error $_ $_) failed) ($_ loaded)))"
 ROWS = "!(msort (collapse (match &self (row $x) $x)))"
 # What each prints, how often a file has said that it was loaded, and how many branches have
 # to run at once where that is more than two.
@@ -283,7 +321,7 @@ CASES = {
     "who has waited for a file that fails loads it himself": (HEAD + f"""
 (= (loads) {FAILS.format("(import! &self fails_once)")})
 !(msort (collapse (hyperpose ((loads) (loads)))))
-{ROWS}""", r"^\(failed loaded\)\n\(1 1 2\)$", ["x"]),
+{ROWS}""", r"^\(failed loaded\)\n\(1 2\)$", ["x"]),
     # Neither waits for the other: each finds the other's file as far as it is.
     "two files import each other, and each is loaded by another branch": (HEAD + f"""
 {beside("(import! &self ring_a)", "(import! &self ring_b)")}
@@ -374,13 +412,74 @@ CASES = {
         "(let* (($_ (until READ 4000)) ($_ (collapse (bind! &made (new-space)))) ($_ (gives CHANGED))) bound)")}
 !(collapse (match &made (row $x) $x))""", r"^\(true bound\)\n\(\)$", ["x"]),
 
-    # What a file has loaded whole before it fails is loaded: others can have found it.
+    # What a file has loaded whole before it fails is loaded.
     "a file fails when it has loaded another": (HEAD + f"""
 {beside(FAILS.format("(import! &self fails_after_five)"), "()")}
 !(import! &self five)
 {ROWS}
 !(let $all (module-inventory!) (msort (collapse (match $all (loaded-module $name $_ relative-file) $name))))""",
-        r'^\(failed \(\)\)\ntrue\n\(5 6\)\n\("five" "signs"\)$', []),
+        r'^\(failed \(\)\)\ntrue\n\(5\)\n\("five" "signs"\)$', []),
+    # What it has written itself goes, and with that what the branches of its forms have written.
+    "a file fails in one of its branches while another writes there": (HEAD + f"""
+{beside(FAILS.format("(import! &self branches_and_fails)"), "(progn (io:sleep 100) (add-atom &self (row 9)) wrote)")}
+!(io:sleep 300)
+{ROWS}""", r"^\(failed wrote\)\n(\(\)\n)?\(9\)$", [], 4),
+    "a file fails in one of its branches, which run at once": (HEAD + f"""
+!{FAILS.format("(import! &self branches_and_fails)")}
+{ROWS}""", r"^failed\n\(\)$", []),
+    "a file fails in a space that a branch has made": (HEAD + f"""
+(= (own $first)
+   (let $space (new-space)
+      (let* (($_ (add-atom $space (row 0))) ($how {FAILS.format("(import! $space links_and_fails)")}))
+         ($how (collapse (get-atoms $space))))))
+{beside("(own 1)", "(own 2)")}""", r"^\(\(failed \(\(row 0\)\)\) \(failed \(\(row 0\)\)\)\)$", []),
+    "a file fails, and a step has called a function by its prefix": (HEAD + f"""
+{beside(FAILS.format("(import! &self names_and_fails)"),
+        "(progn (until READ 4000) (transaction (let $n (k:price 2) (progn (gives CHANGED) (io:sleep 300) (add-atom &self (got $n))))) stepped)")}
+!(collapse (match &self (got $n) $n))""", r"^\(failed stepped\)\n\(\(k:price 2\)\)$", [], 2),
+    # In a transaction a step means what it means by itself.
+    **{f"while a file is loaded that fails, one {what} {how}": (wanted(made, way.format(does)), rf"^\(failed did\)\n\({left}\)$", [])
+       for what, made, does, left in (
+           ("adds the same row to a set", "(new-space set)", "(add-atom &there (x 1))", r"\(x 1\)"),
+           ("adds the same row to a set if it is new", "(new-space set)", "(add-atom-nodup &there (x 1))", r"\(x 1\)"),
+           ("adds the same row to a map", "(new-space map replace)", "(add-atom &there (x 1))", r"\(x 1\)"),
+           ("gives a key of a map another value", "(new-space map replace)", "(add-atom &there (x 3))", r"\(x 3\)"),
+           ("adds the same row to a bag", "(new-space)", "(add-atom &there (x 1))", r"\(x 1\)"),
+           ("adds the same row to a bag if it is new, which it is not", "(new-space)", "(add-atom-nodup &there (x 1))", ""),
+           ("adds the same row to a queue", "(new-space queue)", "(add-atom &there (x 1))", r"\(x 1\)"),
+           ("takes a row of a set and puts it back", "(new-space set)",
+            "(progn (remove-atom &there (x 1)) (add-atom &there (x 1)))", r"\(x 1\)"),
+           ("puts a row in a set and takes it again", "(new-space set)",
+            "(progn (add-atom &there (x 1)) (remove-atom &there (x 1)))", ""),
+           ("loads a file with the same row", "(new-space set)", "(import! &there brings)", r"\(x 1\)"),
+           ("derives the same row for a set", "(new-space set)", "(saturate &there ((rule same (read (y 2)) (make (x 1)))) 4)", r"\(x 1\)"),
+           ("loads a file with the same row that fails, too", "(new-space set)", "(catch (import! &there brings_and_stops))", ""))
+       for how, way in (("by itself", "{}"), ("in a transaction", "(transaction {})"),
+                        ("in one inside another", "(transaction (transaction {}))"))},
+    # What is undone has not been said.
+    **{f"while a file is loaded that fails, one adds the same row to a set in a transaction that {what}": (
+        wanted("(new-space set)", does), rf"^\(failed did\)\n\({left}\)$", []) for what, does, left in (
+        ("fails", "(catch (transaction (progn (add-atom &there (x 1)) (/ 1 0))))", ""),
+        ("has no answer", "(transaction (progn (add-atom &there (x 1)) (empty)))", ""),
+        ("fails inside another", "(transaction (progn (catch (transaction (progn (add-atom &there (x 1)) (/ 1 0)))) (add-atom &there (y 2))))",
+         r"\(y 2\)"))},
+    # The first try has seen no mark, and wanted (x 1); then somebody has made one.
+    "while a file is loaded that fails, a transaction begins again and wants another row": (HEAD + f"""!(bind! &there (new-space set))
+(= (marks) (length (collapse (match &marks (mark $x) $x))))
+(= (wants) (transaction (let $n (marks) (progn (let $row (if (== $n 0) (x 1) (y 2)) (add-atom &there $row)) (gives NOTES) (until MARKED 4000) (tried $n)))))
+{beside(FAILS.format("(import! &there brings_and_fails)"), "(let* (($_ (until READ 4000)) ($how (wants)) ($_ (gives CHANGED))) $how)",
+        "(let* (($_ (until NOTES 4000)) ($_ (add-atom &marks (mark 1))) ($_ (gives MARKED))) marked)")}
+!(collapse (get-atoms &there))""", r"^\(failed \(tried 1\) marked\)\n\(\(y 2\)\)$", ["x"], 4),
+    # A prefix has every owner that has given it.
+    **{f"a file fails when it has given a prefix, and {what}": (HEAD + f"""
+{beside("(let $how " + FAILS.format("(import! &self names_and_fails)") + " (let $_ (gives NOTES) $how))", other)}
+!(let $price (k:price 2) (known $price))""", rf"^\(failed {said}\)\n\(known {price}\)$", ["x"]) for what, other, said, price in (
+        ("nobody else has", "(let* (($_ (until READ 4000)) ($_ (gives CHANGED))) nothing)", "nothing", r"\(k:price 2\)"),
+        ("another branch has, too", "(let* (($_ (until READ 4000)) ($_ (import-as! &self priced k)) ($_ (gives CHANGED))) named)", "named", "20"),
+        ("another branch has in a transaction", "(let* (($_ (until READ 4000)) ($_ (transaction (import-as! &self priced k))) ($_ (gives CHANGED))) named)", "named", "20"),
+        ("a file that is loaded has, too", FAILS.format("(import! &self names_too_and_stands)"), "loaded", "20"),
+        ("a file that is loaded in a transaction has", FAILS.format("(transaction (import! &self names_too_and_stands))"), "loaded", "20"),
+        ("a file that fails has, too", FAILS.format("(import! &self names_too_and_fails)"), "failed", r"\(k:price 2\)"))},
     "a file fails, and another loads it into another space": (HEAD + f"""!(add-atom &self (here))
 {beside(FAILS.format("(import! &self fails_here)").replace("failed)", "(let $_ (gives CHANGED) failed))"),
         "(progn (io:sleep 100) (import! &there fails_here))")}
@@ -435,11 +534,11 @@ def run(binary, workers, profile, name):
         for file, lines in {**FILES, "program": text}.items():
             if len(lines) > 100000 and file not in text:
                 continue
-            for sign in ("READ", "CHANGED", "NOTES"):
+            for sign in ("READ", "CHANGED", "NOTES", "MARKED"):
                 lines = lines.replace(sign, f'"{folder}/{sign.lower()}"')
             Path(folder, f"{file}.metta").write_text(lines + "\n")
         # In the default profile there is no inventory, no name is bound again, and all spaces are bags.
-        if not profile and re.search(r"module-inventory!|bind! &made|new-space (set|queue)", text):
+        if not profile and re.search(r"module-inventory!|bind! &made|new-space (set|map|queue)", text):
             profile = "extended"
         done = subprocess.run([binary, "--lang", "petta", *(["--profile", profile] if profile else []),
                                "--num-threads", str(workers), f"{folder}/program.metta"],
