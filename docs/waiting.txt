@@ -280,6 +280,18 @@ A PeTTa program that has to go on whatever it is sent catches errors in both pla
     (whenever (transform &desk (, (take (tenth $n $back)) (let true (catch (> $n 0))))
                          (let $answer (catch (/ $n 10)) (add-atom $back $answer))))
 
+Programs to read
+----------------
+
+Each of these is a small story, with what it prints beside it.  They are in
+examples/waiting.  The last two are for PeTTa.
+
+    heartbeat          a server that is alive says so: hearing each sign, or that there is one
+    one_ticket         two want the same ticket, and nobody pays for nothing
+    numbers            each order gets the next number, from however many clerks
+    petta/letters      a stranger's letter is kept and answered, and nothing in it is run
+    petta/backlog      thousands of letters wait, and the oldest is answered first
+
 In other languages
 ------------------
 
