@@ -6012,6 +6012,33 @@ test-exact-index-spelled-rows: $(BIN) tests/exact_index_spelled_rows.metta tests
 	fi; \
 	echo 'PASS: exact-membership index finds rows holding run-time spellings by content'
 
+# A name that text brings at run time need not be in the symbol table: with
+# managed symbols it stays text until something gives it a number.  A program
+# does not see the difference: each of these answers as it would with its
+# names written in the file, in both profiles, on one thread and on four, and
+# with transactions that copy the spaces they write.
+NEW_NAME_STEMS = new_name_in_lambda
+.PHONY: test-names-made-at-run-time
+SUITE_CORRECTNESS_GATES += test-names-made-at-run-time
+test-names-made-at-run-time: $(BIN) $(foreach stem,$(NEW_NAME_STEMS),tests/petta/$(stem).metta tests/petta/$(stem).expected)
+	@set -eu; \
+	for stem in $(NEW_NAME_STEMS); do \
+		expected=$$(cat tests/petta/$$stem.expected); \
+		for profile in "" "--profile extended"; do \
+		for threads in 1 4; do \
+		for way in "" CETTA_TRANSACTION_COPY_REFERENCE=1; do \
+			actual=$$(env $$way $(CETTA_BIN_INVOKE) --lang petta $$profile \
+				--num-threads $$threads tests/petta/$$stem.metta 2>&1) || \
+				actual="$$actual (status $$?)"; \
+			if [ "$$actual" != "$$expected" ]; then \
+				echo "FAIL: $$stem ($$profile, $$threads threads, $$way)"; \
+				diff -u tests/petta/$$stem.expected <(printf '%s\n' "$$actual"); \
+				exit 1; \
+			fi; \
+		done; done; done; \
+	done; \
+	echo 'PASS: names made at run time do as names written in the file'
+
 # An empty space is its header; its index arrays allocate with a first row.
 SPACE_EMPTY_FOOTPRINT_TEST_BIN = runtime/test_space_empty_footprint-$(BUILD_OBJ_TAG)
 $(SPACE_EMPTY_FOOTPRINT_TEST_BIN): tests/test_space_empty_footprint.c $(filter-out src/main.$(BUILD_OBJ_TAG).o src/main.$(BUILD_OBJ_TAG).runtime-stats.o,$(OBJ)) $(BUILD_CONFIG_HEADER)
