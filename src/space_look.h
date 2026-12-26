@@ -303,6 +303,9 @@ bool space_claim_pass_name(CettaGuardSection *section, const void *table, Symbol
 void space_look_tell(struct Space *s, AtomId id, int64_t delta);
 /* The definitions in S change. */
 void space_look_tell_definitions(struct Space *s);
+/* Whether space_look_tell of an atom that comes to S, or LEAVES it, would say anything
+ * to anybody. */
+bool space_look_heard(const struct Space *s, bool leaves);
 /* Whether somebody may be told of a change of S at all. */
 bool space_look_watched(const struct Space *s);
 /* Whether a rule that waits (waiting_rules.h) would be told of an atom like PATTERN

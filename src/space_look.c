@@ -571,6 +571,12 @@ static Told told_of(const Space *s, AtomId id, int64_t delta, Question *what) {
 
 static void questions_change(const Space *s, AtomId id, int64_t delta);
 
+/* Each of the listeners of space_look_tell. */
+bool space_look_heard(const Space *s, bool leaves) {
+    return cetta_look != NULL || s->rules || (leaves && space_copies_counted()) ||
+        space_look_watched(s);
+}
+
 void space_look_tell(Space *s, AtomId id, int64_t delta) {
     if (__builtin_expect(cetta_look != NULL, 0) && s)
         questions_change(s, id, delta);

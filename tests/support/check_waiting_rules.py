@@ -24,6 +24,8 @@ PROFILES = {
 ONLY = {program: ("extended", "ai")
         for program in ("he/branches", "petta/renamed", "petta/kept_in_order", "petta/tabled", "emptied",
                         "laid_together")}
+# Thousands of them: once is enough.
+ONLY["petta/many_that_wait"] = ("extended",)
 # In these what metta answers is evaluated to its end.
 ONLY["he/written_elsewhere"] = ("", "extended", "ai")
 # An uncaught error of PeTTa's ends the run with status 2.

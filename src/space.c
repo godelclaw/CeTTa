@@ -3518,11 +3518,11 @@ static void space_replaced_atoms_note(Space *s, SpaceReplacedAtoms *old) {
     free(old->ids);
 }
 
-/* Whether anybody follows the atoms that come to S and leave it. */
-static inline bool space_journal_followed(const Space *s) {
+/* Whether anybody follows the atoms that come to S, or those that LEAVE it. */
+static inline bool space_journal_followed(const Space *s, bool leave) {
     return __builtin_expect(s->journal != NULL || s->importer_count != 0u ||
                             s->copies != NULL, 0) || space_change_is_told(s) ||
-        space_look_watched(s);
+        space_look_heard(s, leave);
 }
 /* A removal reports the occurrence before letting go of its atom. */
 static inline void space_journal_note(Space *s, AtomId id, int64_t delta) {
@@ -9521,7 +9521,7 @@ static bool space_overlay_mark_base_removed(Space *s, CettaIndex idx) {
     space_pinned_occurrences_part(s);
     /* IDX is a logical position in the base, which can itself have
      * removal marks or be another overlay. Publish only after reserve. */
-    if (space_journal_followed(s))
+    if (space_journal_followed(s, true))
         space_journal_note(s, space_get_atom_id_at64(s->overlay_base, idx), -1);
     if (slot < s->overlay_removed_base_len) {
         memmove(&s->overlay_removed_base_indices[slot + 1u],
@@ -10297,7 +10297,7 @@ static void space_release_occurrences(Space *s, CettaIndex from, CettaIndex to) 
 /* The occurrences [from, to) leave the space: those not marked are journalled as
  * removed, then let go of. */
 static void space_remove_occurrences(Space *s, CettaIndex from, CettaIndex to) {
-    if (space_journal_followed(s) && s->native.atom_ids) {
+    if (space_journal_followed(s, true) && s->native.atom_ids) {
         for (CettaIndex slot = from; slot < to; slot++) {
             if (s->native.marked != 0u &&
                 space_marks_occurrence_marked(&s->native, slot))
@@ -10519,10 +10519,11 @@ static uint64_t space_dense_threshold(const Space *s) {
 }
 
 /* Whether the space may keep relations: a native multiset or set space of
- * its own occurrences only, outside a concurrent-evaluation scope. */
+ * its own occurrences only, outside a concurrent-evaluation scope, and no waiting
+ * list, which is read by position while others may read it too. */
 static inline __attribute__((always_inline)) bool space_dense_admits(const Space *s) {
     return s && space_plan_plain_bag(s) &&
-           !s->module_own_view && !space_has_overlay_base(s) &&
+           !s->module_own_view && !s->rules && !space_has_overlay_base(s) &&
            s->imported_len == 0u && !space_has_dependencies(s) &&
            (s->match_backend.kind == SPACE_ENGINE_NATIVE ||
             s->match_backend.kind == SPACE_ENGINE_NATIVE_CANDIDATE_EXACT) &&
@@ -12058,7 +12059,7 @@ static bool space_dense_take_publishing(Space *s, SpaceDenseHead *head,
     if (!added)
         return space_is_set(s);
     s->native.dense_facts++;
-    if (space_journal_followed(s) && !space_journal_quiet(s))
+    if (space_journal_followed(s, false) && !space_journal_quiet(s))
         space_journal_note(s, space_dense_fact_id(s, head, columns), 1);
     if (publish) {
         if (space_theory_any_head_clocks_active())
@@ -12504,7 +12505,7 @@ static bool space_dense_kept_remove(Space *s, SpaceDenseHead *head,
     uint32_t numbered = space_dense_kept_numbered(head);
     /* The fact's record, which holds its columns, journalled once the
      * relation lets go of them. */
-    AtomId journalled = space_journal_followed(s) && !space_journal_quiet(s)
+    AtomId journalled = space_journal_followed(s, true) && !space_journal_quiet(s)
         ? space_dense_fact_id(s, head, columns) : CETTA_ATOM_ID_NONE;
     if (space_dense_bits(head)) {
         if (!cetta_dense_relation_remove(&head->bits, columns[0], columns[1],
@@ -13009,7 +13010,7 @@ static bool space_logical_positions_reserve(Space *s, const CettaIndex *position
 static void space_layer_take_beneath(Space *s, const CettaIndex *gone, CettaCount count) {
     space_pinned_occurrences_part(s);
     bool heads = space_theory_any_head_clocks_active();
-    bool told = space_journal_followed(s);
+    bool told = space_journal_followed(s, true);
     for (CettaCount i = 0u; (heads || told) && i < count; i++) {
         AtomId atom_id = space_get_atom_id_at64(s->overlay_base, gone[i]);
         if (heads)
@@ -15876,7 +15877,7 @@ static bool space_remove_via_backend_primary(Space *s, AtomId atom_id) {
     atom_exact_indexable = atom_id_is_exact_indexable(s, atom_id);
     /* A declined backend operation leaves every occurrence untouched.
      * Keep the id alive until the successful removal can be recorded. */
-    bool followed = space_journal_followed(s);
+    bool followed = space_journal_followed(s, true);
     TermUniverse *held = followed ? s->native.universe : NULL;
     if (held) term_universe_hold(held, atom_id);
     bool removed = space_match_backend_remove_atom_id_direct(s, atom_id);
@@ -22642,7 +22643,7 @@ bool space_native_bag_append_publish(SpaceNativeBagAppend *append) {
     s->match_backend.native.match_trie_dirty = true;
     s->match_backend.native.stree_dirty = true;
     space_note_atom_id_storage_peak(s);
-    for (size_t i = 0; space_journal_followed(s) && i < append->count; i++)
+    for (size_t i = 0; space_journal_followed(s, false) && i < append->count; i++)
         space_journal_note(s, append->ids[i], 1);
     if (append->count) space_publish_mutation(s, SPACE_MUTATION_EQUATION_PROJECTION_DATA_ONLY,
         SPACE_MUTATION_PREFIX_APPEND_ONLY);
@@ -25855,7 +25856,7 @@ static bool space_contract_occurrence_mask(
             /* Record a removal only where it takes effect. Replacement
              * journals its own changes and a refused transport changes
              * nothing. Settling moves slots already logically absent. */
-            if (!settling && space_journal_followed(s)) {
+            if (!settling && space_journal_followed(s, true)) {
                 for (CettaIndex i = 0; i < logical_len; ++i)
                     if (remove_mask[i])
                         space_journal_note(s, space_atom_id_storage_load_at(
@@ -26878,7 +26879,7 @@ bool space_truncate64(Space *s, CettaCount new_len) {
         CettaIndex raw = 0;
         if (new_len && !space_overlay_visible_base_raw_index(s, new_len - 1u, &raw))
             return false;
-        if (space_journal_followed(s))
+        if (space_journal_followed(s, true))
             for (CettaIndex i = new_len; i < base_visible; ++i)
                 space_journal_note(s, space_get_atom_id_at64(s, i), -1);
         space_remove_occurrences(s, 0u, s->native.len);
