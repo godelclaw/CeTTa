@@ -6569,6 +6569,8 @@ static bool petta_space_remove_pattern_bounded(
 
     if (!maximum) return true;
     if (maximum != UINT64_MAX) space_dense_settle(space, SYMBOL_ID_NONE);
+    /* The first copies by their places are the oldest. */
+    if (take || space->overlay_base) space_oldest_first(space, pattern);
     CettaCount logical_len = space_length64(space);
     if (logical_len == 0u)
         return true;

@@ -30,6 +30,10 @@ typedef enum {
      * priority space's occurrences in its kind's order.  Every occurrence read is
      * an occurrence: a relation the pattern names gives its facts back first. */
     SPACE_MATCH_SCAN_MODULE_ORDER,
+    /* The order the occurrences have come in, the one that has been there
+     * longest first; a stack's, a queue's or a priority space's in its kind's
+     * order.  A source answers in its own. */
+    SPACE_MATCH_SCAN_ARRIVAL_ORDER,
 } SpaceMatchScanOrder;
 
 typedef enum {

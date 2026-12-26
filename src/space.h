@@ -1287,10 +1287,6 @@ bool space_dense_form_each(SpaceDenseForm form, const CettaDenseId *fixed,
 uint64_t space_dense_form_count(SpaceDenseForm form,
                                 const CettaDenseId *fixed);
 uint64_t space_dense_form_facts(SpaceDenseForm form);
-/* The bits of HEAD, or NULL when the space keeps no bits for it: the
- * relations of two columns that are bits, as space_dense_form gives them. */
-const CettaDenseRelation *space_dense_relation(const Space *s,
-                                               SymbolId head);
 /* Whether no occurrence can match a fact of `head` beside its relation: the head
  * keeps a relation, none of its facts is an occurrence, and no occurrence's head is open. */
 bool space_dense_head_occurrences_absent(Space *s, SymbolId head);
@@ -2149,6 +2145,14 @@ bool space_occurrence_cursor_init_scan(Space *s, SpaceOccurrenceCursor *cursor);
  * relation the pattern names gives its facts back to the occurrences first. */
 bool space_occurrence_cursor_init_in_slot_order(Space *s, Atom *pattern,
                                                SpaceOccurrenceCursor *cursor);
+/* The occurrences as they have come in, the one that has been there longest
+ * first.  A source answers in an order of its own, and a set in none. */
+bool space_occurrence_cursor_init_in_arrival_order(Space *s, Atom *pattern,
+                                                   SpaceOccurrenceCursor *cursor);
+/* From here on the copies of each atom that PATTERN may match stand in S in the order in
+ * which they came, for whoever takes the first by its place.  Before a removal from a
+ * layer: so do those that lie beneath it. */
+void space_oldest_first(Space *s, const Atom *pattern);
 /* A cursor over the occurrences of S at the logical POSITIONS, ascending,
  * which it takes (and frees): read in the order and with the pin a cursor
  * of every occurrence reads them (a stack's newest first), an occurrence removed since
@@ -2434,6 +2438,11 @@ bool space_entry_removed_each(const SpaceEntry *entry, Atom *pattern,
  * a consistent view must propagate the refusal. */
 bool space_entry_candidates(const SpaceEntry *entry, Atom *pattern,
                             Atom ***out, CettaCount *out_len);
+/* The same by their ids in UNIVERSE.  The first HELD are those it holds now, and the
+ * others have been removed since. */
+bool space_entry_candidate_ids(const SpaceEntry *entry, Atom *pattern,
+                               const TermUniverse **universe_out, AtomId **out,
+                               CettaCount *held_out, CettaCount *out_len);
 /* What the space changed since ENTRY began, a copy at a time: the atoms it
  * holds fewer copies of, and the rows that hold the copies it gained, in
  * their order.  The atoms of the modules linked since, its dependencies from

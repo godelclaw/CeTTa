@@ -114,6 +114,9 @@ SpaceMatchCursorStatus space_match_scan_open(
     bool opened = module_order
         ? space_occurrence_cursor_init_in_slot_order(space, selector,
                                                     &scan->cursor)
+        : order == SPACE_MATCH_SCAN_ARRIVAL_ORDER
+        ? space_occurrence_cursor_init_in_arrival_order(space, selector,
+                                                       &scan->cursor)
         : space_occurrence_cursor_init(space, selector, &scan->cursor);
     if (opened && module) {
         module->imported_len = imported_len;

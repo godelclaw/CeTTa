@@ -33966,6 +33966,13 @@ SUITE_CORRECTNESS_GATES += test-relation-answers
 test-relation-answers: $(BIN)
 	@$(CETTA_SCRIPT_RUN_ENV) $(PYTHON) tests/support/check_relation_answers.py $(CETTA_SCRIPT_BIN)
 
+# A take in PeTTa finds the atom that has been there longest, whichever index or relation
+# finds it: random programs beside a plain list.
+.PHONY: test-take-order
+SUITE_CORRECTNESS_GATES += test-take-order
+test-take-order: $(BIN)
+	@$(CETTA_SCRIPT_RUN_ENV) $(PYTHON) tests/support/check_take_order.py $(CETTA_SCRIPT_BIN)
+
 .PHONY: test-trie-window-scaling
 # Lookups keyed past the match trie's window (wide atoms keyed in their last
 # column, facts keyed below its levels) read their own atoms, not every atom.

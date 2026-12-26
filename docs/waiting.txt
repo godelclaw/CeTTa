@@ -212,9 +212,10 @@ atom.  On several, one that is looking just then can take an atom that comes bef
 older rule has had its turn.  What follows from the firings runs side by side, and so
 does all that happens at different spaces.
 
-Of the atoms that fit, a take in PeTTa finds the one that has been there longest.  A space
-of HE's keeps no order, and one atom can wait for ever where others keep coming.  A
-(new-space queue) keeps it, in the profiles extended and ai.
+Of the atoms that fit, a take in PeTTa finds the one that has been there longest, however
+large the space is.  One that is put back is the newest then.  A (new-space set) keeps no
+order, and neither does a space of HE's: there one atom can wait for ever where others
+keep coming.  A (new-space queue) keeps it, in the profiles extended and ai.
 
 Now and then the memory that turns have used is cleared, and no rule has its turn
 meanwhile.  Where another thread is inside one long call just then, a rule that is ready
