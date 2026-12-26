@@ -39582,6 +39582,14 @@ test-he-shared-execution test-petta-search-machine: test-call-specialization
 test-call-specialization: $(BIN) tests/support/check_call_specialization.py
 	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_call_specialization.py ./$(BIN)
 
+.PHONY: test-data-beside-functions
+# Random programs of functions that are handed a function and a value: the value stays data.
+test-data-beside-functions: $(BIN) tests/support/check_data_beside_functions.py
+	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_data_beside_functions.py ./$(BIN)
+
+SUITE_CORRECTNESS_GATES += test-data-beside-functions
+test-petta-search-machine: test-data-beside-functions
+
 SUITE_CORRECTNESS_GATES += test-closure-benchmarks
 test-closure-benchmarks: $(BIN)
 	@python3 tests/support/check_delta_projection.py ./$(BIN)
