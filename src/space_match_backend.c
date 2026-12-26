@@ -12100,7 +12100,8 @@ bool space_match_candidates_ids64(Space *s, const TermUniverse *universe,
         if (numbers && he_numbers_promote())
             return false;
         CETTA_SCOPED_SPACE_ASKED(exact_occurrences, s);
-        if (!space_exact_frontier_certified_head(s, head, len))
+        if (!space_exact_frontier_certified_head(s, head, len) ||
+            s->native.exact_idx.noncanonical)
             return false;
         *count = space_exact_index_occurrences_ids64(s, head, columns, len, out);
         cetta_runtime_stats_inc(CETTA_RUNTIME_COUNTER_MATCH_NATIVE_EXACT_OCCURRENCES);

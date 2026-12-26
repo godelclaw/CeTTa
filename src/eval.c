@@ -6605,7 +6605,8 @@ static bool petta_space_remove_pattern_bounded(
         AtomId id = term_universe_lookup_atom_id(space->native.universe,
                                                  pattern);
         bool exact_empty = id == CETTA_ATOM_ID_NONE &&
-            space_exact_head_certified(space, atom_symbol_current_id(pattern->expr.elems[0]));
+            space_exact_head_certified(space, atom_symbol_current_id(pattern->expr.elems[0])) &&
+            !space->native.exact_idx.noncanonical;
         if (exact_empty || id != CETTA_ATOM_ID_NONE) {
             if (!prepared && !exact_empty) {
                 CettaCount removed = 0u, removed_occurrences = 0u;
@@ -6751,10 +6752,10 @@ static bool petta_space_remove_pattern_bounded(
             break;
         CETTA_FRAME_IDENTITY_SCOPE(frame_identity_scope);
         AtomId atom_id = space_get_atom_id_at64(space, index);
-        /* A take of a ground atom reads the atom's stored term alone: one
-         * stored term is one atom. */
+        /* Only canonical terms can be ruled out by unequal IDs. */
         if (take && take_id != CETTA_ATOM_ID_NONE &&
-            atom_id != CETTA_ATOM_ID_NONE) {
+            atom_id != CETTA_ATOM_ID_NONE && tu_hdr(space->native.universe, take_id) &&
+            tu_hdr(space->native.universe, atom_id)) {
             if (atom_id != take_id)
                 continue;
             if (receipt_len == take_copies) {

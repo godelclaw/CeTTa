@@ -182,6 +182,7 @@ typedef struct {
     size_t mask;                    /* slot count - 1 */
     size_t used;
     bool wide;                      /* ExactAtomSlot, else ExactAtomNarrowSlot */
+    size_t noncanonical;            /* indexed occurrences needing equality by content */
     ExactIndexInexactHead *inexact_heads;
     size_t inexact_head_mask;
     size_t inexact_head_used;

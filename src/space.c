@@ -8361,6 +8361,8 @@ static bool exact_index_add_occurrence(const TermUniverse *universe,
                              !exact_slot_fits_narrow(id, row)))
         return false;
     exact_index_place(universe, idx, id, row);
+    if (!tu_hdr(universe, id))
+        idx->noncanonical++;
     return true;
 }
 
@@ -8405,6 +8407,8 @@ static bool exact_index_remove_occurrence(const TermUniverse *universe,
     }
     exact_slot_vacate(idx, gap);
     idx->used--;
+    if (!tu_hdr(universe, id))
+        idx->noncanonical--;
     exact_index_settle(universe, idx);
     return true;
 }
@@ -13732,14 +13736,20 @@ static void space_logical_positions_publish(
         if (__builtin_expect(s->map_index != NULL, 0))
             space_map_note_atom_left(s, atom_id);
         space_journal_note(s, atom_id, -1);
-        term_universe_release(s->native.universe, atom_id);
-        if (native_state->match_trie && !native_state->match_trie_dirty)
-            (void)disc_remove_id(native_state->match_trie,
-                                 s->native.universe, atom_id, slots[i]);
+        /* Insertion can fall back to the atom when it has no encoded
+         * path. A failed ID removal leaves a stale leaf, and aggregate
+         * counts read leaf sizes without checking individual marks. */
+        if (native_state->match_trie && !native_state->match_trie_dirty &&
+            !disc_remove_id(native_state->match_trie,
+                            s->native.universe, atom_id, slots[i])) {
+            native_state->match_trie_dirty = true;
+            native_state->match_trie_stale_occurrences = 0u;
+        }
         if (!s->native.exact_idx_dirty &&
             !exact_index_forget_occurrence(s, atom_id, slots[i]))
             s->native.exact_idx_dirty = true;
         space_path_indexes_note_mark(s, slots[i], atom_id);
+        term_universe_release(s->native.universe, atom_id);
     }
     if (removed_non_exact)
         s->native.has_non_exact_atoms_dirty = true;
@@ -28092,6 +28102,11 @@ CettaIndex space_exact_index_occurrences64(Space *s, Atom *pattern,
     if (!s || !pattern || !s->native.universe || s->native.exact_idx_dirty)
         return 0u;
     AtomId id = term_universe_lookup_atom_id(s->native.universe, pattern);
+    /* A spelling may precede its registration. An ID miss then says
+     * nothing about equal spellings already filed by content. */
+    if (s->native.exact_idx.noncanonical)
+        return exact_index_rows_equal(s->native.universe, &s->native.exact_idx, id,
+            id != CETTA_ATOM_ID_NONE && tu_hdr(s->native.universe, id), pattern, out);
     return id == CETTA_ATOM_ID_NONE
         ? 0u : exact_index_occurrences(s->native.universe, &s->native.exact_idx, id, out);
 }
@@ -28252,6 +28267,10 @@ static bool space_exact_removal_admitted(Space *s, SymbolId head,
      * equalling it; the index certifies there is none under this head. */
     if (by_identity ? !exact_index_current(s)
                     : !exact_index_head_exact(s, head))
+        return false;
+    /* The ID-only removal cannot distinguish a miss from an equal
+     * spelling. Let the caller compare the actual candidates. */
+    if (s->native.exact_idx.noncanonical)
         return false;
     for (size_t i = 0u; i < count; i++) {
         if (!(by_identity ? exact_index_files(s, ids[i])
@@ -36900,6 +36919,7 @@ bool space_checkpoint_native_copy(const Space *source, Space *image,
         if (budget->refusal) return false;
         image->exact_idx.mask = source->exact_idx.mask;
         image->exact_idx.used = source->exact_idx.used;
+        image->exact_idx.noncanonical = source->exact_idx.noncanonical;
         image->exact_idx.wide = source->exact_idx.wide;
     }
     if (source->exact_idx.inexact_heads) {

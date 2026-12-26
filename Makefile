@@ -6017,7 +6017,7 @@ test-exact-index-spelled-rows: $(BIN) tests/exact_index_spelled_rows.metta tests
 # does not see the difference: each of these answers as it would with its
 # names written in the file, in both profiles, on one thread and on four, and
 # with transactions that copy the spaces they write.
-NEW_NAME_STEMS = new_name_in_lambda new_name_of_function
+NEW_NAME_STEMS = new_name_in_lambda new_name_of_function new_name_in_rows
 NEW_NAME_EXTENDED_STEMS = new_name_of_function_kinds
 .PHONY: test-names-made-at-run-time
 SUITE_CORRECTNESS_GATES += test-names-made-at-run-time
