@@ -78,6 +78,20 @@ transforms have their turns (below), so not before the current top-level express
 What cannot be begun for no fault of the program's, a process that does not start or a
 folder that is not there, is told in the same place: (io:event ID (io:refused WHY)).
 
+An owner may need to know which answers it can read, without giving them away.
+Submit (io:when-ready (io:ids ID ...) TIMEOUT-MS) to a private reply space and await
+its event. It gives (io:ready (ID ...)) in completion order, each ready id once, or
+(io:idle) when the deadline is reached. The list is a snapshot of answers waiting
+to be read at the time of observation. Another consumer can still take one. A
+request sent to a space has its own receiver and is outside this list. Unknown
+ids are ignored. An empty list waits for the deadline alone. Cancelling this
+observation leaves every observed request alone.
+
+Give the evaluator a turn to deliver answers. End a cycle by leaving its next
+action in a rule or with (par NEXT), then return. Calling the next cycle
+recursively keeps the current expression running. A completed wake observes a
+change. Only the owner of the input decides when to acknowledge it.
+
 (io:cancel ID SPACE) ends the request, or takes its answer back if nobody has taken it;
 where somebody has, or where the answer goes elsewhere, it gives (io:unknown ID).
 (io:forward ID SPACE) sends the answer to SPACE instead, as long as it has neither been read
