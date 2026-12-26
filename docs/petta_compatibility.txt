@@ -48,8 +48,10 @@ that order among the surviving rows, including equations, before later arrivals.
 This also applies when the file puts back a row it removed. A queue, stack or
 map saves the order at the start of the load.
 
-The order guarantee for bags does not cover rows added after the first
-removal, overlapping failed loads, or bags with per-copy type evidence.
+When two loads remove distinct jobs from an ordinary bag and both fail, the
+jobs return in their original order whichever load fails first. The order
+guarantee does not cover overlapping edits of equal copies, the relative
+order of later additions, or bags with per-copy type evidence.
 What is done in a transaction counts as it would without one. If a change cannot
 be taken back, the error of the import says so (ImportUndoIncomplete).
 

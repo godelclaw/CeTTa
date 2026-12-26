@@ -173,6 +173,28 @@ def run(binary, workers, kind, as_text, steps, cases, length, ends):
             for wants, has in [(left(kind, start, writes, ends), tuple(sorted(found.get(number, []))))] if wants != has]
 
 
+def check_order(binary, workers):
+    """F takes the first job, G the second. A third writer adds the last.
+    Neither failure order may put a returned job behind a later one."""
+    idle = ("T", "-", 2)
+    cases = [((1,), (("F", "-", 1), idle, idle)),
+             ((1,), (idle, ("G", "-", 1), idle)),
+             ((1,), (idle, idle, idle)),
+             ((), (idle, idle, ("T", "+", 1)))]
+    for steps, order in itertools.product((False, True), ("FG", "GF")):
+        with tempfile.TemporaryDirectory(prefix="cetta-order-") as folder:
+            program(folder, "bag", False, steps, cases, 3, [(who, True) for who in order])
+            path = Path(folder, "program.metta")
+            path.write_text("!(import! &self waiting)\n" + path.read_text() +
+                            "!(println! (order (collapse (transform &s (take (h $x 1)) $x))))\n")
+            done = subprocess.run([binary, "--lang", "petta", "--num-threads", str(workers),
+                                   "--no-results", str(path)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            lines = done.stdout.splitlines()
+            if done.returncode or "(did (fails fails other))" not in lines or "(order (0 1 2 3))" not in lines:
+                raise AssertionError(f"rollback order {order}, transactions={steps}: {done.stdout[-600:]}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path)
@@ -184,6 +206,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     options = parser.parse_args()
     binary = str(options.binary.resolve())
+    if options.kind in (None, "bag"):
+        check_order(binary, options.workers)
     plays, played = [], 0
     for kind in [options.kind] if options.kind else SPACES:
         lengths = [(length, 0) for length in range(1, options.length + 1)] + ([(options.length + 2, options.sample)] if options.sample else [])

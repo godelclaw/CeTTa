@@ -11049,6 +11049,7 @@ struct CettaOwnChanges {
     const void *level;              /* in this transaction */
     Space *list;                    /* the rules that have waited there before */
     Space *before;                  /* what it held, where a row has its place */
+    uint64_t places_at;             /* revision at the first removal in a bag */
     LibraryOwnCounts of[LIBRARY_OWN_KINDS];
     /* A step in a transaction means what it means by itself.  So the copy that one has of a
      * space where files are being loaded has a record, too, whose SPACE is NULL: what is said
@@ -11284,10 +11285,11 @@ void cetta_library_note_change(Space *space, const SpaceChange *change) {
  * before the first removal. A transaction reports that removal just before
  * its copy lands, while the original still holds the old rows. */
 static void library_keep_places(Space *space, struct CettaOwnChanges *own) {
-    if (!own || own->space != space || own->before || space_is_set(space) ||
+    if (!space || !own || own->space != space || own->before || space_is_set(space) ||
         space->native.decorations)
         return;
     CETTA_LOOK_COVER(reads_nothing);
+    own->places_at = space_revision(space);
     own->before = space_heap_clone_shallow(space);
     if (!own->before) {
         own->of[LIBRARY_OWN_ROWS].unnamed = true;
@@ -11371,7 +11373,7 @@ static bool library_own_stays(Space *space, const LibraryOwnCounts *own, int kin
 }
 
 /* What BEFORE held of SPACE comes first there, in that order, and the others behind it. */
-static bool library_rows_in_place(Space *space, const Space *before) {
+static bool library_rows_in_place(Space *space, const Space *before, const Space *returned) {
     TermUniverse *universe = space->native.universe;
     Space now;
     {
@@ -11379,17 +11381,25 @@ static bool library_rows_in_place(Space *space, const Space *before) {
         space_init_with_universe(&now, universe);
         space_copy_kind(&now, space);
         Space *rest = library_own_count(space, false, NULL);
+        /* When repairing a younger list, a missing row can have come back
+         * from the failed load. Give it its earlier place only if it was
+         * there, and only up to the number that has actually come back. */
+        Space *back = returned ? library_own_count(space, false, NULL) : NULL;
+        for (CettaIndex i = 0u, len = returned ? space_length64(returned) : 0u; i < len; i++)
+            space_add_atom_id(back, library_own_row(universe, returned, i));
         for (CettaIndex i = 0u, len = space_length64(space); i < len; i++)
             space_add_atom_id(rest, library_own_key(space, space_get_atom_id_at64(space, i)));
         for (int part = 0; part < 2; part++) {
             const Space *from = part ? space : before;
             for (CettaIndex i = 0u, len = space_length64(from); i < len; i++) {
                 AtomId id = library_own_row(universe, from, i);
-                if (library_own_drop(rest, library_own_key(space, id)))
+                AtomId key = library_own_key(space, id);
+                if (library_own_drop(rest, key) || (!part && back && library_own_drop(back, key)))
                     space_add_atom_id(&now, id);
             }
         }
         library_own_count_end(rest);
+        library_own_count_end(back);
     }
     bool ok = space_replace_contents(space, &now);
     space_free(&now);
@@ -11451,7 +11461,7 @@ static bool library_own_rows_undo(LibraryOwnCounts *own, Space *space, const Spa
             space_add_atom_id(space, ids[i]);
     /* A file can remove a row and put it back itself, leaving a zero
      * balance but changing which match comes first. */
-    ok = ok && (!before || library_rows_in_place(space, before));
+    ok = ok && (!before || library_rows_in_place(space, before, NULL));
     space->loads = others;
     free(rows);
     free(ids);
@@ -11600,6 +11610,15 @@ static void library_own_end(CettaLibraryContext *ctx, struct CettaOwnChanges *ow
         if (!keeps) {
             library_own_text(ctx, own);
             ok = library_own_rows_undo(&own->of[LIBRARY_OWN_ROWS], space, own->before);
+            /* A second file may have recorded the order while our rows
+             * were missing. Repair its private order too, or its later
+             * rollback would put those rows behind the survivors. */
+            if (ok && own->before && own->places_at && !space_occurrences_in_kind_order(space)) {
+                const Space *back = own->of[LIBRARY_OWN_ROWS].left;
+                for (struct CettaOwnChanges *other = space->loads; ok && other; other = other->next)
+                    if (other->before && other->places_at > own->places_at)
+                        ok = library_rows_in_place(other->before, own->before, back);
+            }
             if (ok && own->before && ctx->petta_program)
                 ok = petta_program_synchronize_space(ctx->petta_program, space);
         }
