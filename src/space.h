@@ -449,6 +449,10 @@ typedef struct Space {
        equation and declaration projections together and nothing else, so
        caches of those facts key on this pair rather than on `revision`. */
     _Atomic uint64_t declaration_revision;
+    /* How often what the equations and declarations say has changed.  The two
+       revisions above also advance when an equation only takes the place of a
+       removed atom, or is derived from the others (space_theory_keep_begin). */
+    _Atomic uint64_t theory_revision;
     /* A `(:< sub super)` occurrence, or a mutation that could not be classified, has
        been published here. Never cleared: a read that finds it false knows
        the space has no subtype occurrences. */
@@ -507,6 +511,10 @@ typedef struct Space {
     _Atomic uint64_t module_dependency_epoch;
     /* Charged to the resource ledger's space gauges at initialization. */
     bool ledger_counted;
+    /* A view import-as! made is among its dependencies: a write here that
+     * spells a name the view gives is refused
+     * (cetta_library_import_as_collision). */
+    bool links_import_as_views;
     SpaceOwner lifetime;
     /* Set when the space lives only while an arena holds an atom of it: the
        evaluator's record of those holds.  NULL for a space its owner frees. */
@@ -559,10 +567,6 @@ typedef struct Space {
     /* Which occurrences reach a term through their parts (space_parts.h);
      * NULL until first asked, and no write of the space tends it. */
     struct SpaceContainment *containment;
-    /* A view import-as! made is among its dependencies: a write here that
-     * spells a name the view gives is refused
-     * (cetta_library_import_as_collision). */
-    bool links_import_as_views;
     /* The engine's own, which no program can name: what comes to it or leaves
      * it is nobody's act, and what is read there is nobody's condition; where it is
      * laid over another space, it is read of that one. */
@@ -646,6 +650,10 @@ void space_guard_section_enter_spaces(CettaGuardSection *section,
                                       const Space *const *spaces,
                                       const CettaGuardMode *modes,
                                       size_t count);
+/* The same for spaces that are only observed. */
+void space_guard_section_observe_spaces(CettaGuardSection *section,
+                                        const Space *const *spaces,
+                                        size_t count);
 /* Add a space found by reading (a handle read out of a held space) to a
  * section already open.  CETTA_GUARD_REACQUIRED: the section let its guards
  * go to take the set in key order; the caller revalidates what it read
@@ -756,6 +764,20 @@ static inline void space_guard_section_open_observe(CettaGuardSection *section,
     CettaGuardSection name;                                               \
     space_guard_section_open_observe(&(name), (space))
 
+static inline void space_guard_section_open_observe2(
+        CettaGuardSection *section, const Space *first, const Space *second) {
+    section->held = false;
+    if (CETTA_COORDINATION_ACTIVE()) {
+        const Space *spaces[2] = {first, second};
+        space_guard_section_observe_spaces(section, spaces, 2u);
+    }
+}
+
+#define CETTA_SCOPED_SPACES2_OBSERVE(name, first, second)                 \
+    __attribute__((cleanup(cetta_guard_section_close)))                   \
+    CettaGuardSection name;                                               \
+    space_guard_section_open_observe2(&(name), (first), (second))
+
 /* A reader that says which part of the space it reads (space_look.h) opens its
  * section with one of these: a look asks for that part alone.  What it calls
  * asks for itself. */
@@ -802,7 +824,6 @@ static inline void space_guard_section_open_matches(
     __attribute__((cleanup(cetta_guard_section_close)))                   \
     CettaGuardSection name;                                               \
     space_guard_section_open_asked(&(name), (space))
-
 /* Two spaces at one instant (a copy reads one and writes the other). */
 #define CETTA_SCOPED_SPACES2(name, first, first_mode, second, second_mode) \
     __attribute__((cleanup(cetta_guard_section_close)))                   \
@@ -1631,6 +1652,9 @@ static inline uint64_t space_prefix_epoch(const Space *s) {
  * change will be given.  Appends issue none.  A space whose prefix epoch is
  * below a value read earlier from this clock has lost no atom since. */
 uint64_t space_prefix_epoch_clock(void);
+/* The identity the next new space takes: every space made since a value read
+ * earlier from this clock has at least that one. */
+uint64_t space_instance_id_clock(void);
 static inline uint64_t space_module_dependency_epoch(const Space *s) {
     return s ? atomic_load_explicit(&s->module_dependency_epoch,
                                     memory_order_relaxed)
@@ -1643,6 +1667,11 @@ static inline uint64_t space_equation_revision(const Space *s) {
 }
 static inline uint64_t space_declaration_revision(const Space *s) {
     return s ? atomic_load_explicit(&s->declaration_revision,
+                                    memory_order_relaxed)
+             : 0u;
+}
+static inline uint64_t space_theory_revision(const Space *s) {
+    return s ? atomic_load_explicit(&s->theory_revision,
                                     memory_order_relaxed)
              : 0u;
 }
@@ -1693,6 +1722,31 @@ static inline uint64_t space_global_program_epoch(void) {
     return atomic_load_explicit(&cetta_space_global_program_epoch,
                                 memory_order_acquire);
 }
+/* The clock of what programs say.  It advances with the program clock, but
+ * not where every program says what it said before: an equation only moved or
+ * was derived from the others, a private copy of a space was made or ended, a
+ * space joined a program's list or left it.  What a function has answered
+ * stands while this clock does (petta_machine_table_memory). */
+extern _Atomic uint64_t cetta_space_global_theory_epoch;
+static inline uint64_t space_global_theory_epoch(void) {
+    return atomic_load_explicit(&cetta_space_global_theory_epoch,
+                                memory_order_acquire);
+}
+/* A space joined a program's list of spaces, or left it: the clocks above
+ * advance, but for that of what programs say. */
+void space_global_membership_epoch_advance(void);
+/* Between the two, what the calling thread writes leaves what the equations
+ * and declarations of every space say as it was: equations derived from the
+ * others come or go, or a copy no program reads yet is filled. */
+void space_theory_keep_begin(void);
+void space_theory_keep_end(void);
+static inline void space_theory_keep_leave(const bool *kept) {
+    (void)kept;
+    space_theory_keep_end();
+}
+#define CETTA_SCOPED_THEORY_KEPT(name)                                       \
+    __attribute__((cleanup(space_theory_keep_leave), unused))               \
+    const bool name = (space_theory_keep_begin(), true)
 
 /* An in-process read token for one live Space revision.  The token carries a
    process-local lifetime identity as well as the address and revision, so a
@@ -2333,42 +2387,34 @@ static inline void space_layer_read(const Space *s) {
         space_layer_detour(s, SPACE_LAYER_READ);
 }
 
-/* The steps of the journal GENERATION (serial >> 32) that a reader has made itself. */
+/* Writes a reader made itself: the journal's steps (AFTER, LAST]. */
 typedef struct {
-    uint64_t generation;
-    uint64_t (*runs)[2];    /* the first and the last of steps that follow one another,
-                             * ascending */
-    size_t len, cap;
-    uint64_t lost[2];       /* the last ones that say no atom: from which serial on the
-                             * journal had known all before them, and their last */
-} SpaceOwnSteps;
-/* What space_entry_pattern_current asks of who reads, CONTEXT. */
-typedef struct {
-    /* Whether the atom CHANGED certainly does not answer PATTERN. */
-    bool (*misses)(void *context, Atom *pattern, Atom *changed);
-    /* How many copies of the atom ID it had put there itself at the step *AT of the
-     * journal, or at an earlier one, to which it then sets *AT. */
-    int64_t (*copies)(void *context, AtomId id, uint64_t *at);
-    /* Whether the step SERIAL, with which others have changed CHANGED, an answer to
-     * PATTERN, is nothing to it, nor what they have changed after that. */
-    bool (*passes)(void *context, Atom *pattern, Atom *changed, uint64_t serial);
-} SpaceEntryReader;
-/* Whether others have changed nothing since ENTRY that can answer PATTERN, or nothing at
- * all, if that is NULL.  What the reader has changed itself, OWN or NULL, does not count,
- * nor that others take what it had put there: of equal copies its own go first.
- * With *RANK zero every matching change counts. For a selected ground copy an ordered
- * bag may have consumed the earlier copies: *RANK then says how many are left before
- * it. An addition cannot restore a removal. */
-bool space_entry_pattern_current(const SpaceEntry *entry, Atom *pattern, size_t *rank,
-                                 const SpaceOwnSteps *own, const SpaceEntryReader *reader,
+    uint64_t after, last;
+} SpaceEntrySteps;
+/* The number of the journal's last step, 0 while the space keeps none. */
+uint64_t space_entry_serial(Space *s);
+/* Whether no one but the reader changed, since it began, an atom that
+ * PATTERN could match, or for NULL any atom.  Others may take what the reader
+ * has brought itself: it is as it was before.  DISJOINT, asked with CONTEXT,
+ * says that the atom CHANGED certainly does not match.  OWN are the reader's
+ * own writes, the latest first. */
+bool space_entry_pattern_current(const SpaceEntry *entry, Atom *pattern,
+                                 const SpaceEntrySteps *own, size_t own_len,
+                                 bool (*disjoint)(void *context, Atom *pattern,
+                                                  Atom *changed),
                                  void *context);
-/* Of the copies of the atom ID in S, how many the reader has put there itself and nobody
- * has taken before the step BEFORE, where there were THEN at the step SINCE; 0 where the
- * journal cannot tell. */
-int64_t space_own_copies(const Space *s, AtomId id, const SpaceOwnSteps *own,
-                         uint64_t since, int64_t then, uint64_t before);
-/* Whether OWN has all the steps from FIRST to LAST. */
-bool space_own_steps_hold(const SpaceOwnSteps *own, uint64_t first, uint64_t last);
+/* Whether the *NEEDED copies of the atom ID that had *BEFORE equal ones before
+ * them when the reader began were the reader's to use: no one else removed
+ * one of them, or not before the reader had removed them itself.  A removal
+ * takes the first copy, and an addition brings none back.  Both numbers are
+ * then those of now. */
+bool space_entry_copies_current(const SpaceEntry *entry, AtomId id, size_t *before,
+                                size_t *needed,
+                                const SpaceEntrySteps *own, size_t own_len);
+/* Whether the last write of the atom ID before the reader began added it and
+ * is one of OWN.  *SINCE is how many copies the space gained afterwards. */
+bool space_entry_copy_added(const SpaceEntry *entry, AtomId id,
+                            const SpaceEntrySteps *own, size_t own_len, int64_t *since);
 /* How many more times the space holds the atom ID than when the reader
  * began: its adds since, less its removals since. */
 int64_t space_entry_added(const SpaceEntry *entry, AtomId id);
@@ -2690,6 +2736,10 @@ static inline bool space_directional_rules_may_match_known_head(Space *s, Symbol
  * directional rule only when the index files it under `head`. */
 bool space_rules_may_match_known_head(Space *s, SymbolId head,
                                       unsigned admitted_forms);
+/* The same with the space's graded equations, which are rules too where
+ * answers are graded. */
+bool space_rules_may_match_known_head_view(Space *space, SymbolId head,
+                                           unsigned admitted_forms);
 bool space_extended_rule_head_arity_bounds(Space *s, SymbolId head,
     CettaExprLen *minimum, CettaExprLen *maximum, bool *has_exact,
     CettaExprLen query_arity, unsigned admitted_forms);
@@ -2887,6 +2937,9 @@ typedef struct Registry {
     /* Bindings of names spelled as a generated space name, &space(...): while
        there are none, no generated number can be a name in use. */
     uint32_t space_spelled_len;
+    /* Whether a name beginning with `&`, or a structural name, was bound to
+       a value other than a space. */
+    bool binds_values;
     RegistryEntry inline_entries[16];
     NameKeyTable *name_keys;
     RegisteredSymbols *text_keys; /* lazy, registry-owned namespace */
@@ -3603,7 +3656,7 @@ bool space_scalar_types_name_no_metatype(
     Space *space);
 /* Whether the type stamp store holds typings of this incarnation of `atom`:
  * an unbudgeted HE inference of a term-stable ground expression, in an arena
- * the evaluator vouches for, whose answers were ground. */
+ * the evaluator vouches for. */
 bool space_type_stamps_hold(Space *s, const Atom *atom);
 /* Without copying any type out: the number of `atom`'s typings (as
  * get_atom_types answers them) where the store holds or reads them by shape,
@@ -3637,12 +3690,14 @@ void space_type_stamps_record_type(Space *s, Arena *a, Atom *atom,
 int space_type_stamps_unifies(Space *s, Arena *a, Atom *atom, Atom *type);
 /* `range` under the unifier of `atom`'s one typing that unifies with
  * `formal`: 1 with *instance set, 0 where none or several fit, -1 where the
- * store holds none of its typings.  Kept per typing state. */
+ * store holds none of its typings.  Kept per typing state, whose variables,
+ * if it has any, the instance has for itself. */
 int space_type_stamps_instance(Space *s, Arena *a, Atom *atom, Atom *formal,
                                Atom *range, Atom **instance);
 /* The typings the store holds for this incarnation of `atom`, borrowed
  * until the store next records or clears, and their number; -1 where it
- * holds none. */
+ * holds none.  Typings with variables are an instance of them in `a`, whose
+ * variables are the caller's own. */
 int space_type_stamps_types(Space *s, Arena *a, Atom *atom,
                             Atom *const **types);
 /* Carry `from`'s kept typings onto `to`, a same-shaped copy, where they were

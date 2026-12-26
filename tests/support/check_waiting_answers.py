@@ -3,10 +3,11 @@
 
 A question of a transform can write and have several answers.  The first fires, and what
 the question did is done with it; the others wait until they are asked for, and each fires
-if what it has read still is as it was, apart from what its own question has changed.  That
-is so on one thread, where a question writes to the spaces themselves, and beside other
-branches, where what it does is one step that writes to copies until its first answer
-fires.  So every program here answers the same in both ways."""
+if what it has read still is as it was, apart from what its own firing has changed, in this
+question or in a later one.  What another alternative of the question has changed counts,
+as what anybody else has.  That is so on one thread, where a question writes to the spaces
+themselves, and beside other branches, where what it does is one step that writes to copies
+until its first answer fires.  So every program here answers the same in both ways."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -157,7 +158,7 @@ CASES = {
         "(transform &s (, (item $x) (let $y (tries $x))) (got $y))", EACH),
     "rows that are alike, all but one of them gone": (
         ALIKE + "\n(= (thin) (let $_ (remove-atom &s (r 1)) True))",
-        "(transform &s (, (item 1) (let $x (match &s (r $z) $z)) (let True (thin))) (got $x))", ""),
+        "(transform &s (, (item 1) (let $x (match &s (r $z) $z)) (let True (thin))) (got $x))", "(got 1)"),
     "rows it wrote, of which another question removes one": (
         "(= (each) (let $x (superpose (1 2 3)) (let $_ (add-atom &s (r $x)) $x)))",
         "(transform &s (, (let $x (each)) (r $x)"
@@ -193,29 +194,28 @@ CASES = {
         "!(bind! &w (new-space))\n" + asks("(let $_ (add-atom &w (a)) (let $n (collapse (match &w (a) here))"
                                           " (let $y (three) ($n $y))))")[0],
         "(let $x (transform &s (let $y (q)) (got $y)) (let $_ (collapse (bind! &w (new-space))) $x))", with_each("(here)")),
-    # There is none in the one and none in the other.
-    # The next question gives the name a space, and then this one puts there what it had asked for.
+    # The first alternative asks for what the second one puts there.
     **{f"a name to which the next question gives a space{also}": (
         "(= (q) (let $n (collapse (match &fresh (a) here)) (1 $n)))\n(= (q) (let $_ (add-atom &fresh (a)) (2 ())))\n"
         "(= (next (1 $n)) (add-atom &fresh (b)))\n(= (next (2 $n)) done)",
         f"(let $x (transform &s (, (let $y (q)) (let $_ (next $y))) (got $y)) {then})", wanted)
        for also, then, wanted in (
-           ("", "$x", "(got (1 ())) (got (2 ()))"),
-           (", and who asks adds something else", "(let $_ (add-atom &fresh (c)) $x)", "(got (1 ())) (got (2 ()))"),
-           (", and who asks takes that away", "(let $_ (remove-atom &fresh (a)) $x)", "(got (1 ())) (got (2 ()))"),
-           (", and who asks adds that", "(let $_ (add-atom &fresh (a)) $x)", "(got (1 ()))"),
+           ("", "$x", "(got (2 ()))"),
+           (", and who asks adds something else", "(let $_ (add-atom &fresh (c)) $x)", "(got (2 ()))"),
+           (", and who asks takes that away", "(let $_ (remove-atom &fresh (a)) $x)", "(got (2 ()))"),
+           (", and who asks adds that", "(let $_ (add-atom &fresh (a)) $x)", "(got (2 ()))"),
            (", and who asks puts it there again",
-            "(let $_ (remove-atom &fresh (a)) (let $_ (add-atom &fresh (a)) $x))", "(got (1 ()))"))},
+            "(let $_ (remove-atom &fresh (a)) (let $_ (add-atom &fresh (a)) $x))", "(got (2 ()))"))},
     "who asks gives a name that nothing had to another space": (
         asks("(let $n (collapse (match &fresh (a) here)) (let $_ (add-atom &fresh (b)) (let $y (three) ($n $y))))")[0],
-        "(let $x (transform &s (let $y (q)) (got $y)) (let $_ (collapse (bind! &fresh (new-space))) $x))", with_each("()")),
+        "(let $x (transform &s (let $y (q)) (got $y)) (let $_ (collapse (bind! &fresh (new-space))) $x))", "(got (() 1))"),
     "who asks gives a name that nothing had to another space, and puts it there": (
         asks("(let $n (collapse (match &fresh (a) here)) (let $_ (add-atom &fresh (b)) (let $y (three) ($n $y))))")[0],
         "(let $x (transform &s (let $y (q)) (got $y)) (let $_ (collapse (bind! &fresh (new-space)))"
         " (let $_ (add-atom &fresh (a)) $x)))", "(got (() 1))"),
     "who asks gives the name to another space, and it had put there what it asked for": (
         asks("(let $n (collapse (match &fresh (a) here)) (let $_ (add-atom &fresh (a)) (let $y (three) ($n $y))))")[0],
-        "(let $x (transform &s (let $y (q)) (got $y)) (let $_ (collapse (bind! &fresh (new-space))) $x))", with_each("()")),
+        "(let $x (transform &s (let $y (q)) (got $y)) (let $_ (collapse (bind! &fresh (new-space))) $x))", "(got (() 1))"),
     "what a firing makes is something else, and the question wrote that": (
         asks("(let $n (collapse (match &log (a) here)) (let $_ (add-atom &log (a)) (three)))")[0],
         "(transform &s (let $y (q)) (got $y) &log)", "1 1 1"),
@@ -239,16 +239,15 @@ CASES = {
             ("adds one for whom it had written", "add-atom &log (grant 9)", FIRST),
             ("adds one for anybody", "add-atom &log (grant $any)", FIRST),
             ("removes what it had found", "remove-atom &log (grant 7)", FIRST),
-            # Who asked has added one itself, and that one alone is exempt.
             ("adds somebody", "add-atom &log (who 5)", FIRST),
-            ("removes what it had written", "remove-atom &log (who 9)", with_each("(7)")))},
+            ("removes what it had written", "remove-atom &log (who 9)", FIRST))},
     "who asks wants one": (*(asks("(put &log (a))")[0], "(once (transform &s (let $y (q)) got))"), "got"),
     "who asks wants one in a transaction": (
         *(asks("(put &log (a))")[0], "(transaction (transform &s (let $y (q)) got))"), "got"),
-    # What another question of the transform has changed before anything fired.
+    # What a later question of the same firing has changed: that was not so when the first was asked.
     "another question wrote that": (
         "(= (q $x) (collapse (match &log (a) here)))",
-        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &log (a))))) (got $n))", ""),
+        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &log (a))))) (got $n))", "(got ())"),
     "another question wrote something else": (
         "(= (q $x) (collapse (match &log (a) here)))",
         "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &log (b))))) (got $n))", "(got ())"),
@@ -258,19 +257,19 @@ CASES = {
         "(got ())"),
     "another question wrote that in a transaction": (
         "(= (q $x) (collapse (match &log (a) here)))",
-        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (transaction (add-atom &log (a)))))) (got $n))", ""),
+        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (transaction (add-atom &log (a)))))) (got $n))", "(got ())"),
     "another question wrote to the whole space read": (
         "(= (q $x) (collapse (get-atoms &log)))",
-        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &log (a))))) (got $n))", ""),
+        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &log (a))))) (got $n))", "(got ())"),
     "another question removed the row": (
-        ROWS, "(transform &s (, (let $x (match &s (r $z) $z)) (let True (does (remove-atom &s (r $x))))) (got $x))", ""),
+        ROWS, "(transform &s (, (let $x (match &s (r $z) $z)) (let True (does (remove-atom &s (r $x))))) (got $x))", EACH),
     "another question removed another row": (
         ROWS + "\n!(add-atom &s (other))",
         "(transform &s (, (item 1) (let $x (once (match &s (r $z) $z))) (let True (does (remove-atom &s (other)))))"
         " (got $x))", "(got 1)"),
     "another question gave the name": (
         "(= (q $x) (collapse (match &fresh (a) here)))",
-        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &fresh (a))))) (got $n))", ""),
+        "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &fresh (a))))) (got $n))", "(got ())"),
     "another question gave the name for something else": (
         "(= (q $x) (collapse (match &fresh (a) here)))",
         "(transform &s (, (item $x) (let $n (q $x)) (let True (does (add-atom &fresh (b))))) (got $n))", "(got ())"),
@@ -297,23 +296,23 @@ def saw(pattern, found, *acts, more=""):
 
 
 TWICE = "(transform &s (, (let $_ (add-atom &s (used))) (let $x (match &s (r $z) $z)) (let $y (three))) (got ($x $y)))"
+ONE_LEFT = "(got (1 1)) (got (1 2)) (got (1 3))"
 SEVEN, STANDS = ("(grant 7)", "here"), with_each("(here)")
 CASES |= {
-    # Of the rows alike the first goes each time, and with it the answers that it has left.
-    "one of the rows alike goes": (ALIKE + FILLS, then(TWICE, "(one-less (r 1))"), " ".join(["(got (1 1))"] * 3)),
+    # Rows that are alike are one as good as another: an answer needs one of them.
+    "one of the rows alike goes": (ALIKE + FILLS, then(TWICE, "(one-less (r 1))"), ONE_LEFT),
     "many others come, and one of the rows alike goes": (
-        ALIKE + FILLS, then(TWICE, "(fills &s 30)", "(one-less (r 1))"), " ".join(["(got (1 1))"] * 3)),
+        ALIKE + FILLS, then(TWICE, "(fills &s 30)", "(one-less (r 1))"), ONE_LEFT),
     "one of the rows alike goes, and many others come": (
-        ALIKE + FILLS, then(TWICE, "(one-less (r 1))", "(fills &s 30)"), " ".join(["(got (1 1))"] * 3)),
-    # What has gone before a read was judged is not counted again when something else goes.
+        ALIKE + FILLS, then(TWICE, "(one-less (r 1))", "(fills &s 30)"), ONE_LEFT),
     "two of the rows alike go, and then one of others": (
         ALIKE + "".join(f"\n!(add-atom &s (z {n}))" for n in (1, 2, 3)) + FILLS
         + "\n(= (goes) (if (> (length (collapse (match &s (r 1) here))) 1) (one-less (r 1)) (one-less (z $any))))",
-        then(TWICE, "(goes)"), "(got (1 1)) (got (1 1)) (got (1 1)) (got (1 2)) (got (1 3))"),
+        then(TWICE, "(goes)"), " ".join([ONE_LEFT] * 3)),
     "a row for any among others, and another comes": (
         "!(add-atom &s (r 1))\n!(add-atom &s (r $any))\n!(add-atom &s (r 2))" + FILLS,
         then("(transform &s (, (let $_ (add-atom &s (used))) (let $x (match &s (r $z) $z))) (got $x))",
-             "(add-atom &s (r 3))"), "(got 1) (got 2)"),
+             "(add-atom &s (r 3))"), "(got $V0) (got 1) (got 2)"),
     "many come": (*saw(*SEVEN, MANY), STANDS),
     "it goes, and many come": (*saw(*SEVEN, "(remove-atom &log (grant 7))", MANY), "(got ((here) 1))"),
     "many come, and it goes": (*saw(*SEVEN, MANY, "(remove-atom &log (grant 7))"), "(got ((here) 1))"),
@@ -371,7 +370,7 @@ STATES = {
         "(let $x (transform &s (let $y (q)) (got $y)) (let $_ (change-state! &st 5) $x))", "(got (0 1))"),
     "a state that another question set": (
         "(= (q $x) (get-state &st))",
-        "(transform &s (, (item $x) (let $v (q $x)) (let True (does (change-state! &st 5)))) (got $v))", ""),
+        "(transform &s (, (item $x) (let $v (q $x)) (let True (does (change-state! &st 5)))) (got $v))", "(got 0)"),
     "a state that the last visit sets": (
         "", "(transform &s (, (let $x (three)) (let $v (if (== $x 2) (get-state &st) none))"
         " (let True (if (== $x 3) (does (change-state! &st 5)) True))) (got $x))", "(got 1) (got 3)"),
@@ -404,14 +403,14 @@ OTHERS = {
         JOIN, asks("")[1], with_each("(7)"), "(add-atom &log (grant 99))"),
     "another branch changes that": (*SAW, "(got ((here) 1))", "(add-atom &log (b))"),
     "another branch removes that": (*SAW, "(got ((here) 1))", "(remove-atom &log (b))"),
-    # What it asked for it has written itself, and that is exempt: one that another adds is not.
+    # Once the step is done, what it has written is there for others like everything else.
     "another branch adds to what it wrote itself": (*WROTE, "(got ((here) 1))", "(add-atom &log (a))"),
-    "another branch removes what it wrote itself": (*WROTE, with_each("(here)"), "(remove-atom &log (a))"),
+    "another branch removes what it wrote itself": (*WROTE, "(got ((here) 1))", "(remove-atom &log (a))"),
     "another branch adds something else": (*WROTE, with_each("(here)"), "(add-atom &log (b))"),
     "another branch removes a grant beside its own": (*GRANTS, "(got ((7) 1))", "(remove-atom &log (grant 7))"),
     "another branch adds a grant beside its own": (*GRANTS, "(got ((7) 1))", "(add-atom &log (grant 6))"),
-    "another branch removes the grant that it added": (*GRANTS, with_each("(7)"), "(remove-atom &log (grant 5))"),
-    "another branch adds a grant, and it has taken one": (*TOOK, with_each("(7)"), "(add-atom &log (grant 6))"),
+    "another branch removes the grant that it added": (*GRANTS, "(got ((7) 1))", "(remove-atom &log (grant 5))"),
+    "another branch adds a grant, and it has taken one": (*TOOK, "(got ((7) 1))", "(add-atom &log (grant 6))"),
     "another branch removes something else": (
         "!(add-atom &log (b))\n" + WROTE[0], WROTE[1], with_each("(here)"), "(remove-atom &log (b))"),
     "another branch takes the row": (

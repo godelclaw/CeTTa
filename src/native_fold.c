@@ -451,8 +451,6 @@ static CettaNativeFoldRoute native_fold_route(
         pattern_count = (size_t)pattern->expr.len - 1u;
         patterns = pattern->expr.elems + 1u;
     }
-    if (eval_observe_legs && !eval_observe_legs(NULL, space, patterns, pattern_count))
-        return CETTA_NATIVE_FOLD_DECLINED;
 
     int64_t initial = init->ground.ival;
     int64_t reduced = 0;

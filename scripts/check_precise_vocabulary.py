@@ -70,6 +70,7 @@ NOT_SCANNED = {
     "parity_logs": "recorded program output",
     "reorg_path_mapping.tsv": "a record of earlier paths",
     "repos": "what git-import! clones, and its test library",
+    "vendor": "upstream libraries",
 }
 
 # No current exemptions.  A future exemption must name a genuinely

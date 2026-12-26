@@ -18,6 +18,7 @@ typedef struct {
     TcTerm description; /* original member positions for the selection reader */
     TcTerm pattern; /* original pattern of a premise before binding its inputs */
     TcTerm source_sort; /* expected sort when the selected subject itself binds */
+    bool by_value;      /* a part of the pattern without unknowns is one value */
 } TcCollectionSearch;
 typedef struct {
     TcTerm part, frame, selection;
@@ -29,6 +30,15 @@ typedef struct {
  * both patterns? A negative answer keeps the search for instances open. */
 TcDecision tc_positional_patterns(const TcTerms *terms, const ProgramView *program, TcTerm first,
                                    TcTerm second, uint64_t *remaining);
+
+/* Whether the form of this collection depends on its members, by their order,
+ * a unit, a flattened member or a remainder. That of a term that begins with a
+ * tag depends on an unknown in the sort of the tag. */
+bool tc_collection_has_form(const TcTerms *terms, const ProgramView *program, TcTerm value);
+/* Whether such a collection in this term has an unknown, or with `bound` a name
+ * or a bound index: then an instance of the term can need another form. */
+TcDecision tc_open_collection(const TcTerms *terms, const ProgramView *program, TcTerm term, bool bound,
+                              uint64_t *remaining);
 
 /* A pure choice of views of a ground subject. Pattern children select in
  * order. A bag consumes a selected occurrence, a set may retain it, and a
@@ -53,10 +63,6 @@ TcDecision tc_collection_cut_at(TcTerms *terms, TcTerm subject, const TcCollecti
                                 TcTerm selection, uint32_t spelling, TcCollectionCut *cut,
                                   uint64_t *remaining);
 
-/* A conservative structural fact over an immutable graph of proof operands.
- * The caller owns the returned array, indexed by term id. */
-uint8_t *tc_carrier_free_terms(const TcTerms *terms);
-
 /* Apply the presentation's value laws throughout a term. In a made term a
  * rest splices a value of the same carrier. Sort sets only after their
  * members have been instantiated. */
@@ -68,8 +74,9 @@ TcDecision tc_normalize_value(TcTerms *terms, TcTerm input, bool splice,
 /* The same decomposition supplies assembly and the image of a match. */
 typedef struct { uint32_t count; bool splice; } TcMemberSpan;
 TcMemberSpan tc_member_span(const TcTerms *terms, const TcCollectionLaw *law, TcTerm child);
-/* The field's possible alignments before considering the residual width. */
-typedef enum { TC_FIXED_MEMBER, TC_MEMBER_GROUP, TC_NESTED_MEMBER } TcMemberMode;
+/* The field's possible alignments before considering the residual width.
+ * An optional field takes one member, or none where it is the unit. */
+typedef enum { TC_FIXED_MEMBER, TC_OPTIONAL_MEMBER, TC_MEMBER_GROUP, TC_NESTED_MEMBER } TcMemberMode;
 TcMemberMode tc_member_mode(const TcTerms *terms, const ProgramView *program,
                             TcTerm field, const TcCollectionLaw *law);
 

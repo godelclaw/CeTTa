@@ -56,6 +56,8 @@ int main(void) {
     symbol_table_init(&symbols);
     symbol_table_init_builtins(&symbols, &g_builtin_syms);
     g_symbols = &symbols;
+    /* `cons` builds a list in PeTTa. */
+    eval_set_active_language_id(CETTA_LANGUAGE_PETTA);
     Arena source;
     arena_init_detached(&source);
     PettaMachineImpl machine = {0};
@@ -132,6 +134,13 @@ int main(void) {
     assert(petta_semantics_match_cons_constraint(&source, written, one, builder));
     assert(!petta_semantics_match_list_values(
         &source, binding_value_from_atom(written), binding_value_from_atom(one), builder));
+
+    /* The list (support-leaf) is a sequence of one element, and the cell that
+     * spells it is not a sequence of the three parts that it is made of. */
+    Atom *const *elements;
+    CettaExprLen length;
+    assert(petta_semantics_sequence_view(one, &elements, &length) && length == 1u);
+    assert(!petta_semantics_sequence_view(cell, &elements, &length));
 
     for (unsigned trial=0; trial<2000; trial++) {
         uint32_t mark = bindings_builder_save(builder);

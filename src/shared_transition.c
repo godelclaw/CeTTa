@@ -565,6 +565,10 @@ bool cetta_guard_held(const CettaGuard *guard, CettaGuardMode mode) {
     return held && held->mode >= mode;
 }
 
+bool cetta_guard_resource_held(void) {
+    return g_held_len != 0u || g_leaf_ranks != 0u;
+}
+
 bool cetta_guard_admits(const CettaGuard *guard, CettaGuardMode mode) {
     if (cetta_guard_alone(guard))
         return true;

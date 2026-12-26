@@ -33,8 +33,9 @@ Space *__wrap_eval_current_root_space(void) { return program_root; }
 bool __real_petta_program_read_barrier_current(const PettaProgramReadBarrier *,const Space *);
 bool __wrap_petta_program_read_barrier_current(const PettaProgramReadBarrier *barrier,const Space *root) {
     if (closing_watch_context) {
-        /* A logical close during validation must not free the barrier while
-         * this invocation still owns its acquired resource use. */
+        /* Validation asks for the live root. A logical close at that moment
+         * must not free the barrier while this invocation still owns its
+         * acquired resource use. */
         CettaLibraryContext *ctx=closing_watch_context;closing_watch_context=NULL;
         check(cetta_native_handle_close(ctx,"program-watch",closing_watch_identity));
     }

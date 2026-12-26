@@ -1,3 +1,3 @@
-; an index that is no number gives no answer, and none of its call's value gets out
+; An index that is no number: no answer, and none of a call around it.
 (= (h) (index-atom (0 -3) False))
 !(pair (h) 1)

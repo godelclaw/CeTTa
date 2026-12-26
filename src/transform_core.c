@@ -253,6 +253,8 @@ typedef enum {
     TF_LET,
     TF_NAMED,          /* one observation in the PeTTa named-state registry */
     TF_STATE,          /* an observed immutable image of a managed cell */
+    TF_PROGRAM,        /* the equations and declarations of another program */
+    TF_MEMORY,         /* the answers that functions remember */
     TF_PROBE,          /* a service read, retained until publication */
     TF_AS,             /* a branch's pattern unified with the atom its proposal matched */
     TF_EDIT,           /* a footprint's take of a part: the stored atom it is
@@ -284,10 +286,10 @@ typedef struct {
         AtomId row;       /* own: which atom of its space */
     };
     Atom *expression;  /* let: the code; a part: its address pattern */
-    /* A let, in the plan of one firing: */
-    bool tested;       /* it has refused rows of an `all` unasked (TfPretest) */
-    Atom **variables;  /* those of EXPRESSION, once their values are kept: */
-    size_t variable_len, shared_len;    /* first the ones that the rule has elsewhere, too */
+    Atom *open;        /* let, once known: the variables of its code that the
+                        * rest of the rule names (tf_open_variables) */
+    bool tested;       /* let, in the plan of one firing: it has refused atoms of
+                        * an `all` unasked (TfPretest) */
 } TfConjunct;
 
 typedef struct {
@@ -742,62 +744,21 @@ static bool tf_plan_select(const TfPlanner *planner, TfPlan *plan,
 
 /* ── Proposal ──────────────────────────────────────────────────────────── */
 
-typedef struct {
-    const Registry *registry;
-    Atom *name;
-    uint64_t revision;
-} TfNamedRead;
-
 typedef struct TfDirectRead {
     SpaceEntry entry;
     struct TfDirectRead *next;
 } TfDirectRead;
 
-/* One of several patterns that a question asked for at once, as its space was then. */
-typedef struct {
-    Space *space;
-    const SpaceEntry *since;
-    Atom **rows;            /* else all that the space had for it */
-    size_t row_len;
-} TfLeg;
+/* What must still hold of something a let's code read (tf_rest_on). */
+typedef struct TfHeld TfHeld;
 
-/* All of them, each asked for with the values that those before it had found. */
-typedef struct {
-    Atom *patterns;         /* a tuple, as they share variables */
-    TfLeg at[];
-} TfLegs;
-
-typedef struct TfServiceRead {
-    SpaceReadToken token;
-    Atom *pattern;
-    struct TfServiceRead *before;   /* what its question had read before it, or NULL */
-    TfLegs *legs;           /* NULL, or those that the pattern is one of, */
-    size_t leg;             /* and which */
-    /* A direct projection has one selected row per answer. A test of
-     * the whole result bag instead depends on every matching row. */
-    const SpaceEntry *edits;
-    bool projected;
-    bool fallen;            /* judged when its question has ended: it stays so */
-    bool over;              /* and so it does where the question had ended it itself */
-    size_t rank;
-    /* What the question changes itself is not judged. */
-    struct TfOwn *own;
-    size_t passed;          /* so many of its changes came before EDITS */
-    size_t looked;          /* which of its takes is the next that may have ended the read */
-    size_t ended;           /* one more than the first that has, or 0 */
-    uint64_t landed;        /* where its step came to the space, or 0 */
-    bool again;             /* it can ask for what those before it had asked for: what
-                             * their legs rest on is held as well (tf_asked_before) */
-    bool copied;            /* all of a space, for less than that (tf_observe_copied) */
-} TfServiceRead;
-
-/* What has become of a state that a question has read: the question has set it itself,
- * and it is no condition any more, or somebody else had before that. */
-typedef enum { TF_RESTS, TF_SET, TF_FALLEN } TfFate;
-
-/* A footprint entry: an atom the firing reads or takes (or, proposing, a let's
- * answer), or a condition its walk asked (absent, unique, collect), which the
- * commit asks again where its space has changed since (tf_conditions_hold). */
+/* A footprint entry: an atom the firing reads or takes, or a condition its
+ * walk asked (absent, unique, collect), which the commit asks again where its
+ * space has changed since (tf_conditions_hold). A let whose code read
+ * something leaves those reads, and after them its question and answer
+ * (TF_LET), which is asked again where a read is no longer current
+ * (tf_candidates_asked). Proposing, TF_LET only holds the place of the let's
+ * answer. */
 typedef struct {
     TfKind access;
     union {
@@ -805,39 +766,31 @@ typedef struct {
                             * witness, zero when absent */
         uint32_t conjunct; /* a condition: its position in the firing's plan */
     };
-    union {
-        StateCell *cell;   /* TF_STATE */
-        Atom *space_ref;   /* the space as the conjunct names it */
-    };
+    Atom *space_ref;       /* the space as the conjunct names it; of a read by
+                            * a let's code, the location it asked */
     uint64_t revision;     /* a condition: its space's revision when asked */
     Space *space;
     union {
         Atom *atom;        /* a matched atom, condition, or (PATTERN COLLECTION) */
-        StateCellImage *image;  /* TF_STATE */
-        TfNamedRead *named;        /* TF_NAMED, and */
-        TfServiceRead *observation; /* TF_PROBE: owned by this attempt, and
-                                     * shared by the answers that rest on it */
+        TfHeld *held;      /* a read by a let's code, owned by this attempt */
     };
-    union {
-        CettaIndex slot;   /* one-based logical position for a private batch */
-        CettaCount first_reply; /* first answer that can depend on a probe */
-    };
-    union {
-        Atom *path;        /* a read of a part, or a take of one (TF_EDIT):
+    CettaIndex slot;       /* one-based logical position for a private batch; of
+                            * a let, whether its code has done something */
+    Atom *path;            /* a read of a part, or a take of one (TF_EDIT):
                             * its path in ATOM, a list of positions; NULL
                             * for a whole atom */
-        TfFate *fate;      /* TF_STATE, TF_NAMED: shared by the answers */
-    };
 } TfEntry;
 
 static inline bool tf_condition_kind(TfKind kind) {
     return kind == TF_ABSENT || kind == TF_UNIQUE || kind == TF_COLLECT ||
-           kind == TF_PROBE || kind == TF_STATE || kind == TF_NAMED;
+           kind == TF_PROBE || kind == TF_STATE || kind == TF_NAMED ||
+           kind == TF_PROGRAM || kind == TF_MEMORY || kind == TF_LET;
 }
 
-/* A condition that a question has read. */
-static inline bool tf_from_question(const TfEntry *e) {
-    return e->access == TF_PROBE || e->access == TF_STATE || e->access == TF_NAMED;
+/* A condition that a let's code has read. */
+static inline bool tf_is_read(const TfEntry *e) {
+    return e->access == TF_PROBE || e->access == TF_STATE || e->access == TF_NAMED ||
+        e->access == TF_PROGRAM || e->access == TF_MEMORY;
 }
 
 typedef struct {
@@ -850,48 +803,26 @@ typedef struct {
     Atom *instance;
 } TfFiring;
 
-/* A let's question as the walk asked it, for the answers that rest on it.  What
- * it has read is kept with them as entries.  The definitions it has used are not
- * known one by one: where the program has changed since, the question is asked
- * again when the rule fires, with the same values, and has to have the same
- * answers.  One that has done something is not asked again: it has happened. */
-typedef struct TfAsking {
-    struct TfAsking *before;  /* the question whose answer led to it */
-    struct TfAsking *beside;  /* another that the same `all` rests on */
-    struct TfAsking *kept;    /* while it runs: its record in the arena, if any */
-    size_t at;                /* its conjunct */
-    Atom **values;            /* of its variables, in their order */
-    Atom **answers;           /* each with what it gave the open variables */
-    size_t len, cap;
-    size_t program;           /* TfFire.programs when it was asked last */
-    bool acted;               /* it has done something */
-    bool fallen;              /* it has other answers now */
-    TfEntries reads;          /* what it read when it was asked again */
-} TfAsking;
-
 typedef struct {
     TfEntries kernel;
-    size_t walked;       /* its entries that the walk has made */
     size_t chosen;       /* its entries before the first `once` */
     TfFiring *firings;
     size_t firing_len;
     Atom *extension_basis;
     size_t branch;
     Atom *error;
-    TfAsking *asking;    /* the last question that led to it, */
-    TfAsking *all;       /* those that its `all` rests on, */
-    size_t program;      /* and TfFire.programs when they stood last, or 0 */
-    bool fallen;         /* one of them has not */
+    CettaReadPath path;  /* where it was found (CettaTransformHost.reads) */
+    bool fallen;         /* what a question gave it holds no more */
 } TfCandidate;
 
 typedef struct {
-    SpaceTheoryToken theory;
+    SpaceTheoryVersion theory;
     CettaPettaPlanAuthority authority;
     uint64_t modules;
 } TfKnowledge;
 
 static TfKnowledge tf_knowledge(Space *program) {
-    TfKnowledge k = {.theory = space_theory_token(program)};
+    TfKnowledge k = {.theory = space_theory_version(program)};
     if (eval_current_question_authority)
         eval_current_question_authority(&k.authority);
     k.modules = eval_current_module_mask ? eval_current_module_mask() : 0u;
@@ -908,24 +839,7 @@ static bool tf_authority_current(const TfKnowledge *saved) {
 
 static bool tf_knowledge_current(const TfKnowledge *saved) {
     return !saved->theory.space ||
-        (space_theory_token_is_current(saved->theory) && tf_authority_current(saved));
-}
-
-/* Another space by whose definitions a question has gone: a part of the program
- * that the questions find.  Or one that a question has seen in a copy: it goes by all
- * that is there. */
-typedef struct TfElsewhere {
-    Space *space;            /* itself, and not its copy in a step */
-    bool copied;
-    SpaceTheoryToken theory; /* of what a question found there, */
-    SpaceReadToken rows;     /* or saw in a copy */
-    struct TfElsewhere *next;
-} TfElsewhere;
-
-/* AT is as it is in SPACE now, or, without one, as it has never been. */
-static void tf_elsewhere_now(TfElsewhere *at, const Space *space) {
-    at->theory = space_theory_token(space);
-    at->rows = space_read_token(space);
+        (space_theory_version_is_current(saved->theory) && tf_authority_current(saved));
 }
 
 /* What a question that asks for SPACE finds: inside a step of the thread, its copy. */
@@ -933,14 +847,9 @@ static Space *tf_in_step(const CettaTransformHost *host, Space *space) {
     return host->step_space ? host->step_space(host->context, space, false) : space;
 }
 
-static bool tf_elsewhere_stands(const CettaTransformHost *host, const TfElsewhere *at) {
-    for (; at; at = at->next) {
-        const Space *space = tf_in_step(host, at->space);
-        if (at->copied ? !space_read_token_unmoved(at->rows, space)
-                       : at->theory.space != space || !space_theory_token_is_current(at->theory))
-            return false;
-    }
-    return true;
+/* The program that the questions find. */
+static Space *tf_program_space(const CettaTransformHost *host) {
+    return host->program ? tf_in_step(host, host->program) : NULL;
 }
 
 /* A caller may suspend between answers. The active attempt arena owns
@@ -952,9 +861,8 @@ typedef struct {
     size_t len, next;
     uint64_t read_clock;
     bool conditions_kept;
-    TfKnowledge program;
-    TfElsewhere *elsewhere;
-    size_t programs;
+    TfKnowledge walked;
+    const TfKnowledge *known;
     TfDirectRead *direct;
 } TfPending;
 
@@ -966,7 +874,32 @@ typedef enum {
     TF_INTERRUPTED, /* the host records fuel/cancellation separately */
 } TfStatus;
 
-typedef struct TfDestination TfDestination;
+/* COPIES copies of ATOM the commit took from SPACE_REF. */
+typedef struct {
+    Atom *space_ref;
+    Atom *atom;
+    size_t copies;
+} TfTaken;
+
+#define TF_TAKEN_INLINE 8u
+
+/* A firing into a space.  Should a make be refused after the takes
+ * (tf_unmake), TAKEN says what to add back: the copies the commit took, in
+ * the order they left, kept in place for a few groups so that the commit
+ * allocates nothing more.  EFFECTS, one for each make when the host foresees
+ * them (admit_makes), says what each did, so that the undo takes away an
+ * atom a make added, nothing where it added nothing, and puts back the atom
+ * a make displaced. */
+typedef struct {
+    Atom *space_ref;
+    Atom *count;
+    TfTaken *taken;
+    size_t taken_len;
+    TfTaken taken_inline[TF_TAKEN_INLINE];
+    bool split;
+    CettaTransformMake *effects;
+    size_t effect_count;
+} TfDestination;
 
 /* Private until every enclosing question has reported its multiplicity.
  * A proposal needs that information to distinguish one closed result from
@@ -997,26 +930,27 @@ typedef struct {
     Atom *part_path;        /* the path of the part the match being visited
                              * met, a list of positions */
     bool extension;         /* proposing the firings of an `all` */
+    bool unmet;             /* one of them claims more than is stored: the
+                             * candidate cannot fire (tf_claims_met) */
     bool bag;               /* the consumer takes every answer as a bag: the
                              * order of the matches is free */
     bool conditions_asked_again; /* the footprint keeps conditions across
                              * evaluation and write admission */
     bool conditions_kept;   /* some candidate's footprint keeps one */
     size_t extension_start; /* entries before the extension */
+    struct TfReads *reads;  /* what the code of its lets reads and writes */
+    struct TfLetWalk *lets; /* those whose answers the walk goes on from, the
+                             * last one first */
+    size_t acts;            /* how many of them have done something */
     TfFiring *firings;      /* the extension firings of the current kernel match */
     size_t firing_len, firing_cap;
     TfCandidate *candidates;/* kept when a let may run code: validated after;
                              * otherwise the first that validates, committed
                              * after the proposal has released its readers */
     size_t candidate_len, candidate_cap, branch;
-    TfKnowledge knowledge;  /* the program of the present decision */
-    TfKnowledge program;    /* the program when it was last looked at, */
-    TfElsewhere *elsewhere; /* with the other spaces that questions ran in: */
-    size_t programs;        /* it has been a different one so often */
-    bool asks_again;        /* code can run between a question and the firing */
-    TfAsking *asking;       /* the last question on the walk's way, */
-    TfAsking *all;          /* those that the extension has asked, */
-    size_t acts;            /* and how many of them have done something */
+    TfKnowledge knowledge;  /* the program of the present decision, */
+    TfKnowledge walked;     /* and when the walk began */
+    const TfKnowledge *known; /* by whose permissions the questions went last */
     bool separate_branches;
     TfDirectRead *direct;
     uint64_t read_clock;    /* the prefix-epoch clock when the firing's walk
@@ -1093,6 +1027,15 @@ static bool tf_entries_push(TfEntries *entries, TfEntry entry) {
     }
     entries->items[entries->len++] = entry;
     return true;
+}
+
+/* Whether LEFT claims by ACCESS the atom that RIGHT claims, in its space. */
+static bool tf_entry_eq(const TfEntry *left, TfKind access, const TfEntry *right, bool exact) {
+    if (exact)
+        return left->access == access && left->space == right->space &&
+            atom_eq(left->atom, right->atom);
+    return left->access == access && atom_alpha_eq(left->space_ref, right->space_ref) &&
+           atom_alpha_eq(left->atom, right->atom);
 }
 
 static Bindings *tf_bindings(TfFire *f) {
@@ -1677,14 +1620,6 @@ static TfStatus tf_each_joint(TfFire *f, Space *space, Atom *pattern,
     Atom **met = arena_alloc(f->scratch, (nparts ? nparts : 1u) * sizeof(*met));
     if (!met)
         return f->effects ? TF_ERROR : TF_FAIL;
-    if (f->host->observe_query) {
-        Atom *asked = f->host->logic ? NULL
-            : atom_has_vars(pattern) ? tf_apply(f, pattern) : pattern;
-        if (asked && nparts)
-            eval_observe_legs(NULL, space, asked->expr.elems + 1u, nparts);
-        else
-            tf_observe_query(f, space, NULL, NULL);
-    }
     TfJoint j = {space, pattern->expr.elems + 1u, nparts, 0u, visit, data,
                  met};
     return tf_joint_next(f, &j);
@@ -1823,7 +1758,10 @@ static bool tf_native_collect(TfFire *f, Space **spaces, Atom **patterns,
     *failed = false;
     if (count_only) *count_only = 0u;
     if (protocol_used) *protocol_used = false;
+    /* Whoever observes a joint match hears each pattern with the values that
+     * those before it have found: the walk tells them so. */
     if (f->host->spend || !cetta_native_query_enabled() ||
+        (f->host->reads && count > 1u) ||
         count == 0u || !spaces[0] || !spaces[0]->native.universe)
         return false;
     bool one_space = true;
@@ -1851,6 +1789,11 @@ static bool tf_native_collect(TfFire *f, Space **spaces, Atom **patterns,
         cetta_native_query_run(&query, f->scratch, &result);
     if (status == CETTA_NATIVE_QUERY_DECLINED)
         return false;
+    /* A fused query may consume more than the first leg. Record its
+     * actual inputs here, never while merely resolving a plan. */
+    if (f->host->observe_query)
+        for (size_t i = 0u; i < count; ++i)
+            f->host->observe_query(spaces[i], NULL, patterns[i]);
     if (result.protocol_mismatch) {
         f->error = atom_error(f->scratch, template_atom,
                               atom_symbol(f->scratch, "TransformProtocolBatchMismatch"));
@@ -1996,7 +1939,7 @@ static Atom *tf_found_met(const TfFound *found, size_t i) {
 }
 
 static TfStatus tf_each_copy(TfFire *f, Space *space, Atom *atom,
-                             size_t limit, size_t *count);
+                             size_t limit, size_t *count, AtomId *id);
 
 /* A condition's instances in one query: its pattern's, or the tuples
  * (, a1 ... an) of a joint one, LIMIT at most when LIMIT is set.  *HANDLED
@@ -2046,7 +1989,7 @@ static TfStatus tf_native_condition(TfFire *f, const TfConjunct *c,
         Atom *part = c->joint ? instances->expr.elems[0]->expr.elems[i + 1u]
                               : instances->expr.elems[0];
         size_t copies = 0u;
-        TfStatus status = tf_each_copy(f, c->space, part, 1u, &copies);
+        TfStatus status = tf_each_copy(f, c->space, part, 1u, &copies, NULL);
         if (status != TF_CONTINUE)
             return status;
         if (copies == 0u)
@@ -2068,6 +2011,7 @@ static TfStatus tf_native_condition(TfFire *f, const TfConjunct *c,
 }
 static bool tf_stored(TfFire *f, const TfEntry *entry, size_t limit,
                       size_t *out);
+static TfStatus tf_claims_met(TfFire *f, bool *met);
 
 typedef struct {
     size_t at;
@@ -2095,6 +2039,7 @@ static TfStatus tf_after_match(TfFire *f, void *data) {
          * read or an earlier take, even if a different slot holds a copy. */
         for (size_t i = 0; i < f->entries.len; ++i) {
             const TfEntry *earlier = &f->entries.items[i];
+            if (tf_condition_kind(earlier->access)) continue;
             if (earlier->space == step->conjunct->space && earlier->slot == slot &&
                 (access == TF_TAKE || earlier->access == TF_TAKE)) return TF_CONTINUE;
         }
@@ -2310,7 +2255,9 @@ static Atom *tf_proposal_list(TfFire *f) {
  * the pair is copied together to preserve variable sharing. SPACE is
  * `tf:here` for its transform's own space. */
 static TfStatus tf_propose(TfFire *f) {
-    return tf_record_proposal(f, tf_guide(f));
+    bool met;
+    TfStatus status = tf_claims_met(f, &met);
+    return status == TF_CONTINUE && met ? tf_record_proposal(f, tf_guide(f)) : status;
 }
 
 /* ── Demand-driven entry proposals ─────────────────────────────────────── */
@@ -2324,6 +2271,8 @@ typedef struct {
     CettaCount offer;
     Atom **listed;
     CettaCount listed_len, listed_next;
+    SpaceEntry claims; /* where a level may meet an atom that an earlier one
+                        * claims: the point of the call (tf_cursor_claim_met) */
     ArenaMark arena_origin;
     ArenaMark candidate_origin;
     uint32_t binding_origin;
@@ -2333,6 +2282,7 @@ typedef struct {
     bool from_list;   /* entered at LISTED, not at a scan */
     bool as_captured; /* from now on the level reads its capture */
     bool entered;
+    bool clashes;     /* such a level */
 } TfCursorLevel;
 
 struct CettaTransformCandidateCursor {
@@ -2392,6 +2342,98 @@ static void tf_cursor_release_level(TfCursorLevel *level) {
     level->listed_len = level->listed_next = 0u;
     level->active_owned = level->from_list = false;
     level->entered = false;
+}
+
+/* Whether no atom matches both patterns, by their heads and lengths. */
+static bool tf_heads_apart(const Atom *left, const Atom *right) {
+    if (left->kind != ATOM_EXPR || right->kind != ATOM_EXPR ||
+        atom_is_carrier(left) || atom_is_carrier(right))
+        return false;
+    return left->expr.len != right->expr.len ||
+        (left->expr.len && left->expr.elems[0]->kind == ATOM_SYMBOL &&
+         right->expr.elems[0]->kind == ATOM_SYMBOL &&
+         !atom_eq(left->expr.elems[0], right->expr.elems[0]));
+}
+
+/* Whether level AT may meet an atom an earlier level claims, one of the two
+ * to take it. */
+static bool tf_cursor_level_clashes(const TfPlan *plan, size_t at) {
+    const TfConjunct *c = &plan->items[at];
+    for (size_t i = 0u; c->space && i < at; i++) {
+        const TfConjunct *before = &plan->items[i];
+        if (before->space == c->space &&
+            (before->kind == TF_TAKE || c->kind == TF_TAKE) &&
+            !tf_heads_apart(before->pattern, c->pattern))
+            return true;
+    }
+    return false;
+}
+
+/* Whether STORED counts as a copy of ATOM, as tf_stored counts them. */
+static bool tf_counts_as(TfFire *f, Atom *stored, Atom *atom) {
+    if (f->host->dialect != CETTA_TRANSFORM_DIALECT_HE)
+        return atom_alpha_eq(stored, atom);
+    CettaFrameIdentity epoch = CETTA_FRAME_IDENTITY_NONE;
+    if (atom_has_vars(stored) &&
+        (!cetta_frame_identity_scope_try(f->scope, &epoch) ||
+         !(stored = atom_freshen_epoch(f->scratch, stored, epoch))))
+        return false;
+    uint32_t mark = bindings_builder_save(&f->builder);
+    bool same = tf_match_in(f, f->scratch, atom, stored);
+    bindings_builder_rollback(&f->builder, mark);
+    return same;
+}
+
+/* Whether the space held, when the call began, the copies that the levels up
+ * to AT claim of the atom AT met.  The candidates are the matches of that
+ * moment: what a firing or its reader writes meanwhile adds none.  The space
+ * is read as it stood by its index, and where it keeps no journal to do so
+ * in the level's capture.  False when it could not be read. */
+static bool tf_cursor_claim_met(CettaTransformCandidateCursor *cursor,
+                                size_t at, bool *met) {
+    TfFire *f = &cursor->fire;
+    TfCursorLevel *level = &cursor->levels[at];
+    const TfEntry *claims = f->entries.items;
+    Atom *atom = claims[at].atom;
+    size_t takes = 0u, reads = 0u, copies = 0u;
+    for (size_t i = 0u; i <= at; i++) {
+        if (!tf_entry_eq(&claims[i], claims[i].access, &claims[at], false))
+            continue;
+        if (claims[i].access == TF_TAKE)
+            takes++;
+        else
+            reads = 1u;
+    }
+    const size_t needed = takes + reads;
+    *met = true;
+    if (!takes || needed < 2u)
+        return true;
+    Atom **stored = NULL;
+    CettaCount len = 0u;
+    Atom *selector = level->claims.space
+        ? match_index_selector(f->scratch, atom, NULL) : NULL;
+    if (selector && space_entry_candidates(&level->claims, selector, &stored, &len)) {
+        for (CettaCount i = 0u; copies < needed && i < len; i++)
+            copies += tf_counts_as(f, stored[i], atom) ? 1u : 0u;
+        free(stored);
+        *met = copies == needed;
+        return true;
+    }
+    SpaceMatchScan scan;
+    space_match_scan_init_empty(&scan);
+    if (!space_match_scan_clone(&level->unstarted, &scan))
+        return false;
+    SpaceMatchScanStep step = SPACE_MATCH_SCAN_OCCURRENCE;
+    while (copies < needed && step == SPACE_MATCH_SCAN_OCCURRENCE) {
+        SpaceMatchScanOccurrence occurrence;
+        step = space_match_scan_next_occurrence(&scan, &occurrence);
+        Atom *one = step == SPACE_MATCH_SCAN_OCCURRENCE
+            ? space_match_scan_occurrence_stored(&scan, occurrence) : NULL;
+        copies += one && tf_counts_as(f, one, atom) ? 1u : 0u;
+    }
+    space_match_scan_release(&scan);
+    *met = copies == needed;
+    return *met || step == SPACE_MATCH_SCAN_END;
 }
 
 /* Spaces to hold at one moment, each in the strongest mode asked for. */
@@ -2487,49 +2529,34 @@ static Space *tf_named_space(const Space *space) {
     return (Space *)space;
 }
 
-/* SPACE is asked, and the one that it is a step's copy of: where the question had put
- * something before the step began, it is counted there (tf_own_copies). */
+/* SPACE is asked, and the one that it is a step's copy of. */
 static bool tf_hold_asked(TfHold *hold, Space *space) {
     return tf_hold_space(hold, space, false) &&
         tf_hold_space(hold, tf_named_space(space), false);
 }
 
-/* The spaces that are asked what the legs before READ had found. */
-static bool tf_hold_legs(TfHold *hold, const TfServiceRead *read) {
-    bool held = true;
-    for (size_t i = 0u; held && read->legs && i < read->leg; i++) {
-        const TfLeg *leg = &read->legs->at[i];
-        held = leg->rows || !leg->since || tf_hold_space(hold, leg->since->space, false);
-    }
-    return held;
-}
-
 static bool tf_hold_entries(TfHold *hold, const TfEntries *entries) {
+    const CettaTransformHost *host = hold->host;
     bool held = true;
     const Space *before = NULL;     /* what the last read asks is held */
     for (size_t i = 0u; held && i < entries->len; i++) {
         const TfEntry *e = &entries->items[i];
-        const TfServiceRead *read = e->access == TF_PROBE ? e->observation : NULL;
-        if (!read) {
+        if (!tf_is_read(e)) {
             held = tf_hold_space(hold, e->space, e->access == TF_TAKE || e->access == TF_EDIT);
             continue;
         }
-        /* What is judged for good is asked of no space, which can have ended. */
-        if (read->fallen || read->over) continue;
-        /* It can go on elsewhere than it began (tf_service_moves). */
-        Space *space = (Space *)read->token.space, *named = NULL;
-        if (space != before) {
+        if (e->space != before) {
             CettaTransformCopy copy = {0};
-            if (space && hold->host->step_copy)
-                (void)hold->host->step_copy(hold->host->context, space, &copy);
-            held = tf_hold_asked(hold, space) && tf_hold_asked(hold, copy.space);
-            before = space;
+            if (e->space && host->step_copy)
+                (void)host->step_copy(host->context, e->space, &copy);
+            held = tf_hold_asked(hold, e->space) && tf_hold_asked(hold, copy.space);
+            before = e->space;
         }
+        Space *named = NULL;
         if (held && e->space_ref) {
-            (void)hold->host->resolve_space(hold->host->context, e->space_ref, &named);
+            (void)host->resolve_space(host->context, e->space_ref, &named);
             held = tf_hold_asked(hold, named);
         }
-        held = held && (!read->legs || tf_hold_legs(hold, read));
     }
     return held;
 }
@@ -2545,7 +2572,7 @@ static bool tf_name_stands(const CettaTransformHost *host, Atom *space_ref,
     return now == space;
 }
 
-typedef enum { TF_HOLD_FAILED, TF_HOLD_RENAMED, TF_HOLD_STOPPED, TF_HELD } TfHeld;
+typedef enum { TF_HOLD_FAILED, TF_HOLD_RENAMED, TF_HOLD_STOPPED, TF_HELD } TfHoldFate;
 
 /* STEP holds, together, the spaces PLAN names, or those it reads where it only
  * PROPOSES, or, for a NULL plan, those LOOK asked, those of the CANDIDATES
@@ -2555,10 +2582,10 @@ typedef enum { TF_HOLD_FAILED, TF_HOLD_RENAMED, TF_HOLD_STOPPED, TF_HELD } TfHel
  * their spaces were held: from here on they stay as they are, and
  * TF_HOLD_RENAMED says that TARGET's or one of PLAN's had come to stand for
  * another (LOOK is told of those it asked). */
-static TfHeld tf_step_hold(TfSection *step, const CettaTransformHost *host,
-                           Arena *arena, const TfPlan *plan, bool proposes,
-                           const CettaLook *look, const TfCandidate *candidates,
-                           size_t candidate_len, Atom *target) {
+static TfHoldFate tf_step_hold(TfSection *step, const CettaTransformHost *host,
+                               Arena *arena, const TfPlan *plan, bool proposes,
+                               const CettaLook *look, const TfCandidate *candidates,
+                               size_t candidate_len, Atom *target) {
     TfHold hold = {.host = host, .arena = arena};
     Space *into = NULL;
     if (target &&
@@ -2654,11 +2681,11 @@ static bool tf_step_waits(const TfSection *step, CettaClaim **turn, bool waited)
  * make MAKES; for NULL it waits for nobody.  A name given to another space
  * before its space was held is read again: some branch has gone on each time.
  * TF_HOLD_STOPPED: the evaluation stopped before that. */
-static TfHeld tf_plan_hold(TfSection *step, const TfPlanner *planner,
-                           TfPlan *plan, bool proposes, Atom *target,
-                           Atom *makes, Arena *arena) {
+static TfHoldFate tf_plan_hold(TfSection *step, const TfPlanner *planner,
+                               TfPlan *plan, bool proposes, Atom *target,
+                               Atom *makes, Arena *arena) {
     CettaClaim *turn = NULL;
-    TfHeld took;
+    TfHoldFate took;
     bool waits, waited = false;
     do {
         took = tf_step_hold(step, planner->host, arena, plan, proposes,
@@ -2878,6 +2905,10 @@ static bool tf_candidate_cursor_open(
             ok = false;
             break;
         }
+        cursor->levels[i].clashes = tf_cursor_level_clashes(&cursor->fire.plan, i);
+        if (cursor->levels[i].clashes &&
+            space_entry_open_watching(c->space, &cursor->levels[i].claims))
+            space_entry_watch(c->space, c->pattern);
     }
     if (!ok) {
         cetta_transform_candidate_cursor_close(cursor);
@@ -3010,6 +3041,19 @@ CettaTransformOutcome cetta_transform_candidate_cursor_next(
             if (!tf_spend(f)) {
                 failure = TF_INTERRUPTED;
                 break;
+            }
+            bool met = true, read = true;
+            for (size_t i = 1u; met && read && i < count; i++)
+                if (cursor->levels[i].clashes)
+                    read = tf_cursor_claim_met(cursor, i, &met);
+            if (!read) {
+                failure = TF_FAIL;
+                break;
+            }
+            if (!met) {
+                cursor->depth--;
+                tf_cursor_backtrack(cursor, cursor->depth);
+                continue;
             }
             *proposal_out = tf_proposal_atom(f);
             if (!*proposal_out) {
@@ -3145,6 +3189,7 @@ void cetta_transform_candidate_cursor_close(
             tf_cursor_release_level(&cursor->levels[i]);
             space_match_scan_release(&cursor->levels[i].unstarted);
             space_entry_close(&cursor->levels[i].entry);
+            space_entry_close(&cursor->levels[i].claims);
         }
     }
     free(cursor->levels);
@@ -3166,7 +3211,17 @@ typedef struct TfAnswers {
     bool open_result;
 } TfAnswers;
 
+static bool tf_rest_on(TfFire *f);
+static CettaReadMark tf_begin_extension(const TfFire *f);
+static void tf_end_extension(TfFire *f, const CettaReadMark *mark, bool named);
+
 static TfStatus tf_finish(TfFire *f) {
+    if (f->plan.has_let) { /* else the commit asks at once (tf_valid) */
+        bool met;
+        TfStatus status = tf_claims_met(f, &met);
+        if (status != TF_CONTINUE || !met)
+            return status;
+    }
     Atom *instance = tf_apply(f, f->template_atom);
     if (instance && f->host->logic && f->host->logic->capture)
         instance = f->host->logic->capture(f->host->context, f->answer_arena, instance,
@@ -3217,10 +3272,15 @@ static TfStatus tf_finish(TfFire *f) {
         }
         return TF_CONTINUE;
     }
+    size_t met = f->entries.len;
+    if (!tf_rest_on(f))
+        return f->effects ? TF_ERROR : TF_FAIL;
     if (!f->extension) {
         TfEntries kernel = f->entries;
         TfFiring firing = {{NULL, 0u, 0u}, instance};
-        return tf_candidate(f, &kernel, &firing, 1u);
+        TfStatus status = tf_candidate(f, &kernel, &firing, 1u);
+        f->entries.len = met;
+        return status;
     }
     if (f->firing_len == f->firing_cap) {
         size_t cap = f->firing_cap ? f->firing_cap * 2u : 8u;
@@ -3236,6 +3296,7 @@ static TfStatus tf_finish(TfFire *f) {
         if (!tf_entries_push(&firing.entries,
                              f->entries.items[f->extension_start + i]))
             return f->effects ? TF_ERROR : TF_FAIL;
+    f->entries.len = met;
     f->firings[f->firing_len++] = firing;
     return TF_CONTINUE;
 }
@@ -3252,14 +3313,21 @@ static TfStatus tf_extend(TfFire *f, size_t at) {
     f->firings = NULL;
     f->firing_len = f->firing_cap = 0u;
     f->extension = true;
-    f->extension_start = f->entries.len;
+    f->unmet = false;
+    size_t met = f->extension_start = f->entries.len;
+    size_t candidates = f->candidate_len;
+    CettaReadMark mark = tf_begin_extension(f);
     TfStatus status = tf_walk(f, at);
     f->extension = false;
-    if (status == TF_CONTINUE) {
-        TfEntries kernel = f->entries;
-        status = tf_candidate(f, &kernel, f->firings, f->firing_len);
+    if (status == TF_CONTINUE && !f->unmet) {
+        status = TF_ERROR;
+        if (tf_rest_on(f)) {
+            TfEntries kernel = f->entries;
+            status = tf_candidate(f, &kernel, f->firings, f->firing_len);
+        }
+        f->entries.len = met;
     }
-    f->all = NULL;
+    tf_end_extension(f, &mark, f->host->reads && f->candidate_len > candidates);
     tf_firings_free(f->firings, f->firing_len);
     free(f->firings);
     f->firings = saved_firings;
@@ -3357,15 +3425,47 @@ static bool tf_collect_vars(Atom *e, Atom ***vars, size_t *len, size_t *cap) {
     return true;
 }
 
-/* The tuple of the variables RESOLVED, a let's code under the firing's
- * bindings, still holds: the ones its evaluation may bind. */
-static Atom *tf_unbound_tuple(TfFire *f, Atom *resolved) {
+/* The tuple of the variables ATOM holds. Of a let's code under the
+ * firing's bindings, those are the ones its evaluation may bind. */
+static Atom *tf_variable_tuple(TfFire *f, Atom *atom) {
     Atom **vars = NULL;
     size_t len = 0u, cap = 0u;
-    Atom *tuple = tf_collect_vars(resolved, &vars, &len, &cap)
+    Atom *tuple = tf_collect_vars(atom, &vars, &len, &cap)
         ? atom_expr(f->scratch, vars, (CettaExprLen)len) : NULL;
     free(vars);
     return tuple;
+}
+
+/* The variables of the code of the let at AT that the rest of the rule names:
+ * an answer is its value and what it gave these. Any other variable of the
+ * code is the code's own business. */
+static Atom *tf_open_variables(TfFire *f, size_t at) {
+    TfConjunct *let = &f->plan.items[at];
+    if (let->open) return let->open;
+    Atom **code = NULL, **rest = NULL;
+    size_t code_len = 0u, code_cap = 0u, rest_len = 0u, rest_cap = 0u;
+    Atom *ends[] = {f->template_atom, f->destination ? f->destination->space_ref : NULL};
+    bool ok = tf_collect_vars(let->expression, &code, &code_len, &code_cap);
+    for (size_t i = 0u; ok && i < sizeof(ends) / sizeof(*ends); i++)
+        ok = !ends[i] || tf_collect_vars(ends[i], &rest, &rest_len, &rest_cap);
+    for (size_t i = 0u; ok && i < f->plan.len; i++) {
+        const TfConjunct *c = &f->plan.items[i];
+        Atom *parts[] = {c->space_ref, c->pattern, c->own ? NULL : c->collection,
+                         i == at ? NULL : c->expression};
+        for (size_t k = 0u; ok && k < sizeof(parts) / sizeof(*parts); k++)
+            ok = !parts[k] || tf_collect_vars(parts[k], &rest, &rest_len, &rest_cap);
+    }
+    size_t open = 0u;
+    for (size_t i = 0u; ok && i < code_len; i++)
+        for (size_t k = 0u; k < rest_len; k++)
+            if (var_id_eq(code[i]->var_id, rest[k]->var_id)) {
+                code[open++] = code[i];
+                break;
+            }
+    if (ok) let->open = atom_expr(f->scratch, code, (CettaExprLen)open);
+    free(code);
+    free(rest);
+    return let->open;
 }
 
 /* Ranks count copies within a joint alpha class, local to this one
@@ -3399,1478 +3499,1161 @@ static bool tf_let_rank(Arena *arena, TfLetClass **classes, size_t len,
     return true;
 }
 
-/* The classes of answers that come one by one: a power of two of buckets, and no
- * more classes than those. */
-typedef struct {
-    TfLetClass **buckets;
-    size_t width, len;
-} TfLetClasses;
-
-static bool tf_let_classes_rank(Arena *arena, TfLetClasses *of, Atom *answer, size_t *rank) {
-    if (of->len == of->width) {
-        size_t width = of->width ? of->width * 2u : 32u;
-        TfLetClass **buckets = arena_alloc(arena, width * sizeof(*buckets));
-        if (!buckets)
-            return false;
-        memset(buckets, 0, width * sizeof(*buckets));
-        for (size_t i = 0u; i < of->width; i++)
-            for (TfLetClass *c = of->buckets[i], *next; c; c = next) {
-                next = c->next;
-                TfLetClass **slot = &buckets[cetta_term_key_of_atom(c->answer) % width];
-                c->next = *slot;
-                *slot = c;
-            }
-        of->buckets = buckets;
-        of->width = width;
-    }
-    if (!tf_let_rank(arena, of->buckets, of->width, answer, rank))
-        return false;
-    of->len += *rank == 0u;
-    return true;
-}
-
 typedef struct {
     Atom *answer;
     size_t first;
 } TfLetGroup;
 
-/* Which of several things are noted, by a hash of each. */
-typedef struct {
-    struct TfNote {
-        uint64_t hash;
-        size_t entry;     /* one more than its index; zero: the slot is free */
-    } *slots;
-    size_t width, len;
-} TfNotes;
-
-/* Copies of an atom that a question has put into a space itself. */
-typedef struct {
-    Space *space;       /* as the program names it, and no copy, which ends with its step */
-    AtomId id;
-    uint64_t since;     /* a step of its journal, or of that of the step's copy; 0: the
-                         * step has ended (TfServiceRead.landed) */
-    int64_t then, now;  /* so many were there at that step, and after its own last one, */
-    uint64_t last;      /* which was this */
-    size_t walk;        /* see tf_rows_miss */
-    int64_t left;
-} TfOwnRow;
-
-/* It has taken a row that it had not put there. */
-typedef struct {
-    Space *space;
-    Atom *row;          /* NULL: no atom says it, as when all are replaced */
-    size_t at;          /* TfOwn.len then */
-    uint64_t step;      /* in the journal, or 0 */
-} TfOwnTake;
-
-/* What a question changes itself.  It is no news to its answers, each change by itself.
- * A firing is one moment, in which its questions follow one another: what a question
- * has itself ended, as it took the row, cannot hold as well when the rule fires, and so
- * is no condition from then on; all else that it has read has to hold. */
-typedef struct TfOwn {
-    size_t len;         /* so many changes */
-    TfOwnRow *rows;
-    TfOwnTake *takes;
-    SpaceOwnSteps *steps;   /* one for each journal */
-    size_t row_len, row_cap, take_len, take_cap, step_len, step_cap;
-    TfNotes row_at, step_at;
-    struct TfServiceRead *reads;    /* what its question has read last, */
-    bool joins;         /* and whether by several patterns at once */
-    size_t walks;
-    bool ended;         /* its step has: the rows were counted there for the last time */
-    bool happened;      /* its question has: see tf_question_happened */
-} TfOwn;
+/* ── What the code of a let read ──────────────────────────────────────────
+ * The commit comes after the code ran, and something the code read may have
+ * changed by then: another alternative of the same code, a firing of one of
+ * its answers or another thread can have written it.  An answer rests on
+ * what was read on its own path of the search (read_log.h), and the commit
+ * asks of each such reading that no one else changed it since.  What the
+ * path wrote itself does not count: a clock's tick reads the time and
+ * replaces it, and stands although the time it read is over.
+ *
+ *  - A path that read a state's value and then replaced that very value
+ *    asks nothing more of it, and a value it had left there itself it knows.
+ *  - Of a space, no one else may have changed an atom the pattern can match.
+ *    A path that went on from one atom that a match met asks only for that
+ *    copy, until it removes the copy itself.
+ *  - A location that had no space must have none still, or one in which the
+ *    pattern matches nothing.
+ *  - Evaluation reads the equations and declarations of its space.  They have
+ *    to be as they were read, or as the path's own writes left them.  Code
+ *    that did something has happened: it is not asked again, and definitions
+ *    that others change later leave its answer alone.
+ *  - A memoized or tabled function has the answer it gave until its memory
+ *    goes, whatever has become of what that answer was made of.
+ *  - A space that ended with the code that had it is changed by nobody.
+ *
+ * Where one of them no longer holds, code that only looked is asked again
+ * (tf_premise_again).
+ *
+ * Beside other branches the code runs inside a step, which writes to a copy
+ * in place of a space (CettaTransformHost.step_copy).  What was read of the
+ * space rests on both then: on the space, and on what the step has written to
+ * its copy.  The two are one subject here.
+ *
+ * Each reading and each write is noted once, and a note can stand on several
+ * paths.  The notes live as long as the attempt. */
+typedef struct TfLink {
+    struct TfLink *next;
+    uint64_t key;
+} TfLink;
 
 typedef struct {
+    TfLink **slots;
+    size_t len, cap;
+} TfTable;
+
+typedef struct TfNote TfNote;
+
+/* What one path wrote to a subject, as it is found from the path's end: a
+ * condition that names the run comes to know the writes before it too. */
+typedef struct {
+    uint64_t replaced;          /* by the earliest write found so far, */
+    const Space *in;            /* in this one, of a space and its copies */
+    const TfNote *last;         /* the last of the writes that follow that one
+                                 * without anyone else's between them */
+    const SpaceEntry *edits;    /* where the journal of a space that the path
+                                 * has made itself goes on */
+    SpaceEntrySteps *steps;     /* of a space: all of them, the latest first */
+    size_t len, cap, sorted;
+} TfRun;
+
+/* A space, its program, a state, a named state, or a location that had no
+ * space. */
+typedef struct {
+    TfLink link;
+    TfKind kind;                /* TF_PROBE, TF_PROGRAM, TF_STATE, TF_NAMED
+                                 * or TF_MEMORY */
+    const void *thing;          /* the space, as the program names it, the cell
+                                 * or the registry; NULL for a location or the
+                                 * memory */
+    Atom *name;                 /* of a location or a named state */
+    TfTable patterns, copies;
+    const TfNote *wrote;        /* the latest write */
+    /* Of a space, the steps that the code has made in its journal since the
+     * last write that was published; PARTED where others' lie between them. */
+    SpaceEntrySteps steps;
+    bool parted;
+    bool over;                  /* the space has ended */
+    /* Of a program, the revision its space had when it was last seen, and how
+     * many changes it had had then (tf_program). */
+    uint64_t revision, serial;
+    /* Of the path being read: what is sure to be its own, and a part of what
+     * was joined to it (cetta_read_log_back).  OPEN is one more than the
+     * place of the condition for a value that an earlier write of the path
+     * may have left. */
+    struct TfNow {
+        uint32_t walk, part;
+        TfRun *run;
+        size_t open;
+    } now[2];
+} TfSubject;
+
+/* Readings of a subject by one pattern, or of all of it. */
+typedef struct {
+    TfLink link;
+    Atom *pattern;              /* NULL for all */
+    TfNote *latest;
+    uint32_t let;               /* a reading is the condition AT of this let */
+    size_t at;
+} TfPattern;
+
+/* A reading, or a write (BY is NULL). */
+struct TfNote {
+    CettaReadReport report;     /* first */
+    TfSubject *of;
+    TfPattern *by;
+    uint64_t version;           /* what was read, or what the write replaced: a
+                                 * state's image, a name's or space's revision, 0
+                                 * where there was no space */
+    uint64_t left;              /* what the write left */
+    const TfKnowledge *known;   /* of a program: the permissions it ran by */
+    TfHeld *held;               /* the condition for a path that wrote nothing
+                                 * there */
+};
+
+/* The note of a space or a location. */
+typedef struct {
+    TfNote note;                /* first */
+    SpaceReadToken token;       /* as read, or as the write left it */
+    const SpaceEntry *edits;    /* of a reading, or of a write that made the
+                                 * space: where the space's journal goes on, or
+                                 * NULL where nobody can say what is written
+                                 * there */
+    uint64_t serial;            /* the journal's when it was read */
+    SpaceEntrySteps steps;      /* of a write, in that journal */
+    TfSubject *made;            /* the space a write gave the location */
+} TfSpaceNote;
+
+/* A copy of an atom that a match met and a path chose. */
+typedef struct {
+    TfLink link;
+    const TfNote *read;
+    AtomId atom;
+    uint64_t number;            /* the equal copies before it, and how many
+                                 * the path needs (CettaReadEntry) */
+    uint32_t let;               /* it is a condition of this let */
+    TfHeld *held;
+} TfChosen;
+
+struct TfHeld {
+    const TfNote *read;         /* NULL: it does not hold any more */
+    const TfNote *end;          /* how the path itself left what was read, with
+                                 * no one else's write between; else READ */
+    TfRun *own;                 /* what the path wrote there, or NULL */
+    const TfChosen *chosen;     /* the copy that is all it rests on, or NULL */
+    /* Of a space: as it was when it was read, or when this was last found to
+     * hold.  What came before is not looked at again. */
+    SpaceReadToken token;
+    const SpaceEntry *edits;
+    size_t before, needed;      /* of the copies equal to the chosen one; none
+                                 * is needed once the path has removed it */
+};
+
+typedef struct {
+    TfHeld *held;               /* NULL where a write of the path left it */
+    size_t other;               /* one more than the place of a later let's
+                                 * condition for the same value of a state */
+} TfCondition;
+
+/* What the code of a rule's lets reads and writes, on the paths to the
+ * rule's matches.  The first let asked keeps the record. */
+typedef struct TfReads {
+    CettaEvalReadScope scope;
+    TfFire *fire;
+    const Registry *registry;   /* of the names the code reads */
+    TfTable subjects;
+    bool asking;                /* a let's code runs, not the walk after it */
+    CettaReadPath begun;        /* where that code began */
+    /* The conditions on the path to a match, by let (tf_rest_on).  The last
+     * path read was RESTED, when the log had had RESTED_LOG entries and the
+     * walk went on from RESTED_LET.  FIRST is where those of the let being
+     * read begin; WALKS and LETS count the paths and lets read. */
+    TfCondition *conditions;
+    size_t len, cap, first;
+    const struct TfLetWalk *rested_let;
+    CettaReadPath rested;
+    uint64_t rested_log;
+    uint32_t walks, lets;
+} TfReads;
+
+typedef struct TfLetWalk {
     TfFire *fire;
     const TfConjunct *conjunct;
     Atom *resolved, *unbound;
     size_t at, slot;
+    Atom *arguments;        /* of the question asked again (tf_keep_answer) */
     bool integer_test;
+    bool did;               /* the code has done something, so far */
+    CettaEvalOnlyLooks *looks; /* it is asked again, and may only look */
     TfLetGroup *groups;
     size_t len, cap;
     TfStatus status;
-    CettaEvalReadScope reads;
-    TfNotes notes;
-    TfOwn *own;
-    TfAsking asking;
-    TfLetClasses projections;
+    TfReads record;         /* of the first let */
+    CettaEvalAnswerPaths paths, *enclosing; /* what each answer rests on
+                             * (read_log.h), and the same of the let whose
+                             * code waits */
+    CettaReadMark mark;
+    CettaReadPath waiting;  /* where that let's code began */
+    size_t candidates;      /* kept before this let's code ran */
+    bool extension;
+    /* While the walk goes on from an answer: the let before this one, where
+     * this let's code began, the path to the answer, the answer as it is
+     * asked again, and the answer's conditions. */
+    struct TfLetWalk *outer;
+    CettaReadPath begun, path;
+    Atom *kept;
+    size_t from, to;
 } TfLetWalk;
 
-/* HE collects the whole answer bag before running the continuations.
- * Count only the visible answers preceding the read. An unresolved
- * representation keeps the observation conservatively. */
-static CettaCount tf_prior_replies(const TfLetWalk *walk) {
-    const OutcomeSet *bag = walk->reads.delivered;
-    CettaCount prior = 0u;
-    if (bag) {
-        for (CettaCount i = 0; i < bag->len; ++i) {
-            const Outcome *out = &bag->items[i];
-            if (out->kind != CETTA_OUTCOME_INLINE || !out->atom) break;
-            if (!atom_is_empty(out->atom)) ++prior;
-        }
-    }
-    return prior;
+/* A revision that ran out of numbers names nothing. */
+static inline bool tf_same(uint64_t left, uint64_t right) {
+    return left == right && left != UINT64_MAX;
 }
 
-/* Follow SPACE from now on, as long as READS are kept.  NULL: out of memory. */
-static const SpaceEntry *tf_direct_open(TfDirectRead **reads, Arena *arena, Space *space) {
-    TfDirectRead *link = *reads;
+static inline TfLink *tf_table_find(const TfTable *table, uint64_t key) {
+    return table->cap ? table->slots[key & (table->cap - 1u)] : NULL;
+}
+
+static bool tf_table_add(Arena *arena, TfTable *table, uint64_t key, TfLink *link) {
+    if (table->len == table->cap) {
+        size_t cap = table->cap ? table->cap * 2u : 4u;
+        TfLink **slots = cap <= SIZE_MAX / sizeof(*slots)
+            ? arena_alloc(arena, cap * sizeof(*slots)) : NULL;
+        if (!slots) return false;
+        memset(slots, 0, cap * sizeof(*slots));
+        for (size_t i = 0u; i < table->cap; ++i)
+            for (TfLink *next, *l = table->slots[i]; l; l = next) {
+                next = l->next;
+                l->next = slots[l->key & (cap - 1u)];
+                slots[l->key & (cap - 1u)] = l;
+            }
+        table->slots = slots;
+        table->cap = cap;
+    }
+    link->key = key;
+    link->next = table->slots[key & (table->cap - 1u)];
+    table->slots[key & (table->cap - 1u)] = link;
+    table->len++;
+    return true;
+}
+
+/* Room for one more after LEN items of SIZE bytes. */
+static bool tf_room(Arena *arena, void **items, size_t *cap, size_t len, size_t size) {
+    if (len < *cap) return true;
+    size_t more = *cap ? *cap * 2u : 4u;
+    void *grown = more <= SIZE_MAX / size ? arena_alloc(arena, more * size) : NULL;
+    if (!grown) return false;
+    if (len) memcpy(grown, *items, len * size);
+    *items = grown;
+    *cap = more;
+    return true;
+}
+
+/* Follow SPACE from now on, as long as F's attempt lives.  NULL: out of memory. */
+static const SpaceEntry *tf_direct_open(TfFire *f, Space *space) {
+    TfDirectRead *link = f->direct;
     for (int looked = 0; link && link->entry.space != space && looked < 16; looked++)
         link = link->next;
     if (link && link->entry.space == space && !space_entry_written(&link->entry))
         return &link->entry;
-    link = arena_alloc(arena, sizeof(*link));
+    link = arena_alloc(f->scratch, sizeof(*link));
     if (!link) return NULL;
     link->entry = (SpaceEntry){0};
     if (!space_entry_open(space, &link->entry)) return NULL;
-    link->next = *reads;
-    *reads = link;
+    link->next = f->direct;
+    f->direct = link;
     return &link->entry;
 }
 
-/* Two elements that disagree show at sight that ROW does not answer PATTERN.
- * The outer expression of a private list cell is not its logical shape. */
-static bool tf_elements_disagree(Atom *p, Atom *q) {
-    return p->kind != ATOM_VAR && p->kind != ATOM_EXPR &&
-        q->kind != ATOM_VAR && q->kind != ATOM_EXPR && !atom_eq(p, q);
-}
-
-static bool tf_row_misses(Atom *pattern, Atom *row) {
-    /* A space that answers for the atoms it holds disagrees with none at sight. */
-    if (g_match_spaces_custom || atom_is_carrier(row) || atom_is_carrier(pattern))
-        return false;
-    if (pattern->kind != ATOM_EXPR || row->kind != ATOM_EXPR)
-        return tf_elements_disagree(pattern, row);
-    if (row->expr.len != pattern->expr.len) return true;
-    for (CettaExprIndex i = 0; i < pattern->expr.len; ++i)
-        if (tf_elements_disagree(pattern->expr.elems[i], row->expr.elems[i])) return true;
-    return false;
-}
-
-/* Whether the stored ROW, with variables of its own in SCOPE, answers PATTERN, as F's
- * reads find it, under the VALUES so far, to which it adds. */
-static CettaMatchCompletion tf_row_met(const TfFire *f, Arena *arena, CettaFrameIdentityScope *scope,
-                                       Atom *pattern, Atom *row, BindingsBuilder *values) {
-    if (tf_row_misses(pattern, row)) return CETTA_MATCH_REFUTED;
-    CettaFrameIdentity epoch = CETTA_FRAME_IDENTITY_NONE;
-    if (atom_has_vars(row) && !cetta_frame_identity_scope_try(scope, &epoch))
-        return CETTA_MATCH_INCOMPLETE;
-    if (f->host->dialect != CETTA_TRANSFORM_DIALECT_PETTA || !petta_semantics_open_cons_built())
-        return match_atoms_epoch_builder_checked(pattern, row, values, arena, epoch, UINT64_MAX);
-    if (atom_has_vars(row) && !(row = atom_freshen_epoch(arena, row, epoch)))
-        return CETTA_MATCH_INCOMPLETE;
-    return petta_semantics_match_lowered_head(arena, pattern, row, values)
-        ? CETTA_MATCH_MATCHED : CETTA_MATCH_REFUTED;
-}
-
-static CettaMatchCompletion tf_row_answers(const TfFire *f, Atom *pattern, Atom *row) {
-    if (tf_row_misses(pattern, row)) return CETTA_MATCH_REFUTED;
-    CETTA_FRAME_IDENTITY_SCOPE(scope);
-    Arena arena;
-    arena_init_detached(&arena);
-    CettaMatchCompletion found = CETTA_MATCH_INCOMPLETE;
-    BindingsBuilder values;
-    if (bindings_builder_init(&values, NULL)) {
-        found = tf_row_met(f, &arena, &scope, pattern, row, &values);
-        bindings_builder_free(&values);
-    }
-    arena_free(&arena);
-    return found;
-}
-
-/* The two sides of a change part where the comparison gives up: what OTHERS change may
- * then have met PATTERN (tf_others_miss), and what the question changes ITSELF has not,
- * so that either way the answer is refused and never fires on something that went. */
-static bool tf_itself_meets(const TfFire *f, Atom *pattern, Atom *row) {
-    return !pattern || !row || tf_row_answers(f, pattern, row) == CETTA_MATCH_MATCHED;
-}
-
-/* ── What a question changes itself (TfOwn) ────────────────────────────── */
-
-/* Equal atoms, but for the names of their variables, have one key. */
-static uint64_t tf_atom_key(Atom *atom) {
-    return atom_has_vars(atom) ? cetta_term_key_of_atom(atom) : atom_hash(atom);
-}
-
-static uint64_t tf_note_hash(uint64_t hash, const Space *space, Atom *pattern) {
-    hash = (hash ^ (uint64_t)(uintptr_t)space) * UINT64_C(0x9e3779b97f4a7c15);
-    return (hash ^ (hash >> 29u) ^ (pattern ? tf_atom_key(pattern) : 0u)) *
-        UINT64_C(0xbf58476d1ce4e5b9);
-}
-
-/* The next slot of HASH after *AT looks. */
-static struct TfNote *tf_note_slot(const TfNotes *notes, uint64_t hash, size_t *at) {
-    struct TfNote *slot;
-    do
-        slot = &notes->slots[((hash >> 32u) + (*at)++) & (notes->width - 1u)];
-    while (slot->entry && slot->hash != hash);
-    return slot;
-}
-
-/* One more than the index that NOTES has next for HASH after *AT looks, or 0. */
-static size_t tf_noted(const TfNotes *notes, uint64_t hash, size_t *at) {
-    return notes->slots ? tf_note_slot(notes, hash, at)->entry : 0u;
-}
-
-/* What has the index LEN - 1 is found by HASH from now on. */
-static bool tf_note_keep(TfNotes *notes, Arena *arena, uint64_t hash, size_t len) {
-    if (notes->len * 2u >= notes->width) {
-        TfNotes grown = {.width = notes->width ? notes->width * 2u : 16u, .len = notes->len};
-        grown.slots = arena_alloc(arena, grown.width * sizeof(*grown.slots));
-        if (!grown.slots) return false;
-        memset(grown.slots, 0, grown.width * sizeof(*grown.slots));
-        for (size_t i = 0u, at; i < notes->width; i++) {
-            if (!notes->slots[i].entry) continue;
-            struct TfNote *slot;
-            for (at = 0u; (slot = tf_note_slot(&grown, notes->slots[i].hash, &at))->entry;) {}
-            *slot = notes->slots[i];
-        }
-        *notes = grown;
-    }
-    struct TfNote *slot;
-    for (size_t at = 0u; (slot = tf_note_slot(notes, hash, &at))->entry;) {}
-    *slot = (struct TfNote){hash, len};
-    notes->len++;
-    return true;
-}
-
-/* ITEMS, of SIZE bytes each, with room for one more than LEN, or NULL. */
-static void *tf_room(Arena *arena, void *items, size_t len, size_t *cap, size_t size) {
-    if (len < *cap)
-        return items;
-    size_t wider = *cap ? *cap * 2u : 8u;
-    void *room = wider <= SIZE_MAX / size ? arena_alloc(arena, wider * size) : NULL;
-    if (room && len)
-        memcpy(room, items, len * size);
-    if (room)
-        *cap = wider;
-    return room;
-}
-
-/* What OWN says of the atom ID in SPACE, or NULL. */
-static TfOwnRow *tf_own_says(const TfOwn *own, const Space *space, AtomId id) {
-    if (!own || !own->row_len)
-        return NULL;
-    uint64_t hash = tf_note_hash(id, space, NULL);
-    for (size_t at = 0u, found; (found = tf_noted(&own->row_at, hash, &at));) {
-        TfOwnRow *its = &own->rows[found - 1u];
-        if (its->space == space && its->id == id)
-            return its;
-    }
-    return NULL;
-}
-
-/* Its own steps in the journal that has the step SERIAL, or NULL. */
-static SpaceOwnSteps *tf_own_steps(const TfOwn *own, uint64_t serial) {
-    if (!own || !own->step_len)
-        return NULL;
-    uint64_t hash = tf_note_hash(serial >> 32u, NULL, NULL);
-    for (size_t at = 0u, found; (found = tf_noted(&own->step_at, hash, &at));)
-        if (own->steps[found - 1u].generation == serial >> 32u)
-            return &own->steps[found - 1u];
-    return NULL;
-}
-
-/* CHANGE, which the journal has as a step, is one of its own.  NULL: out of memory. */
-static const SpaceOwnSteps *tf_own_step(TfOwn *own, Arena *arena, SpaceOwnSteps *steps,
-                                        const SpaceChange *change) {
-    const uint64_t serial = change->serial;
-    if (!steps) {
-        steps = tf_room(arena, own->steps, own->step_len, &own->step_cap, sizeof(*steps));
-        if (!steps)
-            return NULL;
-        own->steps = steps;
-        steps = &own->steps[own->step_len++];
-        *steps = (SpaceOwnSteps){.generation = serial >> 32u};
-        if (!tf_note_keep(&own->step_at, arena, tf_note_hash(serial >> 32u, NULL, NULL),
-                          own->step_len))
-            return NULL;
-    }
-    if (change->kept) {
-        if (steps->lost[1] != change->kept)
-            steps->lost[0] = change->kept;
-        steps->lost[1] = serial;
-    }
-    if (steps->len && steps->runs[steps->len - 1u][1] + 1u == serial) {
-        steps->runs[steps->len - 1u][1] = serial;
-        return steps;
-    }
-    void *runs = tf_room(arena, steps->runs, steps->len, &steps->cap, sizeof(*steps->runs));
-    if (!runs)
-        return NULL;
-    steps->runs = runs;
-    steps->runs[steps->len][0] = steps->runs[steps->len][1] = serial;
-    steps->len++;
-    return steps;
-}
-
-static TfOwn *tf_own(TfLetWalk *walk) {
-    if (!walk->own && (walk->own = arena_alloc(walk->fire->scratch, sizeof(*walk->own))))
-        *walk->own = (TfOwn){0};
-    return walk->own;
-}
-
-/* Whether TAKE came before READ was judged last, or before the step SERIAL. */
-static bool tf_take_before(const TfOwnTake *take, const TfServiceRead *read, uint64_t serial) {
-    return take->at <= read->passed ||
-        (take->step >> 32u == serial >> 32u && take->step < serial);
-}
-
-/* ── Several patterns asked for at once ────────────────────────────────── */
-
-/* Whether READ, a leg, asked for a row: the legs before it had found the values with
- * which the row answers it.  The search goes from the row back to them. */
-typedef struct {
-    const TfFire *f;
-    TfServiceRead *read;
-    Atom *just;           /* NULL, or the row, which is a pattern: did it ask for just that? */
-    uint64_t serial;      /* the step with which others have changed the row */
-    Arena arena;
-    CettaFrameIdentityScope *scope;
-    BindingsBuilder values;
-    Atom **met;           /* the row that each leg before it had found */
-} TfLegAsked;
-
-static bool tf_asked_before(const TfFire *f, TfServiceRead *read, const Space *space,
-                            Atom *asked);
-
-/* The leg has asked for the row with the rows that were MET.  Whether that counts: neither
- * had the question ended it itself, as it took a row, nor had it asked for the same before. */
-static bool tf_leg_counts(TfLegAsked *q) {
-    TfServiceRead *read = q->read;
-    const TfOwn *own = read->own;
-    BindingsBuilder values;
-    if ((!q->just && (!own || !own->take_len)) || !bindings_builder_init(&values, NULL))
-        return !q->just;
-    bool known = true;
-    for (size_t i = 0u; known && i < read->leg; i++)
-        known = tf_row_met(q->f, &q->arena, q->scope, read->legs->patterns->expr.elems[i],
-                           q->met[i], &values) == CETTA_MATCH_MATCHED;
-    Atom *asked = known ? bindings_apply_if_vars(bindings_builder_bindings(&values), &q->arena,
-                                                 read->pattern) : NULL;
-    const Space *space = tf_named_space(read->token.space);
-    bool counts = q->just ? asked && atom_alpha_eq(asked, q->just) : true;
-    for (size_t i = read->looked; !q->just && asked && counts && i < own->take_len; i++) {
-        const TfOwnTake *take = &own->takes[i];
-        counts = take->space != space || !tf_take_before(take, read, q->serial) ||
-            !tf_itself_meets(q->f, asked, take->row);
-    }
-    if (!q->just && asked && counts)
-        counts = !tf_asked_before(q->f, read, space, asked);
-    bindings_builder_free(&values);
-    return counts;
-}
-
-static CettaMatchCompletion tf_leg_search(TfLegAsked *q, size_t at) {
-    if (at == q->read->leg)
-        return tf_leg_counts(q) ? CETTA_MATCH_MATCHED : CETTA_MATCH_REFUTED;
-    const TfLeg *leg = &q->read->legs->at[at];
-    ArenaMark origin = arena_mark(&q->arena);
-    Atom *pattern = bindings_apply_if_vars(bindings_builder_bindings(&q->values), &q->arena,
-                                           q->read->legs->patterns->expr.elems[at]);
-    Atom **rows = leg->rows;
-    CettaCount len = leg->row_len;
-    if (!pattern ||
-        (!rows && (!leg->since || !leg->since->space ||
-                   !space_guard_admits(leg->since->space, space_observation_mode(leg->since->space)) ||
-                   !space_entry_candidates(leg->since, pattern, &rows, &len))))
-        return CETTA_MATCH_INCOMPLETE;
-    CettaMatchCompletion asked = CETTA_MATCH_REFUTED;
-    for (CettaCount i = 0u; asked == CETTA_MATCH_REFUTED && i < len; i++) {
-        uint32_t mark = bindings_builder_save(&q->values);
-        ArenaMark row = arena_mark(&q->arena);
-        asked = tf_row_met(q->f, &q->arena, q->scope, pattern, rows[i], &q->values);
-        q->met[at] = rows[i];
-        if (asked == CETTA_MATCH_MATCHED)
-            asked = tf_leg_search(q, at + 1u);
-        bindings_builder_rollback(&q->values, mark);
-        arena_reset(&q->arena, row);
-    }
-    if (rows != leg->rows)
-        free(rows);
-    arena_reset(&q->arena, origin);
-    return asked;
-}
-
-/* Whether the leg READ asked for ROW, and that counts.  INCOMPLETE: it cannot be told what
- * the legs before had found. */
-static CettaMatchCompletion tf_leg_asked(const TfFire *f, TfServiceRead *read, Atom *row,
-                                         Atom *just, uint64_t serial) {
-    CETTA_FRAME_IDENTITY_SCOPE(scope);
-    TfLegAsked q = {.f = f, .read = read, .just = just, .serial = serial, .scope = &scope};
-    arena_init_detached(&q.arena);
-    CettaMatchCompletion asked = CETTA_MATCH_INCOMPLETE;
-    q.met = arena_alloc(&q.arena, (read->leg + 1u) * sizeof(*q.met));
-    if (q.met && bindings_builder_init(&q.values, NULL)) {
-        asked = tf_row_met(f, &q.arena, &scope, read->pattern, row, &q.values);
-        if (asked == CETTA_MATCH_MATCHED)
-            asked = tf_leg_search(&q, 0u);
-        bindings_builder_free(&q.values);
-    }
-    arena_free(&q.arena);
-    return asked;
-}
-
-/* Whether the question had asked SPACE for just ASKED before READ, alone or with the
- * values that a leg gets.  That is a condition, or the question has ended it itself. */
-static bool tf_asked_before(const TfFire *f, TfServiceRead *read, const Space *space,
-                            Atom *asked) {
-    const TfOwn *own = read->own;
-    if (!asked || !own || !own->take_len || !own->joins)
-        return false;
-    read->again = true;
-    bool before = false;
-    for (TfServiceRead *at = read->before; at && !before; at = at->before) {
-        if (!at->pattern || (!at->legs && !read->legs) || tf_named_space(at->token.space) != space)
-            continue;
-        before = at->legs ? tf_leg_asked(f, at, asked, asked, 0u) == CETTA_MATCH_MATCHED
-                          : atom_alpha_eq(at->pattern, asked);
-    }
-    return before;
-}
-
-/* A READ of SPACE that is judged: rows that others have changed. */
-typedef struct {
-    TfFire *f;
-    TfServiceRead *read;
-    const Space *space;     /* as the program names it */
-    bool ended;             /* the question had ended READ itself before they did */
-} TfJudged;
-
-static bool tf_others_miss(void *raw, Atom *pattern, Atom *row) {
-    return tf_row_answers(((const TfJudged *)raw)->f, pattern, row) == CETTA_MATCH_REFUTED;
-}
-
-/* Others' step SERIAL with a ROW that answers PATTERN is nothing that READ asked for, or
- * nothing any more. */
-static bool tf_others_pass(void *raw, Atom *pattern, Atom *row, uint64_t serial) {
-    TfJudged *judged = raw;
-    TfServiceRead *read = judged->read;
-    const TfOwn *own = read->own;
-    if (read->legs)
-        return tf_leg_asked(judged->f, read, row, NULL, serial) == CETTA_MATCH_REFUTED;
-    for (; own && !read->ended && read->looked < own->take_len; read->looked++) {
-        const TfOwnTake *take = &own->takes[read->looked];
-        if (take->space == judged->space && tf_itself_meets(judged->f, pattern, take->row))
-            read->ended = read->looked + 1u;
-    }
-    bool passes = (read->ended && tf_take_before(&own->takes[read->ended - 1u], read, serial)) ||
-        tf_asked_before(judged->f, read, judged->space, pattern);
-    judged->ended |= passes;
-    return passes;
-}
-
-static int64_t tf_own_copies(void *raw, AtomId id, uint64_t *at) {
-    const TfJudged *judged = raw;
-    const TfServiceRead *read = judged->read;
-    const TfOwnRow *its = tf_own_says(read->own, judged->space, id);
-    if (!its)
-        return 0;
-    const uint64_t since = its->since ? its->since : read->landed;
-    const int64_t then = its->since ? its->then : its->now;
-    if (since >> 32u == *at >> 32u) {
-        if (since > *at)
-            return 0;
-        *at = since;
-        return then;
-    }
-    /* They were there when the step that is asked copied the space. */
-    *at = *at >> 32u << 32u;
-    return space_own_copies(judged->space, id, tf_own_steps(read->own, since), since, then,
-                            UINT64_MAX);
-}
-
-/* Whether nothing that others have changed since SINCE is news to READ; *RANK: see
- * tf_service_current. */
-static inline __attribute__((always_inline)) bool tf_others_left(TfFire *f, TfServiceRead *read,
-        const SpaceEntry *since, size_t *rank) {
-    static const SpaceEntryReader question = {tf_others_miss, tf_own_copies, tf_others_pass};
-    TfJudged judged = {f, read, tf_named_space(since->space), false};
-    if (!space_entry_pattern_current(since, read->pattern, rank,
-                                     tf_own_steps(read->own, since->serial), &question, &judged))
-        return false;
-    read->over |= judged.ended;
-    return true;
-}
-
-/* Whether SPACE, of which READ has seen nothing, has no row that answers it but those
- * that the question has put there itself. */
-static __attribute__((noinline, cold)) bool tf_rows_miss(TfFire *f, TfServiceRead *read,
-                                                         Space *space) {
-    TfJudged judged = {f, read, tf_named_space(space), false};
-    TfOwn *own = read->own;
-    const size_t walk = ++own->walks;
-    const SpaceEntry *now = own->row_len ? tf_direct_open(&f->direct, f->scratch, space) : NULL;
-    const SpaceReadToken moment = space_read_token(space);
-    CettaIndex length = space_length64(space);
-    for (CettaIndex i = 0u; i < length; ++i) {
-        if (!tf_spend(f)) return false;
-        Atom *row = space_get_at64(space, i);
-        if (!row) return false;
-        if (read->pattern && tf_others_miss(&judged, read->pattern, row)) continue;
-        TfOwnRow *its = now ? tf_own_says(own, judged.space, space_get_atom_id_at64(space, i))
-                            : NULL;
-        if (its && its->walk != walk) {
-            uint64_t since = now->serial;
-            its->walk = walk;
-            its->left = tf_own_copies(&judged, its->id, &since);
-            its->left = space_own_copies(space, its->id, tf_own_steps(own, since), since,
-                                         its->left, UINT64_MAX);
-        }
-        if ((!its || its->left-- <= 0) && !tf_others_pass(&judged, read->pattern, row, 0u))
-            return false;
-    }
-    return space_read_token_is_current(moment);
-}
-
-/* What SPACE, a plain one, has for PATTERN now is kept with LEG. */
-static bool tf_leg_rows(TfFire *f, TfLeg *leg, Space *space, Atom *pattern) {
-    CettaIndex *found = NULL;
-    CettaCount len = space_match_candidates64(space, pattern, &found);
-    leg->rows = arena_alloc(f->scratch, (len + 1u) * sizeof(*leg->rows));
-    bool kept = leg->rows != NULL;
-    for (CettaIndex i = 0u; kept && i < len; i++) {
-        Atom *row = space_match_candidate_at64(space, found[i]);
-        if (row && tf_row_misses(pattern, row)) continue;
-        kept = row && (leg->rows[leg->row_len++] = atom_deep_copy(f->scratch, row));
-    }
-    free(found);
-    return kept;
-}
-
-/* The question has read E, which is a condition of its answers. */
-static bool tf_question_notes(TfLetWalk *walk, TfEntry e) {
-    TfFire *f = walk->fire;
-    e.first_reply = tf_prior_replies(walk);
-    f->conditions_kept = true;
-    if (e.access == TF_PROBE) {
-        e.observation->before = walk->own->reads;
-        walk->own->reads = e.observation;
-        walk->own->joins = walk->own->joins || e.observation->legs;
-    }
-    return tf_entries_push(&f->entries, e);
-}
-
-/* The question has read E, a state, or has only SET it. */
-static bool tf_question_notes_state(TfLetWalk *walk, TfEntry e, bool set) {
-    e.fate = arena_alloc(walk->fire->scratch, sizeof(*e.fate));
-    if (!e.fate)
-        return false;
-    *e.fate = set ? TF_SET : TF_RESTS;
-    return tf_question_notes(walk, e);
-}
-
-/* The question of WALK reads at EDITS, with all that it has changed so far. */
-static bool tf_service_begins(TfLetWalk *walk, TfServiceRead *read, const SpaceEntry *edits) {
-    TfOwn *own = tf_own(walk);
-    if (!own)
-        return false;
-    read->edits = edits;
-    read->own = own;
-    read->passed = own->len;
-    read->looked = own->take_len;
-    return true;
-}
-
-/* E notes what is read of SPACE, or where a step's copy stands for it, by PATTERN, or
- * without one.  Asked for again it is no other condition, also where the question has
- * changed something there itself. */
-static bool tf_note_is(const TfEntry *e, const Space *space, Atom *pattern) {
-    const TfServiceRead *seen = e->observation;
-    if (tf_named_space(e->space) != tf_named_space(space) || seen->legs) return false;
-    return pattern ? seen->pattern && atom_alpha_eq(seen->pattern, pattern) : !seen->pattern;
-}
-
-/* E notes one of the LEN patterns that are ASKED for at once, the tuple PATTERNS. */
-static bool tf_note_is_of(const TfEntry *e, const CettaEvalReadLeg *asked, size_t len,
-                          Atom *patterns) {
-    const TfLegs *legs = e->observation->legs;
-    bool same = legs && legs->patterns->expr.len == len;
-    for (size_t i = 0u; same && i < len; i++)
-        same = tf_named_space(legs->at[i].space) == tf_named_space(asked[i].read.space);
-    return same && atom_alpha_eq(legs->patterns, patterns);
-}
-
-/* What the legs before the last find can lead them elsewhere now than E notes. */
-static bool tf_legs_lead_on(const TfEntry *e, const CettaEvalReadLeg *asked, size_t len) {
-    const TfLeg *legs = e->observation->legs->at;
-    bool written = false;
-    for (size_t i = 0u; !written && i + 1u < len; i++)
-        written = legs[i].since && (legs[i].since->space != asked[i].read.space ||
-                                    space_entry_written(legs[i].since));
-    return written;
-}
-
-/* The next entry of HASH after *AT looks, or NULL. */
-static const TfEntry *tf_noted_entry(const TfLetWalk *walk, uint64_t hash, size_t *at) {
-    size_t entry = tf_noted(&walk->notes, hash, at);
-    return entry ? &walk->fire->entries.items[entry - 1u] : NULL;
-}
-
-/* The question's last entry is found by HASH from now on, in place of WAS, if any, which
- * is one more than the index of another. */
-static bool tf_entry_keep(TfLetWalk *walk, uint64_t hash, size_t was) {
-    const size_t last = walk->fire->entries.len;
-    struct TfNote *slot;
-    for (size_t at = 0u; was && (slot = tf_note_slot(&walk->notes, hash, &at))->entry;)
-        if (slot->entry == was) {
-            slot->entry = last;
-            return true;
-        }
-    return tf_note_keep(&walk->notes, walk->fire->scratch, hash, last);
-}
-
-/* Whether the answers of a pattern are the rows SPACE has. */
+/* Whether the answers of a pattern are the atoms SPACE has. */
 static bool tf_space_answers_by_rows(const Space *space) {
     return (!space->overlay_base || space_layer_has_cursor(space)) &&
         space->match_backend.kind == SPACE_ENGINE_NATIVE && !space_reads_type_evidence(space);
 }
 
-/* Whether what F's question asks of SPACE by PATTERN is noted as that and not as all. */
-static bool tf_notes_part(const TfFire *f, const Space *space, Atom *pattern) {
-    return pattern && !tf_is_comma(pattern) && tf_space_answers_by_rows(space) &&
-        !f->host->logic;
-}
-
-/* A service can read a space that never appeared in a source pattern.
- * Retain those reads with the discharged premise, including a failed
- * lookup. A nested continuation gets its own scope. */
-static bool tf_question_reads(TfLetWalk *walk, SpaceReadToken read, Atom *pattern,
-                              bool copied) {
-    TfFire *f = walk->fire;
-    if (!read.space) return true;
-    bool specific = tf_notes_part(f, read.space, pattern);
-    if (!specific) pattern = NULL;
-    uint64_t hash = tf_note_hash(0u, tf_named_space(read.space), pattern);
-    const TfEntry *e;
-    for (size_t at = 0u; (e = tf_noted_entry(walk, hash, &at));)
-        if (tf_note_is(e, read.space, pattern)) {
-            e->observation->copied = e->observation->copied && copied;
-            return true;
-        }
-    TfServiceRead *held = arena_alloc(f->scratch, sizeof(*held));
-    if (!held || !space_retain_in_arena(read.space, f->scratch)) return false;
-    *held = (TfServiceRead){.token = read, .copied = copied};
-    if (specific)
-        space_look_ask_matches(read.space, pattern);
-    CETTA_LOOK_COVER_WHERE(said, specific);
-    if (specific) {
-        held->pattern = atom_deep_copy(f->scratch, pattern);
-        if (!held->pattern) return false;
-        /* A direct projection can return one answer per occurrence. Its
-         * siblings can take different rows before this result is used. */
-        Atom *call = walk->resolved;
-        held->projected = call && call->kind == ATOM_EXPR && call->expr.len == 4u &&
-            atom_is_symbol(call->expr.elems[0], "match") &&
-            call->expr.elems[3]->kind == ATOM_VAR &&
-            atom_alpha_eq(call->expr.elems[2], pattern);
+/* The subject THING, or the one named NAME; when it is only sought and not
+ * known yet, or without memory, NULL.  The attempt keeps what it names. */
+static TfSubject *tf_subject(TfReads *reads, TfKind kind, const void *thing,
+                             Atom *name, bool sought) {
+    Arena *a = reads->fire->scratch;
+    if (kind == TF_PROBE || kind == TF_PROGRAM) thing = tf_named_space(thing);
+    uint64_t key = name ? cetta_term_key_of_atom(name) : (uint64_t)(uintptr_t)thing >> 4;
+    for (TfLink *l = tf_table_find(&reads->subjects, key); l; l = l->next) {
+        TfSubject *of = (TfSubject *)l;
+        if (l->key == key && of->kind == kind && of->thing == thing && !of->over &&
+            (!name || atom_eq(of->name, name))) return of;
     }
-    const SpaceEntry *edits = tf_direct_open(&f->direct, f->scratch, (Space *)read.space);
-    const bool current = edits && space_read_token_is_current(read);
-    /* A table can have read the whole before now: from then on nobody has followed it. */
-    if (!edits || (specific && !current) ||
-        !tf_service_begins(walk, held, current ? edits : NULL))
-        return false;
-    return tf_question_notes(walk, (TfEntry){.access = TF_PROBE,
-        .space = (Space *)read.space, .observation = held}) && tf_entry_keep(walk, hash, 0u);
+    if (sought) return NULL;
+    TfSubject *of = arena_alloc(a, sizeof(*of));
+    if (!of) return NULL;
+    *of = (TfSubject){.kind = kind, .thing = thing,
+                      .name = name ? atom_deep_copy(a, name) : NULL};
+    if (name ? !of->name : kind == TF_STATE
+            ? state_cell_lease_into(a, (StateCell *)thing) != STATE_CELL_HELD
+            : thing && !space_retain_in_arena(thing, a)) return NULL;
+    return tf_table_add(a, &reads->subjects, key, &of->link) ? of : NULL;
 }
 
-static bool tf_observe_match(void *raw, SpaceReadToken read, Atom *pattern) {
-    return tf_question_reads(raw, read, pattern, false);
+/* Two patterns that differ in the names of their variables read the same. */
+static TfPattern *tf_pattern(TfReads *reads, TfSubject *of, Atom *pattern) {
+    Arena *a = reads->fire->scratch;
+    uint64_t key = pattern ? cetta_term_key_of_atom(pattern) : 0u;
+    for (TfLink *l = tf_table_find(&of->patterns, key); l; l = l->next) {
+        TfPattern *by = (TfPattern *)l;
+        if (l->key == key && (pattern ? by->pattern && atom_alpha_eq(by->pattern, pattern)
+                                      : !by->pattern)) return by;
+    }
+    TfPattern *by = arena_alloc(a, sizeof(*by));
+    if (!by) return NULL;
+    *by = (TfPattern){.pattern = pattern ? atom_deep_copy(a, pattern) : NULL};
+    return (!pattern || by->pattern) && tf_table_add(a, &of->patterns, key, &by->link)
+        ? by : NULL;
+}
+
+static TfNote *tf_note(TfReads *reads, TfSubject *of, TfPattern *by,
+                       uint64_t version, uint64_t left) {
+    size_t size = of->kind == TF_PROBE ? sizeof(TfSpaceNote) : sizeof(TfNote);
+    TfNote *note = arena_alloc(reads->fire->scratch, size);
+    if (!note) return NULL;
+    memset(note, 0, size);
+    note->report.observer = &reads->scope;
+    note->report.wrote = !by;
+    note->of = of;
+    note->by = by;
+    note->version = version;
+    note->left = left;
+    if (by) by->latest = note;
+    return note;
+}
+
+/* The path the code is on made this reading or write. */
+static bool tf_report(TfReads *reads, TfNote *note) {
+    if (!note) return false;
+    cetta_read_log_report(reads->scope.log, &note->report);
+    return !reads->scope.log->failed;
+}
+
+/* The code that runs has reported NOTE on its path.  What an earlier let's
+ * code read is that let's condition, and none of this one's. */
+static bool tf_reported(const TfReads *reads, const TfNote *note) {
+    return note->report.place > reads->begun &&
+        cetta_read_log_holds(reads->scope.log, &note->report);
+}
+
+static bool tf_observe_version(TfReads *reads, TfSubject *of, uint64_t version) {
+    TfPattern *by = tf_pattern(reads, of, NULL);
+    if (!by) return false;
+    if (!by->latest || !tf_same(by->latest->version, version))
+        return tf_report(reads, tf_note(reads, of, by, version, 0u));
+    return tf_reported(reads, by->latest) ||
+        tf_report(reads, by->latest);
+}
+
+/* A state had this version, or was given another. */
+static bool tf_observe_value(TfReads *reads, TfSubject *of, uint64_t version,
+                             bool written, uint64_t left) {
+    if (!of) return false;
+    if (written) {
+        TfNote *note = tf_note(reads, of, NULL, version, left);
+        of->wrote = note;
+        return tf_report(reads, note);
+    }
+    if (of->wrote && tf_same(of->wrote->left, version) &&
+        cetta_read_log_made(reads->scope.log, &of->wrote->report)) return true;
+    return tf_observe_version(reads, of, version);
+}
+
+/* A state's image, by its number: a cell that is changed and changed back
+ * holds another one. */
+static bool tf_observe_state(void *raw, StateCell *cell, StateCellImage *image,
+                             StateCellImage *written) {
+    TfReads *reads = raw;
+    if (!reads->asking) return true;
+    return reads->scope.log && tf_observe_value(reads,
+        tf_subject(reads, TF_STATE, cell, NULL, false), state_cell_image_number(image),
+        written != NULL, state_cell_image_number(written));
+}
+
+/* PeTTa locations have a per-name revision. Two unrelated counters need not
+ * block one another. A registry of the question's own, as a parallel branch
+ * has one for its named states, ends with it. */
+static bool tf_observe_named(void *raw, Registry *registry, const Atom *name,
+                             uint64_t revision, bool written) {
+    TfReads *reads = raw;
+    if (!reads->asking || !reads->registry || reads->registry != registry) return true;
+    return reads->scope.log && tf_observe_value(reads,
+        tf_subject(reads, TF_NAMED, registry, (Atom *)name, false), revision,
+        written, written ? registry_state_revision(registry, name) : 0u);
+}
+
+/* A service can read a space that never appeared in a source pattern, and
+ * its reading counts even when it found nothing.  A match is noted each time
+ * it is asked, since its path may go on from one atom it met
+ * (cetta_read_log_choose). */
+static bool tf_observe_match(void *raw, SpaceReadToken read, Atom *pattern,
+                             const SpaceEntry *at) {
+    TfReads *reads = raw;
+    TfFire *f = reads->fire;
+    if (!reads->asking || !read.space) return true;
+    if (!reads->scope.log) return false;
+    bool itemized = tf_space_answers_by_rows(read.space) && !f->host->logic;
+    /* A query over parts reads by each of them, not by a pattern so headed. */
+    bool specific = itemized && pattern && !match_pattern_is_connective(pattern);
+    TfSubject *of = tf_subject(reads, TF_PROBE, read.space, NULL, false);
+    TfPattern *by = of ? tf_pattern(reads, of, specific ? pattern : NULL) : NULL;
+    if (!by) return false;
+    if (specific) space_look_ask_matches(read.space, pattern);
+    CETTA_LOOK_COVER_WHERE(asked, specific);
+    /* No revision names the space as it stood at AT, and what is written
+     * since changes the order in which its copies are met. */
+    uint64_t serial = at ? space_entry_serial((Space *)read.space) : 0u;
+    if (at) read.revision = UINT64_MAX;
+    TfSpaceNote *note = (TfSpaceNote *)by->latest;
+    if (note && note->token.instance_id == read.instance_id &&
+        note->token.base_dependency_epoch == read.base_dependency_epoch &&
+        (at ? note->token.revision == UINT64_MAX && note->edits &&
+              note->edits->serial == at->serial && note->serial == serial
+            : tf_same(note->token.revision, read.revision)))
+        return (!specific && tf_reported(reads, &note->note)) ||
+            tf_report(reads, &note->note);
+    note = (TfSpaceNote *)tf_note(reads, of, by, read.revision, 0u);
+    if (!note) return false;
+    note->token = read;
+    note->serial = serial;
+    if (itemized && at) {
+        TfDirectRead *link = arena_alloc(f->scratch, sizeof(*link));
+        if (!link || !space_entry_open((Space *)read.space, &link->entry)) return false;
+        /* The caller holds the journal from AT on. */
+        link->entry.serial = at->serial;
+        link->next = f->direct;
+        f->direct = link;
+        note->edits = &link->entry;
+    } else if (itemized) {
+        const SpaceEntry *edits = tf_direct_open(f, (Space *)read.space);
+        if (!edits) return false;
+        /* Another thread can write before the journal is held. */
+        if (space_read_token_is_current(read)) note->edits = edits;
+    }
+    return tf_report(reads, &note->note);
 }
 
 static bool tf_observe_reply(void *raw, SpaceReadToken read) {
-    return tf_question_reads(raw, read, NULL, false);
+    return tf_observe_match(raw, read, NULL, NULL);
 }
 
-/* The questions of F go by SPACE from here on: by its definitions or, COPIED, by all that
- * is there. */
-static bool tf_goes_by(TfFire *f, Space *space, bool copied) {
-    TfElsewhere *at = f->elsewhere;
-    while (at && (at->space != space || at->copied != copied))
-        at = at->next;
-    if (at)
-        return true;
-    at = arena_alloc(f->scratch, sizeof(*at));
-    if (!at || !space_retain_in_arena(space, f->scratch))
-        return false;
-    *at = (TfElsewhere){.space = space, .copied = copied, .next = f->elsewhere};
-    tf_elsewhere_now(at, tf_in_step(f->host, space));
-    f->elsewhere = at;
+/* Whether the thread is inside a step, which writes to copies of its own. */
+static bool tf_inside_step(const CettaTransformHost *host) {
+    return host->step_copy && host->step_copy(host->context, NULL, NULL);
+}
+
+/* How often what SPACE's equations and declarations say has changed for the
+ * code that runs: in the step's copy of it, too. */
+static uint64_t tf_program(const CettaTransformHost *host, const Space *space) {
+    Space *named = tf_named_space(space);
+    CettaTransformCopy copy = {0};
+    if (!host->step_copy || !host->step_copy(host->context, named, &copy)) copy.program = 0u;
+    return space_theory_revision(named) + copy.program;
+}
+
+/* What is the same as long as nobody else has changed the program of SPACE,
+ * which has this REVISION: nobody else changes the copies of a step. */
+static uint64_t tf_program_others(const CettaTransformHost *host, const Space *space,
+                                  uint64_t revision) {
+    return tf_inside_step(host) ? space_theory_revision(tf_named_space(space)) : revision;
+}
+
+/* The permissions that code goes by now.  NULL: out of memory. */
+static const TfKnowledge *tf_known_now(TfFire *f) {
+    if (f->known && tf_authority_current(f->known)) return f->known;
+    TfKnowledge *now = arena_alloc(f->scratch, sizeof(*now));
+    if (now) *now = tf_knowledge(NULL);
+    return f->known = now;
+}
+
+static bool tf_observe_program(void *raw, SpaceReadToken read) {
+    TfReads *reads = raw;
+    if (!reads->asking || !read.space) return true;
+    /* An overlay's program is in part its base's, and a type can follow from
+     * the evidence kept with an atom. */
+    if ((read.space->overlay_base && !read.space->stands_for) ||
+        space_reads_type_evidence(read.space) ||
+        !space_read_token_is_current(read)) return tf_observe_reply(raw, read);
+    if (!reads->scope.log) return false;
+    TfSubject *of = tf_subject(reads, TF_PROGRAM, read.space, NULL, false);
+    TfPattern *by = of ? tf_pattern(reads, of, NULL) : NULL;
+    const TfKnowledge *known = tf_known_now(reads->fire);
+    if (!by || !known) return false;
+    of->serial = tf_program_others(reads->fire->host, read.space, read.revision);
+    of->revision = tf_program(reads->fire->host, read.space);
+    if (by->latest && by->latest->known != known) by->latest = NULL;
+    const bool noted = by->latest && tf_same(by->latest->version, of->revision);
+    if (!tf_observe_version(reads, of, of->revision)) return false;
+    if (!noted) by->latest->known = known;
     return true;
 }
 
-/* All of a space is read, and the question has less of it: it asks a copy in its place, or
- * is given what a table has kept.  One that only looks needs what its answers show: it is
- * asked again once the space has changed.  One that does something rests on all of it.  What
- * it has made itself, as a union that another is made of, nobody else changes. */
-static bool tf_observe_copied(void *raw, SpaceReadToken read) {
-    TfLetWalk *walk = raw;
-    TfFire *f = walk->fire;
-    return (!f->asks_again || space_instance_id(read.space) >= walk->reads.next_space ||
-            tf_goes_by(f, tf_named_space(read.space), true)) &&
-        tf_question_reads(walk, read, NULL, f->asks_again);
+static bool tf_observe_remembered(void *raw, uint64_t memory) {
+    TfReads *reads = raw;
+    if (!reads->asking) return true;
+    if (!reads->scope.log) return false;
+    TfSubject *of = tf_subject(reads, TF_MEMORY, NULL, NULL, false);
+    return of && tf_observe_version(reads, of, memory);
 }
 
-/* READ is what its question, which only looked, has seen in a copy. */
-static bool tf_read_in_copy(const TfServiceRead *read) {
-    return read->copied && !read->own->happened;
+/* The write that found SPACE at revision BEFORE may have changed its
+ * program.  What that was is known when nothing happened to the space since
+ * it was last seen. */
+static bool tf_observe_program_write(TfReads *reads, Space *space, uint64_t before) {
+    TfSubject *of = tf_subject(reads, TF_PROGRAM, space, NULL, true);
+    if (!of) return true;
+    const CettaTransformHost *host = reads->fire->host;
+    uint64_t replaced = tf_same(of->serial, tf_program_others(host, space, before))
+        ? of->revision : UINT64_MAX;
+    of->serial = tf_program_others(host, space, space_revision(space));
+    of->revision = tf_program(host, space);
+    return !reads->asking || tf_same(replaced, of->revision) ||
+        (reads->scope.log && tf_observe_value(reads, of, replaced, true, of->revision));
 }
 
-/* The LEN patterns of ASKED are asked for at once, each with the values that those before
- * it find.  The first asks as it stands.  What another asks for shows when it is judged:
- * what the legs before it had is kept, as the point where it was read or, where nobody
- * will know that, as the rows. */
-static bool tf_observe_legs(void *raw, const CettaEvalReadLeg *asked, size_t len) {
-    TfLetWalk *walk = raw;
-    TfFire *f = walk->fire;
-    Atom **elems = arena_alloc(f->scratch, len * sizeof(*elems));
-    if (!elems) return false;
-    uint64_t hash = len;
-    bool inner = false;
-    for (size_t i = 0u; i < len; i++) {
-        elems[i] = asked[i].pattern;
-        hash = tf_note_hash(hash, tf_named_space(asked[i].read.space), NULL);
-        inner = inner || asked[i].read.space->inner || asked[i].space != asked[i].read.space;
-    }
-    Atom *patterns = atom_expr(f->scratch, elems, (CettaExprLen)len);
-    if (!patterns) return false;
-    hash = tf_note_hash(hash, NULL, patterns);
-    bool noted = false;
-    size_t was = 0u;
-    for (size_t at = 0u, entry; !inner && !was && (entry = tf_noted(&walk->notes, hash, &at));) {
-        const TfEntry *e = &f->entries.items[entry - 1u];
-        if (!tf_note_is_of(e, asked, len, patterns)) continue;
-        if (!tf_legs_lead_on(e, asked, len)) return true;
-        was = entry;
-    }
-    TfLegs *legs = arena_alloc(f->scratch, sizeof(*legs) + len * sizeof(legs->at[0]));
-    if (!legs || !(patterns = atom_deep_copy(f->scratch, patterns))) return false;
-    legs->patterns = patterns;
-    CETTA_LOOK_COVER(asked_where_it_is_read);
-    for (size_t i = 0u; i < len; i++) {
-        Space *space = (Space *)asked[i].read.space;
-        TfLeg *leg = &legs->at[i];
-        *leg = (TfLeg){.space = space};
-        Atom *pattern = patterns->expr.elems[i];
-        bool part = !space->inner && tf_notes_part(f, space, pattern);
-        if ((space->inner || asked[i].space != space) && i + 1u < len &&
-            tf_notes_part(f, asked[i].space, pattern) &&
-            !space_has_dependencies(asked[i].space) &&
-            !tf_leg_rows(f, leg, asked[i].space, pattern))
-            return false;
-        for (size_t k = 0u; part && !leg->since && k < i; k++)
-            leg->since = legs->at[k].space == space ? legs->at[k].since : NULL;
-        if (part && !leg->since &&
-            (!space_retain_in_arena(space, f->scratch) ||
-             !(leg->since = tf_direct_open(&f->direct, f->scratch, space)) ||
-             !space_read_token_is_current(asked[i].read)))
-            return false;
-        if (space->inner) continue;
-        if (!i || !part) {
-            if (!tf_observe_match(raw, asked[i].read, part ? pattern : NULL)) return false;
-            continue;
-        }
-        TfServiceRead *held = arena_alloc(f->scratch, sizeof(*held));
-        if (!held) return false;
-        *held = (TfServiceRead){.token = asked[i].read, .pattern = pattern, .legs = legs,
-            .leg = i};
-        if (!tf_service_begins(walk, held, leg->since) ||
-            !tf_question_notes(walk, (TfEntry){.access = TF_PROBE, .space = space,
-                .observation = held}) || (!noted && !tf_entry_keep(walk, hash, was)))
-            return false;
-        noted = true;
-    }
-    return true;
+/* CHANGE is a step of the thread's own in the journal of SPACE: part of the
+ * write that is published next. */
+static void tf_observe_step(void *raw, Space *space, const SpaceChange *change) {
+    TfSubject *of = change->serial ? tf_subject(raw, TF_PROBE, space, NULL, true) : NULL;
+    if (!of) return;
+    if (!of->steps.last)
+        of->steps.after = change->serial - 1u;
+    else if (of->steps.last + 1u != change->serial)
+        of->parted = true;
+    of->steps.last = change->serial;
 }
 
-static bool tf_admits(const Space *space) {
-    return space_guard_admits(space, space_observation_mode(space));
+/* A write counts where the code had read. */
+static bool tf_observe_write(void *raw, Space *space, uint64_t before) {
+    TfReads *reads = raw;
+    if (!tf_observe_program_write(reads, space, before)) return false;
+    TfSubject *of = tf_subject(reads, TF_PROBE, space, NULL, true);
+    if (!of) return true;
+    const SpaceEntrySteps steps = of->parted ? (SpaceEntrySteps){0} : of->steps;
+    of->steps = (SpaceEntrySteps){0};
+    of->parted = false;
+    if (!reads->asking) return true;
+    if (!reads->scope.log) return false;
+    SpaceReadToken now = space_read_token(space);
+    TfSpaceNote *note = (TfSpaceNote *)tf_note(reads, of, NULL, before, now.revision);
+    if (!note) return false;
+    of->wrote = &note->note;
+    note->token = now;
+    note->steps = steps;
+    return tf_report(reads, &note->note);
 }
 
-static bool tf_read_hold_slow(TfFire *f, CettaGuardSection *section, const TfServiceRead *read,
-                              const Space *space) {
-    const Space *named = tf_named_space(space);
-    if (!tf_admits(space) || !tf_admits(named))
-        return false;
-    if (named == space && !read->legs && !read->again) {
-        space_guard_section_open_asked(section, space);
-        return true;
-    }
-    ArenaMark before = arena_mark(f->scratch);
-    TfHold hold = {.host = f->host, .arena = f->scratch};
-    bool held = tf_hold_asked(&hold, (Space *)space) && tf_hold_legs(&hold, read);
-    for (const TfServiceRead *at = read->again ? read->before : NULL; held && at; at = at->before)
-        if (at->legs && tf_named_space(at->token.space) == tf_named_space(space))
-            held = tf_hold_legs(&hold, at);
-    CETTA_LOOK_COVER(asked);
-    if (held)
-        space_guard_section_enter_spaces(section, hold.spaces, hold.modes, hold.len);
-    arena_reset(f->scratch, before);
-    return held;
+/* SPACE ends, in which there is still a point to read from.  Only the code
+ * that runs had it, and nobody changes it any more. */
+static void tf_observe_ended(void *raw, const Space *space) {
+    TfReads *reads = raw;
+    TfSubject *of = tf_subject(reads, TF_PROBE, space, NULL, true);
+    if (of && of->thing == space) of->over = true;
+    of = tf_subject(reads, TF_PROGRAM, space, NULL, true);
+    if (of && of->thing == space) of->over = true;
+    for (TfDirectRead *at = reads->fire->direct; at; at = at->next)
+        if (at->entry.space == space) space_entry_end(&at->entry);
 }
 
-/* READ is judged at one moment: SPACE is held, and what the legs before it read.  Not
- * where a name has come to lead there while the firing holds its spaces. */
-static inline bool tf_read_hold(TfFire *f, CettaGuardSection *section, const TfServiceRead *read,
-                                const Space *space) {
-    return !CETTA_COORDINATION_ACTIVE() || tf_read_hold_slow(f, section, read, space);
-}
-
-/* READ stands in SPACE as that is, its row at the ordinal RANK, and so it is as
- * if it were made now: what came before is not looked at again.  The caller holds
- * SPACE since it judged.  Where the legs before it had looked stays as it was. */
-static void tf_service_renew(TfFire *f, TfServiceRead *read, Space *space, size_t rank) {
-    if (!read->token.space)
-        return;
-    CETTA_LOOK_COVER(asked);    /* READ's own pattern */
-    const SpaceEntry *edits = f->direct ? &f->direct->entry : NULL;
-    if (!edits || edits->space != space || space_entry_written(edits))
-        edits = tf_direct_open(&f->direct, f->scratch, space);
-    if (!edits)
-        return;
-    read->token = space_read_token(space);
-    read->rank = rank;
-    read->edits = edits;
-    read->passed = read->own->len;
-}
-
-/* Preserve the order and multiplicity of a whole answer bag. For a
- * projected row, the journal also distinguishes removal and reinsertion
- * from the consumption of an unrelated row; *RANK becomes the row's ordinal
- * now. Never call the premise here. */
-static bool tf_service_current(TfFire *f, TfServiceRead *read, Space *space,
-                               size_t *rank) {
-    if (read->pattern && space == read->token.space)
-        space_look_ask_matches(space, read->pattern);
-    CETTA_LOOK_COVER_WHERE(asked, read->pattern && space == read->token.space);
-    *rank = read->rank;
-    if (read->token.space && space_read_token_is_current(read->token)) return true;
-    if (!space) return !read->token.space;
-    /* Judged at one moment: what others write into SPACE meanwhile, which can be
-     * no change to READ at all, comes after it. */
-    __attribute__((cleanup(cetta_guard_section_close))) CettaGuardSection moment = {0};
-    if (!tf_read_hold(f, &moment, read, space) ||
-        (read->pattern && !tf_space_answers_by_rows(space))) return false;
-    cetta_guard_stretch();
-    if (!read->token.space) return tf_rows_miss(f, read, space);
-    if (space_instance_id(space) != read->token.instance_id) return false;
-    if (!read->edits || !tf_others_left(f, read, read->edits, rank)) {
-        *rank = read->rank;
-        return false;
-    }
-    tf_service_renew(f, read, space, *rank);
-    return true;
-}
-
-/* The name that READ asked for leads to NAMED now.  Whether that has nothing of it but
- * what is the question's own; READ goes on from there. */
-static bool tf_service_moves(TfFire *f, TfServiceRead *read, Space *named) {
-    __attribute__((cleanup(cetta_guard_section_close))) CettaGuardSection moment = {0};
-    if (!named || !tf_read_hold(f, &moment, read, named) || !tf_rows_miss(f, read, named) ||
-        !space_retain_in_arena(named, f->scratch))
-        return false;
-    tf_service_renew(f, read, named, read->rank);
-    return true;
-}
-
-/* Whether all that has changed in the thread's own COPY of what READ has read, which goes
- * on from there, is nothing to it. */
-static bool tf_copy_current(TfFire *f, TfServiceRead *read, const CettaTransformCopy *copy,
-                            size_t *rank) {
-    __attribute__((cleanup(cetta_guard_section_close))) CettaGuardSection moment = {0};
-    if (!tf_read_hold(f, &moment, read, copy->space) ||
-        (read->pattern && !tf_space_answers_by_rows(copy->space)) ||
-        !tf_others_left(f, read, copy->changes, rank))
-        return false;
-    if (space_retain_in_arena(copy->space, f->scratch))
-        tf_service_renew(f, read, copy->space, *rank);
-    return true;
-}
-
-/* Whether what E, a probe, read stands: as others see it, and, INSIDE a step of
- * the thread, against all that this has written since where it was read before
- * the step wrote there.  *RANK: see tf_service_current. */
-static bool tf_probe_stands(TfFire *f, const TfEntry *e, bool inside, size_t *rank) {
-    const CettaTransformHost *host = f->host;
-    TfServiceRead *read = e->observation;
-    *rank = read->rank;
-    if (read->fallen || read->over)
-        return !read->fallen;
-    Space *space = (Space *)read->token.space, *named = NULL;
-    CettaTransformCopy own = {0};
-    bool copied = inside && space && host->step_copy(host->context, space, &own);
-    if (e->space_ref && !host->resolve_space(host->context, e->space_ref, &named))
-        return false;
-    space = space ? space : named;
-    const bool elsewhere = e->space_ref && named != (copied ? own.space : space);
-    bool stands, again;
-    do {
-        again = read->again;
-        stands = tf_service_current(f, read, space, rank);
-    } while (!stands && read->again != again && !f->interrupted);
-    if (!stands || (copied && own.changed && !tf_copy_current(f, read, &own, rank)) ||
-        (elsewhere && !tf_service_moves(f, read, named))) {
-        read->fallen = !f->interrupted;
-        return false;
-    }
-    return true;
-}
-
-/* The question has put copies of the atom ID into SPACE, the first of them, as it says
- * from the step SINCE on. */
-static TfOwnRow *tf_own_puts(TfOwn *own, Arena *arena, Space *space, AtomId id, uint64_t since) {
-    TfOwnRow *rows = tf_room(arena, own->rows, own->row_len, &own->row_cap, sizeof(*rows));
-    if (!rows || !space_retain_in_arena(space, arena))
-        return NULL;
-    own->rows = rows;
-    own->rows[own->row_len++] = (TfOwnRow){.space = space, .id = id, .since = since, .last = since};
-    return tf_note_keep(&own->row_at, arena, tf_note_hash(id, space, NULL), own->row_len)
-        ? &own->rows[own->row_len - 1u] : NULL;
-}
-
-/* The question changes the space CHANGED itself. */
-static bool tf_observe_written(void *raw, Space *changed, const SpaceChange *change) {
-    TfLetWalk *walk = raw;
-    TfFire *f = walk->fire;
-    Arena *arena = f->scratch;
-    TfOwn *own = tf_own(walk);
-    if (!own)
-        return false;
-    own->len++;
-    SpaceOwnSteps *steps = tf_own_steps(own, change->serial);
-    const SpaceEntry *from = NULL;
-    /* From here on the journal has what others change there meanwhile.  A space that only
-     * imports the changed one is not held. */
-    if (!steps && space_guard_admits(changed, CETTA_GUARD_WRITE) &&
-        !(from = tf_direct_open(&f->direct, arena, changed)))
-        return false;
-    const SpaceOwnSteps *now = change->serial ? tf_own_step(own, arena, steps, change) : NULL;
-    if (change->serial && !now)
-        return false;
-    Space *space = tf_named_space(changed);
-    const AtomId id = change->id;
-    TfOwnRow *its = id == CETTA_ATOM_ID_NONE ? NULL : tf_own_says(own, space, id);
-    if (id != CETTA_ATOM_ID_NONE && !its && change->delta > 0 && (now || from)) {
-        its = tf_own_puts(own, arena, space, id, now ? change->serial - 1u : from->serial);
-        if (!its)
-            return false;
-        its->then = now ? 0 : change->delta;
-    }
-    /* Of equal copies its own go first, and others can have taken them meanwhile. */
-    if (its && change->delta < 0 && its->now &&
-        !space_own_steps_hold(now, its->last + 1u, change->serial))
-        its->now = space_own_copies(changed, id, now, its->since, its->then, change->serial);
-    const int64_t left = (its ? its->now : 0) + change->delta;
-    if (its) {
-        its->now = left > 0 ? left : 0;
-        its->last = change->serial;
-    }
-    if (left > 0 || (left == 0 && change->delta))
-        return true;
-    /* It takes what was there without it.  Copied from its record, the row leaves no
-     * decoded atom behind; one that holds a space or a handle has none, and is an atom. */
-    const TermUniverse *universe = changed->native.universe;
-    Atom *row = id == CETTA_ATOM_ID_NONE ? NULL
-        : tu_hdr(universe, id) ? term_universe_copy_atom(universe, arena, id)
-        : atom_deep_copy(arena, term_universe_peek_atom(universe, id));
-    TfOwnTake *takes = tf_room(arena, own->takes, own->take_len, &own->take_cap, sizeof(*takes));
-    if (!takes || (!row && id != CETTA_ATOM_ID_NONE) || !space_retain_in_arena(space, arena))
-        return false;
-    own->takes = takes;
-    own->takes[own->take_len++] = (TfOwnTake){space, row, own->len, change->serial};
-    return true;
-}
-
+/* A location without a space was read, or its first write gave it one. */
 static bool tf_observe_location(void *raw, Atom *location, Atom *pattern,
                                 SpaceReadToken created) {
-    TfLetWalk *walk = raw;
-    TfFire *f = walk->fire;
-    if (pattern && (tf_is_comma(pattern) || f->host->logic))
-        pattern = NULL;
-    for (size_t i = walk->slot; i < f->entries.len; ++i) {
-        TfEntry *e = &f->entries.items[i];
-        if (e->access != TF_PROBE || e->space || !atom_eq(e->space_ref, location)) continue;
-        if (!created.space) {
-            Atom *seen = e->observation->pattern;
-            if (seen ? pattern && atom_eq(seen, pattern) : !pattern) return true;
-            continue;
+    TfReads *reads = raw;
+    if (!reads->asking) return true;
+    if (!reads->scope.log) return false;
+    TfSubject *of = tf_subject(reads, TF_PROBE, NULL, location, created.space != NULL);
+    if (created.space) {
+        if (!of) return true;
+        TfSubject *made = tf_subject(reads, TF_PROBE, created.space, NULL, false);
+        TfSpaceNote *note = made
+            ? (TfSpaceNote *)tf_note(reads, of, NULL, 0u, created.revision) : NULL;
+        if (!note) return false;
+        note->token = created;
+        note->made = made;
+        if (tf_space_answers_by_rows(created.space)) {
+            const SpaceEntry *edits = tf_direct_open(reads->fire, (Space *)created.space);
+            if (!edits) return false;
+            if (space_read_token_is_current(created)) note->edits = edits;
         }
-        /* The first write in an empty logical location materializes it.
-         * Keep the name as well as the new physical identity. */
-        Space *space = (Space *)created.space;
-        TfServiceRead *read = e->observation;
-        const SpaceEntry *edits = tf_direct_open(&f->direct, f->scratch, space);
-        if (!edits || !space_retain_in_arena(space, f->scratch) ||
-            !tf_service_begins(walk, read, edits))
-            return false;
-        read->token = created;
-        e->space = space;
+        return tf_report(reads, &note->note);
     }
-    if (created.space) return true;
-    Atom *name = atom_deep_copy(f->scratch, location);
-    TfServiceRead *pending = arena_alloc(f->scratch, sizeof(*pending));
-    if (!name || !pending) return false;
-    *pending = (TfServiceRead){0};
-    if (pattern) {
-        pending->pattern = atom_deep_copy(f->scratch, pattern);
-        if (!pending->pattern) return false;
+    bool specific = pattern && !tf_is_comma(pattern) && !reads->fire->host->logic;
+    TfPattern *by = of ? tf_pattern(reads, of, specific ? pattern : NULL) : NULL;
+    if (!by) return false;
+    if (!by->latest) return tf_report(reads, tf_note(reads, of, by, 0u, 0u));
+    return tf_reported(reads, by->latest) ||
+        tf_report(reads, by->latest);
+}
+
+/* The copy of an atom that a path chose of what READ matched. */
+static TfChosen *tf_chosen(TfReads *reads, const TfNote *read,
+                           const CettaReadEntry *choice) {
+    TfTable *copies = &read->of->copies;
+    uint64_t key = (choice->atom * UINT64_C(0x9e3779b97f4a7c15) ^ choice->number) *
+        UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)(uintptr_t)read;
+    for (TfLink *l = tf_table_find(copies, key); l; l = l->next) {
+        TfChosen *other = (TfChosen *)l;
+        if (other->atom == choice->atom && other->read == read &&
+            other->number == choice->number) return other;
     }
-    return tf_service_begins(walk, pending, NULL) &&
-        tf_question_notes(walk, (TfEntry){.access = TF_PROBE, .space_ref = name,
-            .observation = pending});
+    TfChosen *chosen = arena_alloc(reads->fire->scratch, sizeof(*chosen));
+    if (!chosen) return NULL;
+    *chosen = (TfChosen){.read = read, .atom = choice->atom, .number = choice->number};
+    return tf_table_add(reads->fire->scratch, copies, key, &chosen->link) ? chosen : NULL;
 }
 
-/* Whether CELL holds IMAGE. */
-static bool tf_state_stands(StateCell *cell, const StateCellImage *image) {
-    StateCellSnapshot now = {0};
-    bool stands = state_cell_snapshot_acquire(cell, &now) && now.image == image;
-    state_cell_snapshot_release(&now);
-    return stands;
+static TfRun *tf_run(TfReads *reads, struct TfNow *now) {
+    if (!now->run && (now->run = arena_alloc(reads->fire->scratch, sizeof(*now->run))))
+        *now->run = (TfRun){0};
+    return now->run;
 }
 
-/* Pin the actual image, so changing a cell and changing it back still
- * invalidates a prior answer.  A null image: the question is about to change
- * the cell, and what it has read there says no more than until now. */
-static bool tf_observe_state(void *raw, StateCell *cell, StateCellImage *image) {
-    TfLetWalk *walk = raw;
-    TfFire *f = walk->fire;
-    for (size_t i = walk->slot; i < f->entries.len; ++i) {
-        const TfEntry *e = &f->entries.items[i];
-        if (e->access != TF_STATE || e->cell != cell) continue;
-        if (!image && *e->fate == TF_RESTS)
-            *e->fate = tf_state_stands(cell, e->image) ? TF_SET : TF_FALLEN;
-        return true;
-    }
-    StateCellSnapshot snapshot = {.image = image};
-    StateCellLease lease = state_cell_lease_into(f->scratch, cell);
-    if (!image && lease == STATE_CELL_UNMANAGED) return true;
-    return lease == STATE_CELL_HELD &&
-        (!image || state_cell_snapshot_retain_into(f->scratch, &snapshot)) &&
-        tf_question_notes_state(walk, (TfEntry){.access = TF_STATE, .cell = cell,
-            .image = image}, !image);
+/* The space that NOTE was made in, one of a space and its copies. */
+static const Space *tf_note_in(const TfNote *note) {
+    return note->of->kind == TF_PROBE ? ((const TfSpaceNote *)note)->token.space : NULL;
 }
 
-/* PeTTa locations have a per-name revision. Two unrelated counters
- * need not block one another. Only compare within the same registry.
- * Each write counts one, and WRITTEN says that the question has just made one. */
-static bool tf_observe_named(void *raw, Registry *registry, const Atom *name, bool written) {
-    TfLetWalk *walk = raw;
-    TfFire *f = walk->fire;
-    if (!f->host->named_registry || f->host->named_registry() != registry) return true;
-    for (size_t i = walk->slot; i < f->entries.len; ++i) {
-        const TfEntry *e = &f->entries.items[i];
-        if (e->access != TF_NAMED || e->named->registry != registry ||
-            !atom_eq(e->named->name, (Atom *)name)) continue;
-        if (written && *e->fate == TF_RESTS)
-            *e->fate = registry_state_revision(registry, name) == e->named->revision + 1u
-                ? TF_SET : TF_FALLEN;
-        return true;
-    }
-    TfNamedRead *saved = arena_alloc(f->scratch, sizeof(*saved));
-    if (!saved) return false;
-    *saved = (TfNamedRead){registry, atom_deep_copy(f->scratch, (Atom *)name),
-                          registry_state_revision(registry, name)};
-    return saved->name && tf_question_notes_state(walk,
-        (TfEntry){.access = TF_NAMED, .named = saved}, written);
+/* Whether the earliest write that RUN knows replaced what VERSION names in IN. */
+static bool tf_run_replaced(const TfRun *run, uint64_t version, const Space *in) {
+    return run->last && tf_same(run->replaced, version) && run->in == in;
 }
 
-/* The question of the walk RAW goes on by the definitions of SPACE. */
-static bool tf_observe_definitions(void *raw, Space *space) {
-    TfFire *f = ((TfLetWalk *)raw)->fire;
-    if (!f->asks_again || space == f->program.theory.space)
-        return true;
-    /* What the code lays over a space for itself, nobody else changes. */
-    while (space->stands_for ||
-           (space->overlay_base && !space->lifetime.ops && !space->laid_by_transaction))
-        space = space->stands_for ? space->stands_for : (Space *)space->overlay_base;
-    return space == f->host->program || tf_goes_by(f, space, false);
-}
-
-static void tf_observe_ended(void *raw, const Space *space);
-
-/* What the code of WALK's question reads and changes is noted from here to
- * tf_question_leave.  With LOOKS it changes nothing. */
-static void tf_question_enter(TfLetWalk *walk, CettaEvalOnlyLooks *looks) {
-    const CettaTransformHost *host = walk->fire->host;
-    if (walk->fire->propose || !host->read_enter || !host->read_leave)
-        return;
-    walk->reads = (CettaEvalReadScope){
-        .observe = tf_observe_reply, .match = tf_observe_match, .legs = tf_observe_legs,
-        .copied = tf_observe_copied,
-        .context = walk, .location = tf_observe_location,
-        .state = tf_observe_state, .named = tf_observe_named,
-        .written = tf_observe_written, .ended = tf_observe_ended,
-        .definitions = tf_observe_definitions, .looks = looks};
-    host->read_enter(&walk->reads);
-}
-
-/* Whether WALK's question has happened: it has done something, or has asked for a change
- * that there was nothing to make.  Then its answers stand. */
-static bool tf_question_happened(const TfLetWalk *walk) {
-    return walk->reads.acted || walk->reads.wrote;
-}
-
-static void tf_question_leave(TfLetWalk *walk) {
-    if (!walk->reads.observe)
-        return;
-    walk->fire->host->read_leave(&walk->reads);
-    if (walk->own)
-        walk->own->happened = tf_question_happened(walk);
-    if (walk->reads.incomplete)
-        walk->fire->interrupted = true;
-}
-
-/* The question of WALK under the bindings so far, and the variables that its code
- * may still bind.  False: out of memory. */
-static bool tf_let_resolve(TfLetWalk *walk) {
-    TfFire *f = walk->fire;
-    Atom *code = walk->conjunct->expression;
-    walk->resolved = atom_has_vars(code) ? tf_apply(f, code) : code;
-    if (!walk->resolved || !f->host->evaluate_bound || !atom_has_vars(walk->resolved))
-        return walk->resolved != NULL;
-    walk->unbound = tf_unbound_tuple(f, walk->resolved);
-    return walk->unbound != NULL;
-}
-
-/* Its answers, in ARENA, and what each gave those variables. */
-static bool tf_let_evaluate(TfLetWalk *walk, Arena *arena, Atom ***results,
-                            Atom ***givens, size_t *len, Atom **error) {
-    TfFire *f = walk->fire;
-    f->effects = true;
-    space_look_question(true);
-    bool evaluated = f->host->evaluate_bound
-        ? f->host->evaluate_bound(f->host->context, arena, walk->conjunct->expression,
-                                  tf_bindings(f), walk->unbound, results,
-                                  walk->unbound ? givens : NULL, len, error)
-        : f->host->evaluate(f->host->context, arena, walk->resolved, results, len, error);
-    space_look_question(false);
-    return evaluated;
-}
-
-/* ── Questions asked again (TfAsking) ──────────────────────────────────── */
-
-static bool tf_let_match(TfFire *f, Atom *pattern, Atom *value) {
-    /* PeTTa can return private list carriers. HE uses structural matching. */
-    return f->host->dialect == CETTA_TRANSFORM_DIALECT_HE
-        ? tf_unify(f, pattern, value)
-        : petta_semantics_match_lowered_head(f->scratch, pattern, value, &f->builder);
-}
-
-/* The program that the questions find. */
-static Space *tf_program(const CettaTransformHost *host) {
-    return host->program ? tf_in_step(host, host->program) : NULL;
-}
-
-/* Which program that is now, by a number of its own. */
-static size_t tf_program_now(TfFire *f) {
-    Space *program = tf_program(f->host);
-    if (!f->programs || f->program.theory.space != program ||
-        !tf_knowledge_current(&f->program) ||
-        !tf_elsewhere_stands(f->host, f->elsewhere)) {
-        f->program = tf_knowledge(program);
-        for (TfElsewhere *at = f->elsewhere; at; at = at->next)
-            tf_elsewhere_now(at, tf_in_step(f->host, at->space));
-        f->programs++;
-    }
-    return f->programs;
-}
-
-/* Whether a number can stay: the program tells its changes apart. */
-static bool tf_program_tells(const TfFire *f) {
-    bool tells = space_theory_token_cacheable(f->program.theory);
-    for (const TfElsewhere *at = f->elsewhere; tells && at; at = at->next)
-        tells = at->copied ? space_read_token_unmoved(at->rows, at->rows.space)
-                           : space_theory_token_cacheable(at->theory);
-    return tells;
-}
-
-/* Whether the rule of F has VARIABLE anywhere but in the code of its question at AT. */
-static bool tf_rule_shares(const TfFire *f, size_t at, VarId variable) {
-    bool has = cetta_observation_atom_contains_var(f->template_atom, variable);
-    for (size_t i = 0u; !has && i < f->plan.len; i++) {
-        const TfConjunct *c = &f->plan.items[i];
-        const Atom *parts[] = {c->space_ref, c->pattern, c->own ? NULL : c->collection,
-                               i == at ? NULL : c->expression};
-        for (size_t p = 0u; !has && p < sizeof(parts) / sizeof(*parts); p++)
-            has = parts[p] && cetta_observation_atom_contains_var(parts[p], variable);
-    }
-    return has;
-}
-
-/* The values of the variables of the question at AT, now. */
-static Atom **tf_question_values(TfFire *f, size_t at) {
-    TfConjunct *c = &f->plan.items[at];
-    if (!c->variables) {
-        Atom *all = tf_unbound_tuple(f, c->expression);
-        if (!all) return NULL;
-        c->variables = all->expr.elems;
-        c->variable_len = all->expr.len;
-        for (size_t i = 0u; i < c->variable_len; i++) {
-            Atom *variable = c->variables[i];
-            if (!tf_rule_shares(f, at, variable->var_id)) continue;
-            c->variables[i] = c->variables[c->shared_len];
-            c->variables[c->shared_len++] = variable;
-        }
-    }
-    Atom **values = arena_alloc(f->scratch, (c->variable_len + 1u) * sizeof(*values));
-    for (size_t i = 0u; values && i < c->variable_len; i++) {
-        Atom *value = tf_apply(f, c->variables[i]);
-        values[i] = value ? atom_deep_copy(f->scratch, value) : NULL;
-        if (!values[i]) return NULL;
-    }
-    return values;
-}
-
-/* WALK's question is asked. */
-static bool tf_asking_begin(TfLetWalk *walk) {
-    TfFire *f = walk->fire;
-    if (!f->asks_again)
-        return true;
-    walk->asking = (TfAsking){.before = f->asking, .at = walk->at,
-                              .program = tf_program_now(f)};
-    f->asking = &walk->asking;
-    /* An answer can bind the variables that are open now. */
-    if (atom_has_vars(walk->resolved))
-        walk->asking.values = tf_question_values(f, walk->at);
-    return walk->asking.values || !atom_has_vars(walk->resolved);
-}
-
-/* What the rule has of an answer: RESULT, and what it has GIVEN the open variables, but
- * for those that only the question's own code has. */
-static Atom *tf_answer_kept(const TfLetWalk *walk, Arena *arena, Atom *result, Atom *given) {
-    const TfConjunct *c = &walk->fire->plan.items[walk->at];
-    Atom **kept = given ? arena_alloc(arena, (given->expr.len + 1u) * sizeof(*kept)) : NULL;
-    if (!kept)
-        return given ? NULL : result;
-    CettaExprLen len = 0u;
-    kept[len++] = result;
-    for (CettaExprLen i = 0u; i < given->expr.len; i++) {
-        size_t own = c->shared_len;
-        while (own < c->variable_len &&
-               !var_id_eq(c->variables[own]->var_id, walk->unbound->expr.elems[i]->var_id))
-            own++;
-        if (own == c->variable_len)
-            kept[len++] = given->expr.elems[i];
-    }
-    return len > 1u ? atom_expr(arena, kept, len) : result;
-}
-
-/* RESULT, which gave the open variables what GIVEN says, is an answer.  LENT:
- * only until the next is sought. */
-static bool tf_asking_answer(TfLetWalk *walk, Atom *result, Atom *given, bool lent) {
-    TfFire *f = walk->fire;
-    TfAsking *asking = &walk->asking;
-    if (!f->asks_again || tf_question_happened(walk))
-        return true;
-    if (asking->len == asking->cap) {
-        size_t cap = asking->cap ? asking->cap * 4u : 1u;
-        Atom **answers = arena_alloc(f->scratch, cap * sizeof(*answers));
-        if (!answers) return false;
-        if (asking->len)
-            memcpy(answers, asking->answers, asking->len * sizeof(*answers));
-        asking->answers = answers;
-        asking->cap = cap;
-    }
-    Atom *answer = tf_answer_kept(walk, f->scratch, result, given);
-    if (answer && lent)
-        answer = atom_deep_copy(f->scratch, answer);
-    asking->answers[asking->len] = answer;
-    asking->len += answer != NULL;
-    return answer != NULL;
-}
-
-/* The record of ASKING, which outlives the walk, and of those before it. */
-static bool tf_asking_keep(TfFire *f, TfAsking *asking, TfAsking **kept) {
-    *kept = NULL;
-    if (!asking)
-        return true;
-    if (!asking->kept) {
-        TfAsking *before;
-        if (!tf_asking_keep(f, asking->before, &before))
-            return false;
-        if (!asking->values)
-            asking->values = tf_question_values(f, asking->at);
-        TfAsking *record = arena_alloc(f->scratch, sizeof(*record));
-        if (!record || !asking->values)
-            return false;
-        *record = (TfAsking){.before = before, .at = asking->at,
-            .values = asking->values, .program = asking->program};
-        asking->kept = record;
-    }
-    *kept = asking->kept;
-    return true;
-}
-
-static void tf_asking_end(TfLetWalk *walk) {
-    TfFire *f = walk->fire;
-    TfAsking *asking = &walk->asking, *kept = NULL;
-    if (f->asking != asking)
-        return;
-    /* What an `all` found rests on each of its questions, also on one without
-     * answers. */
-    if (f->extension && !tf_asking_keep(f, asking, &kept))
-        f->interrupted = true;
-    if (kept) {
-        kept->beside = f->all;
-        f->all = kept;
-    }
-    if ((kept = asking->kept)) {
-        kept->answers = asking->answers;
-        kept->len = asking->len;
-        kept->acted = tf_question_happened(walk);
-    }
-    f->asking = asking->before;
-}
-
-/* Whether the LEN atoms of RIGHT are those of LEFT, as often each. */
-static bool tf_same_answers(Arena *arena, Atom *const *left, Atom *const *right,
-                            size_t len) {
-    size_t from = 0u;
-    while (from < len && atom_alpha_eq(left[from], right[from]))
-        from++;
-    if (from == len)
-        return true;
-    size_t rest = len - from;
-    TfLetClass **classes = arena_alloc(arena, rest * sizeof(*classes));
-    if (!classes)
-        return false;
-    memset(classes, 0, rest * sizeof(*classes));
-    for (size_t i = from; i < 2u * len - from; i++) {
-        Atom *answer = i < len ? left[i] : right[i - rest];
-        TfLetClass **slot = &classes[cetta_term_key_of_atom(answer) % rest], *seen = *slot;
-        while (seen && !atom_alpha_eq(seen->answer, answer))
-            seen = seen->next;
-        if (i < len) {
-            if (!seen) {
-                seen = arena_alloc(arena, sizeof(*seen));
-                if (!seen)
-                    return false;
-                *seen = (TfLetClass){.answer = answer, .next = *slot};
-                *slot = seen;
+static bool tf_rest_on_write(TfReads *reads, struct TfNow *now, const TfNote *note) {
+    Arena *a = reads->fire->scratch;
+    TfRun *run = tf_run(reads, now);
+    if (!run) return false;
+    if (!tf_run_replaced(run, note->left, tf_note_in(note))) run->last = note;
+    run->replaced = note->version;
+    run->in = tf_note_in(note);
+    if (note->of->kind == TF_PROBE) {
+        const TfSpaceNote *write = (const TfSpaceNote *)note;
+        if (write->made) {
+            const struct TfNow *space = &write->made->now[now->part != 0u];
+            const TfRun *there = space->walk == now->walk && space->part == now->part
+                ? space->run : NULL;
+            if (there && tf_run_replaced(there, note->left, tf_note_in(note)))
+                run->last = there->last;
+            run->in = NULL;
+            run->edits = write->edits;
+            /* A step has written to its copy of what it made. */
+            for (size_t i = 0u; there && i < there->len; i++) {
+                if (!tf_room(a, (void **)&run->steps, &run->cap, run->len,
+                             sizeof(*run->steps))) return false;
+                run->steps[run->len++] = there->steps[i];
             }
-            seen->count++;
-        } else if (!seen || !seen->count--) {
-            return false;
         }
+        if (write->steps.after < write->steps.last) {
+            if (!tf_room(a, (void **)&run->steps, &run->cap, run->len,
+                         sizeof(*run->steps))) return false;
+            run->steps[run->len++] = write->steps;
+        }
+    } else if (now->open &&
+               tf_same(reads->conditions[now->open - 1u].held->read->version, note->left)) {
+        for (size_t at = now->open; at; at = reads->conditions[at - 1u].other)
+            reads->conditions[at - 1u].held = NULL;
     }
+    now->open = 0u;
     return true;
 }
 
-/* Ask the question of ASKING, which only looked, as it was asked then.  It falls unless it
- * has the same answers.  One that would do something now has others: it is stopped before.
- * What it reads now counts, too. */
-static void tf_ask_again(TfFire *f, TfAsking *asking) {
-    const TfConjunct *c = &f->plan.items[asking->at];
-    TfLetWalk walk = {.fire = f, .conjunct = c, .at = asking->at, .slot = f->entries.len};
-    Atom **results = NULL, **givens = NULL, *error = NULL;
-    size_t len = 0u;
-    uint32_t mark = bindings_builder_save(&f->builder);
-    Arena arena;
-    arena_init_detached(&arena);
-    if (transform_trace())
-        fprintf(stderr, "[transform] ask let again\n");
-    asking->program = tf_program_now(f);
-    bool same = true;
-    for (size_t i = 0u; same && i < c->variable_len; i++)
-        same = tf_let_match(f, c->variables[i], asking->values[i]);
-    if (same && (same = tf_let_resolve(&walk))) {
-        CettaEvalOnlyLooks looks;
-        tf_question_enter(&walk, &looks);
-        same = tf_let_evaluate(&walk, &arena, &results, &givens, &len, &error);
-        tf_question_leave(&walk);
-        if (tf_question_happened(&walk)) {
-            same = false;
-            if (transform_trace() && !atomic_load(&looks.stopped))
-                fprintf(stderr, "[transform] asked again, it has changed something\n");
-        }
+static bool tf_rest_on_reading(TfReads *reads, struct TfNow *now, TfNote *note,
+                               const CettaReadEntry *choice) {
+    Arena *a = reads->fire->scratch;
+    TfRun *run = now->run;
+    /* A write replaces all of a state, and a part of a space or a program. */
+    bool state = note->of->kind == TF_STATE || note->of->kind == TF_NAMED;
+    bool own = run && tf_run_replaced(run, note->version, tf_note_in(note));
+    if (state && own) return true;
+    /* Each let that read a value of a state has a condition for it. */
+    bool again = state && now->open &&
+        tf_same(reads->conditions[now->open - 1u].held->read->version, note->version);
+    if (again && now->open > reads->first) return true;
+    TfChosen *chosen = NULL;
+    if (choice && note->of->kind == TF_PROBE && ((const TfSpaceNote *)note)->edits) {
+        chosen = tf_chosen(reads, note, choice);
+        if (!chosen) return false;
+        if (chosen->let == reads->lets) return true;
+        chosen->let = reads->lets;
+        /* The path may have put that copy there itself, before this reading. */
+        if (note->of->wrote && !(run = tf_run(reads, now))) return false;
     }
-    for (size_t i = 0u; same && givens && i < len; i++)
-        same = (results[i] = tf_answer_kept(&walk, &arena, results[i], givens[i])) != NULL;
-    asking->fallen = !same || len != asking->len ||
-        !tf_same_answers(&arena, asking->answers, results, len);
-    size_t reads = f->entries.len - walk.slot;
-    asking->reads = (TfEntries){0};
-    if (reads && !asking->fallen) {
-        TfEntry *items = arena_alloc(f->scratch, reads * sizeof(*items));
-        if (items) {
-            memcpy(items, f->entries.items + walk.slot, reads * sizeof(*items));
-            asking->reads = (TfEntries){items, reads, reads};
+    TfHeld **bare = chosen ? &chosen->held : &note->held;
+    TfHeld *held = run ? NULL : *bare;
+    if (!held) {
+        held = arena_alloc(a, sizeof(*held));
+        if (!held) return false;
+        *held = (TfHeld){.read = note, .end = own ? run->last : note, .own = run,
+                         .chosen = chosen};
+        if (note->of->kind == TF_PROBE) {
+            const TfSpaceNote *end = (const TfSpaceNote *)held->end;
+            held->token = end->token;
+            held->edits = ((const TfSpaceNote *)note)->edits;
+            if (own && !held->edits) held->edits = run->edits;
         }
-        asking->fallen = !items;
+        if (chosen) {
+            held->before = (uint32_t)chosen->number;
+            held->needed = (size_t)(chosen->number >> 32) + 1u;
+        }
+        if (!run) *bare = held;
     }
-    f->entries.len = walk.slot;
-    free(results);
-    free(givens);
-    bindings_builder_rollback(&f->builder, mark);
-    arena_free(&arena);
-}
-
-/* Whether ASKING and those before it stand in the program as it is. */
-static bool tf_asking_stands(TfFire *f, TfAsking *asking) {
-    if (!asking)
+    /* Of several readings by one pattern the first asks the most. */
+    bool whole = !state && !chosen && !now->part;
+    if (whole && note->by->let == reads->lets) {
+        reads->conditions[note->by->at].held = held;
         return true;
-    if (!tf_asking_stands(f, asking->before))
-        return false;
-    if (!asking->acted && !asking->fallen && asking->program != tf_program_now(f))
-        tf_ask_again(f, asking);
-    return !asking->fallen && !f->interrupted;
+    }
+    if (!tf_room(a, (void **)&reads->conditions, &reads->cap, reads->len,
+                 sizeof(*reads->conditions))) return false;
+    if (whole) {
+        note->by->let = reads->lets;
+        note->by->at = reads->len;
+    }
+    reads->conditions[reads->len++] = (TfCondition){held, again ? now->open : 0u};
+    if (state) now->open = reads->len;
+    return true;
 }
 
-/* Whether the program still makes the tests of an `all`, which have refused rows
- * without a question, as it did. */
-static bool tf_tests_stand(TfFire *f) {
-    CettaNativeQueryFilter filter;
-    for (size_t i = f->plan.kernel_len; f->plan.has_all && i < f->plan.len; i++) {
-        const TfConjunct *c = &f->plan.items[i];
-        if (c->tested && !f->host->guard_filter(f->host->context, f->scratch, c->pattern,
-                                                c->expression, &filter))
+/* The conditions on the present path, from its end back to where the lets in
+ * question began: those of an extension, or else all of the match's. */
+static bool tf_read_path(TfReads *reads, TfLetWalk *let) {
+    const CettaReadLog *log = reads->scope.log;
+    const CettaReadPath last = let->path;
+    CettaReadPath end = 0u;
+    for (TfLetWalk *each = let; each && each->extension == let->extension; each = each->outer) {
+        each->from = each->to = 0u;
+        end = each->begun;
+    }
+    reads->walks++;
+    reads->lets++;
+    reads->len = reads->first = 0u;
+    CettaReadWalk at = {.at = log->path};
+    while (at.at > end) {
+        TfNote *note = (TfNote *)cetta_read_log_back(log, &at, &reads->scope);
+        if (!note || at.entry <= end) break;
+        while (at.entry <= let->begun) { /* an earlier let's code made it */
+            let->to = reads->len;
+            let = let->outer;
+            let->from = reads->first = reads->len;
+            reads->lets++;
+        }
+        struct TfNow *now = &note->of->now[at.part != 0u];
+        if (now->walk != reads->walks || now->part != at.part)
+            *now = (struct TfNow){.walk = reads->walks, .part = at.part};
+        /* What an extension read since is a condition of its firings only. */
+        if (!note->by ? !tf_rest_on_write(reads, now, note)
+                      : at.entry <= last && !note->of->over &&
+                        !(let->did && note->of->kind == TF_PROGRAM) &&
+                        !tf_rest_on_reading(reads, now, note, at.choice)) return false;
+    }
+    let->to = reads->len;
+    return true;
+}
+
+/* Add to the walk's footprint what the match it has come to rests on: of each
+ * let whose code read something, what must still hold of that, and after it
+ * the let's answer (TF_LET).  A firing of an extension rests on what the
+ * extension's own lets read. */
+static bool tf_rest_on(TfFire *f) {
+    TfReads *reads = f->reads;
+    if (!f->lets || !reads) return true;
+    const CettaReadLog *log = reads->scope.log;
+    if (!log || log->failed) return false;
+    if (f->lets->extension != f->extension) return true;
+    if (reads->rested_let != f->lets || reads->rested != log->path ||
+        reads->rested_log != log->appended) {
+        reads->rested_let = NULL;
+        if (!tf_read_path(reads, f->lets)) return false;
+        reads->rested_let = f->lets;
+        reads->rested = log->path;
+        reads->rested_log = log->appended;
+    }
+    for (const TfLetWalk *let = f->lets; let && let->extension == f->extension;
+         let = let->outer) {
+        size_t before = f->entries.len;
+        for (size_t i = let->from; i < let->to; ++i) {
+            TfHeld *held = reads->conditions[i].held;
+            if (!held) continue;
+            const TfSubject *of = held->read->of;
+            TfEntry entry = {.access = of->kind, .held = held};
+            if (of->kind == TF_PROBE) {
+                entry.space_ref = of->thing ? NULL : of->name;
+                entry.space = (Space *)held->token.space;
+            } else if (of->kind == TF_PROGRAM) {
+                entry.space = (Space *)of->thing;
+            }
+            if (!tf_entries_push(&f->entries, entry)) return false;
+        }
+        if (f->entries.len == before) continue;
+        f->conditions_kept = true;
+        if (let->kept && !tf_entries_push(&f->entries, (TfEntry){
+                .access = TF_LET, .conjunct = (uint32_t)let->at, .atom = let->kept,
+                .slot = let->did}))
             return false;
     }
     return true;
 }
 
-static bool tf_entries_onto(TfEntries *to, const TfEntries *from) {
-    bool kept = true;
-    for (size_t i = 0u; kept && i < from->len; i++)
-        kept = tf_entries_push(to, from->items[i]);
-    return kept;
+/* The log of what the rule's own lets read, or else an enclosing observer's:
+ * they are the same one where both are there. */
+static CettaReadLog *tf_read_log(const TfFire *f) {
+    return f->reads ? f->reads->scope.log : f->host->reads;
 }
 
-static TfStatus tf_candidate_asked(TfFire *f, TfCandidate *c) {
-    if (c->fallen || c->error || c->program == tf_program_now(f))
-        return TF_CONTINUE;
-    bool stands = tf_asking_stands(f, c->asking);
-    for (TfAsking *q = c->all; stands && q; q = q->beside)
-        stands = tf_asking_stands(f, q);
-    if (f->interrupted)
-        return TF_INTERRUPTED;
-    c->fallen = !stands || !tf_tests_stand(f);
-    c->program = f->programs;
-    c->kernel.len = c->walked;
-    bool kept = true;
-    for (const TfAsking *q = c->asking; kept && q; q = q->before)
-        kept = tf_entries_onto(&c->kernel, &q->reads);
-    for (const TfAsking *q = c->all; kept && q; q = q->beside)
-        kept = tf_entries_onto(&c->kernel, &q->reads);
-    return kept ? TF_CONTINUE : TF_ERROR;
+/* A step of the walk leaves the log where it found it: what one alternative
+ * read or met is on no other's path.  The firings of an extension are made
+ * together and are on one path, and the firing that was made stays. */
+typedef struct {
+    const TfFire *fire;
+    CettaReadLog *log;
+    CettaReadPath path;
+} TfWalkPlace;
+
+static TfWalkPlace tf_walk_place(const TfFire *f) {
+    CettaReadLog *log = f->extension ? NULL : tf_read_log(f);
+    return (TfWalkPlace){f, log, log ? log->path : 0u};
 }
 
-/* The questions that the candidates FROM up to UNTIL rest on have the answers now
- * that they had, or a candidate is fallen. */
-static TfStatus tf_candidates_asked(TfFire *f, size_t from, size_t until) {
-    TfStatus status = TF_CONTINUE;
-    for (size_t i = from; f->asks_again && status == TF_CONTINUE && i < until; i++)
-        status = tf_candidate_asked(f, &f->candidates[i]);
-    return status;
+static void tf_walk_leave(const TfWalkPlace *place) {
+    if (place->log && !place->fire->answer) cetta_read_log_go(place->log, place->path);
+}
+
+/* The path a candidate was found on, for an enclosing observer. */
+static CettaReadPath tf_keep_path(const TfFire *f) {
+    CettaReadLog *log = f->host->reads;
+    if (!log) return 0u;
+    cetta_read_log_keep(log);
+    return log->path;
+}
+
+static CettaReadMark tf_begin_extension(const TfFire *f) {
+    const CettaReadLog *log = f->lets && f->reads ? f->reads->scope.log : NULL;
+    return log ? cetta_read_log_mark(log) : (CettaReadMark){0};
+}
+
+/* The conditions of the extension's candidate are in its footprint. NAMED: it
+ * was kept. */
+static void tf_end_extension(TfFire *f, const CettaReadMark *mark, bool named) {
+    if (mark->first)
+        cetta_read_log_forget(f->reads->scope.log, mark, &f->reads->scope, named);
+}
+
+/* What the evaluator has seen the code do since it was last asked is WALK's. */
+static void tf_question_did(TfLetWalk *walk) {
+    TfReads *reads = walk->fire->reads;
+    if (!reads) return;
+    const bool did = reads->scope.acted || reads->scope.wrote;
+    reads->scope.acted = reads->scope.wrote = false;
+    if (!did || walk->did) return;
+    walk->did = true;
+    walk->fire->acts++;
+    reads->rested_let = NULL;
+}
+
+/* The let's code runs next. */
+static void tf_begin_question(TfLetWalk *walk) {
+    TfFire *f = walk->fire;
+    if (f->propose || !f->host->read_enter || !f->host->read_leave) return;
+    walk->extension = f->extension;
+    walk->candidates = f->candidate_len;
+    TfReads *reads = f->reads;
+    if (!reads) {
+        reads = f->reads = &walk->record;
+        reads->fire = f;
+        reads->registry = f->host->named_registry ? f->host->named_registry() : NULL;
+        reads->scope = (CettaEvalReadScope){.observe = tf_observe_reply, .match = tf_observe_match,
+            .context = reads, .location = tf_observe_location,
+            .state = tf_observe_state, .named = tf_observe_named,
+            .written = tf_observe_write, .stepped = tf_observe_step,
+            .ended = tf_observe_ended, .program = tf_observe_program,
+            .remembered = f->host->memory ? tf_observe_remembered : NULL,
+            .looks = walk->looks, .answers = &walk->paths};
+        f->host->read_enter(&reads->scope);
+    } else {
+        walk->enclosing = reads->scope.answers;
+        reads->scope.answers = &walk->paths;
+        if (reads->scope.log) walk->mark = cetta_read_log_mark(reads->scope.log);
+    }
+    if (reads->scope.log) walk->begun = reads->scope.log->path;
+    walk->waiting = reads->begun;
+    reads->begun = walk->begun;
+    reads->asking = true;
 }
 
 static void tf_end_question(TfLetWalk *walk) {
-    tf_question_leave(walk);
-    walk->fire->acts += walk->reads.acted;
-    tf_asking_end(walk);
-    walk->fire->entries.len = walk->slot;
+    TfFire *f = walk->fire;
+    TfReads *reads = f->reads;
+    if (!reads) return;
+    if (reads->asking) tf_question_did(walk);
+    reads->asking = false;
+    CettaReadLog *log = reads->scope.log;
+    bool named = f->host->reads && f->candidate_len > walk->candidates;
+    if (reads == &walk->record) {
+        f->reads = NULL;
+        reads->scope.keeps_paths = named;
+        f->host->read_leave(&reads->scope);
+        if (reads->scope.incomplete) f->interrupted = true;
+    } else {
+        reads->scope.answers = walk->enclosing;
+        reads->begun = walk->waiting;
+        if (log && walk->extension) cetta_read_log_join(log, &walk->mark, true);
+        else if (log) cetta_read_log_forget(log, &walk->mark, &reads->scope, named);
+    }
+    free(walk->paths.items);
+}
+
+/* The walk goes on from the let's answer found on the present path.  What it
+ * reads and changes there is no question's. */
+static TfStatus tf_walk_on(TfLetWalk *walk) {
+    TfFire *f = walk->fire;
+    TfReads *reads = f->reads;
+    CettaReadLog *log = reads ? reads->scope.log : NULL;
+    bool asking = reads && reads->asking;
+    if (asking) tf_question_did(walk);
+    if (reads) reads->asking = false;
+    if (log) walk->path = log->path;
+    walk->outer = f->lets;
+    f->lets = walk;
+    TfStatus status = tf_walk(f, walk->at + 1u);
+    f->lets = walk->outer;
+    if (log) cetta_read_log_go(log, walk->path);
+    if (reads) reads->asking = asking;
+    return status;
+}
+
+/* ── Whether a reading still holds ────────────────────────────────────── */
+
+/* Two elements that disagree show at sight that STORED does not answer
+ * PATTERN.  The outer expression of a private list cell is not its logical
+ * shape. */
+static bool tf_elements_disagree(Atom *p, Atom *q) {
+    return p->kind != ATOM_VAR && p->kind != ATOM_EXPR &&
+        q->kind != ATOM_VAR && q->kind != ATOM_EXPR && !atom_eq(p, q);
+}
+
+static bool tf_disagrees_at_sight(Atom *pattern, Atom *stored) {
+    /* A space that answers for the atoms it holds disagrees with none at sight. */
+    if (g_match_spaces_custom || atom_is_carrier(stored) || atom_is_carrier(pattern))
+        return false;
+    if (pattern->kind != ATOM_EXPR || stored->kind != ATOM_EXPR)
+        return tf_elements_disagree(pattern, stored);
+    if (stored->expr.len != pattern->expr.len) return true;
+    for (CettaExprIndex i = 0; i < pattern->expr.len; ++i)
+        if (tf_elements_disagree(pattern->expr.elems[i], stored->expr.elems[i])) return true;
+    return false;
+}
+
+/* Whether the atom STORED, whose variables are its own, certainly does not
+ * answer PATTERN as the reads of the firing CONTEXT find it. */
+static bool tf_disjoint_fact(void *context, Atom *pattern, Atom *stored) {
+    const TfFire *f = context;
+    if (!stored) return false;
+    if (tf_disagrees_at_sight(pattern, stored)) return true;
+    CETTA_FRAME_IDENTITY_SCOPE(scope);
+    Arena arena;
+    arena_init_detached(&arena);
+    CettaMatchCompletion met = CETTA_MATCH_INCOMPLETE;
+    CettaFrameIdentity epoch = CETTA_FRAME_IDENTITY_NONE;
+    BindingsBuilder values;
+    if (bindings_builder_init(&values, NULL)) {
+        const bool open = atom_has_vars(stored);
+        if (open && !cetta_frame_identity_scope_try(&scope, &epoch)) {
+            /* No name is left for its variables. */
+        } else if (f->host->dialect != CETTA_TRANSFORM_DIALECT_PETTA ||
+                   !petta_semantics_open_cons_built()) {
+            met = match_atoms_epoch_builder_checked(pattern, stored, &values, &arena,
+                                                    epoch, UINT64_MAX);
+        } else if (!open || (stored = atom_freshen_epoch(&arena, stored, epoch))) {
+            met = petta_semantics_match_lowered_head(&arena, pattern, stored, &values)
+                ? CETTA_MATCH_MATCHED : CETTA_MATCH_REFUTED;
+        }
+        bindings_builder_free(&values);
+    }
+    arena_free(&arena);
+    return met == CETTA_MATCH_REFUTED;
+}
+
+static int tf_later_steps_first(const void *left, const void *right) {
+    const SpaceEntrySteps *a = left, *b = right;
+    return a->last < b->last ? 1 : a->last > b->last ? -1 : 0;
+}
+
+/* The steps of RUN, if any, the latest first.  A transaction inside the code
+ * has a journal of its own, whose steps lie between those of another. */
+static const SpaceEntrySteps *tf_run_steps(TfRun *run, size_t *len) {
+    *len = run ? run->len : 0u;
+    bool sorted = true;
+    for (size_t i = run ? run->sorted : 0u; sorted && i + 1u < *len; i++)
+        sorted = run->steps[i].last > run->steps[i + 1u].last;
+    if (!sorted)
+        qsort(run->steps, run->len, sizeof(*run->steps), tf_later_steps_first);
+    if (run) run->sorted = run->len ? run->len - 1u : 0u;
+    return run ? run->steps : NULL;
+}
+
+/* Whether nobody but its path has changed since ENTRY what HELD rests on. */
+static bool tf_left_alone(TfFire *f, TfHeld *held, const SpaceEntry *entry) {
+    size_t own_len;
+    const SpaceEntrySteps *own = tf_run_steps(held->own, &own_len);
+    if (!held->chosen)
+        return space_entry_pattern_current(entry, held->read->by->pattern, own, own_len,
+                                           tf_disjoint_fact, f);
+    size_t before = held->before, needed = held->needed;
+    if (!space_entry_copies_current(entry, held->chosen->atom, &before, &needed,
+                                    own, own_len)) return false;
+    held->before = before;
+    held->needed = needed;
+    return true;
+}
+
+/* HELD stands in SPACE as that is now.  The caller holds SPACE since it asked. */
+static void tf_held_renew(TfFire *f, TfHeld *held, Space *space) {
+    const SpaceEntry *edits = tf_direct_open(f, space);
+    if (!edits) return; /* it is looked at from further back again */
+    held->token = space_read_token(space);
+    held->edits = edits;
+}
+
+/* Whether SPACE, which its name leads to since HELD, has nothing that answers HELD's
+ * pattern.  Of a space with modules in it that is not said. */
+static bool tf_still_finds_nothing(TfFire *f, const TfHeld *held, const Space *space) {
+    if (space_has_dependencies(space)) return false;
+    for (CettaIndex i = 0u, length = space_length64(space); i < length; ++i) {
+        if (!tf_spend(f)) return false;
+        Atom *there = space_get_at64(space, i);
+        if (!there || !tf_disjoint_fact(f, held->read->by->pattern, there)) return false;
+    }
+    return true;
+}
+
+/* The path had put the chosen copy into SPACE itself, the only one then, and
+ * did not find it: it knew it. */
+static bool tf_knew_its_copy(TfFire *f, TfHeld *held, Space *space) {
+    size_t own_len;
+    const SpaceEntrySteps *own = tf_run_steps(held->own, &own_len);
+    int64_t since;
+    size_t copies = 0u;
+    Atom *atom = own_len
+        ? term_universe_get_atom(space->native.universe, held->chosen->atom) : NULL;
+    if (!atom || !space_entry_copy_added(held->edits, held->chosen->atom, own, own_len,
+                                         &since) ||
+        tf_each_copy(f, space, atom, 0u, &copies, NULL) != TF_CONTINUE ||
+        (int64_t)copies - since != 1) return false;
+    held->before = 0u;
+    held->needed = 1u;
+    return true;
+}
+
+/* Whether SPACE still shows what was read of it: the order and multiplicity
+ * of a whole reading, or what answers a pattern.  Never call the premise
+ * here. */
+static bool tf_space_read_holds(TfFire *f, TfHeld *held, Space *space) {
+    if (held->chosen && !held->needed) return true;
+    if (!space) return !held->token.space;
+    if (CETTA_COORDINATION_ACTIVE() &&
+        !space_guard_admits(space, space_observation_mode(space))) return false;
+    Atom *pattern = held->read->by->pattern;
+    if (pattern) space_look_ask_matches(space, pattern);
+    CETTA_LOOK_COVER_WHERE(asked, pattern != NULL);
+    /* Judged at one moment: what others write there meanwhile comes after it. */
+    CETTA_SCOPED_SPACE_OBSERVE(moment, space);
+    const bool itemized = tf_space_answers_by_rows(space);
+    bool holds = held->token.space == space && space_read_token_is_current(held->token);
+    /* A location that has a space by now can still be as empty as it was. */
+    if (!holds && !held->token.space && !space_length64(space))
+        holds = !space_has_dependencies(space);
+    if (!holds) {
+        if (!itemized || (held->token.space &&
+                          space_instance_id(space) != held->token.instance_id)) return false;
+        holds = held->edits && tf_left_alone(f, held, held->edits);
+        if (!holds && held->chosen)
+            holds = held->edits && tf_knew_its_copy(f, held, space);
+        else if (!holds)
+            holds = pattern && !held->token.space && tf_still_finds_nothing(f, held, space);
+        if (!holds) return false;
+        if (held->token.space) tf_held_renew(f, held, space);
+    }
+    /* Read before the step wrote there, it also rests on what others' code has
+     * written to the step's copy. */
+    CettaTransformCopy copy = {0};
+    if (!f->host->step_copy || !f->host->step_copy(f->host->context, space, &copy) ||
+        !copy.changed)
+        return true;
+    if (!tf_space_answers_by_rows(copy.space) || !tf_left_alone(f, held, copy.changes))
+        return false;
+    tf_held_renew(f, held, copy.space);
+    return true;
+}
+
+static TfStatus tf_read_is_so(TfFire *f, TfEntry *e, bool *hold) {
+    TfHeld *held = e->held;
+    const TfNote *read = held->read;
+    if (!read) {
+        *hold = false;
+        return TF_CONTINUE;
+    }
+    const TfSubject *of = read->of;
+    const char *what = "space";
+    if (of->over) {
+        /* What an answer kept before the space ended rests on is gone. */
+        *hold = false;
+    } else if (e->access == TF_NAMED) {
+        what = "named state";
+        const Registry *registry = f->host->named_registry();
+        *hold = registry == of->thing &&
+            tf_same(registry_state_revision(registry, of->name), read->version);
+    } else if (e->access == TF_STATE) {
+        what = "state";
+        StateCellSnapshot now = {0};
+        *hold = state_cell_snapshot_acquire((StateCell *)of->thing, &now) &&
+            state_cell_image_number(now.image) == read->version;
+        state_cell_snapshot_release(&now);
+    } else if (e->access == TF_MEMORY) {
+        what = "remembered";
+        *hold = tf_same(f->host->memory(), read->version);
+    } else if (e->access == TF_PROGRAM) {
+        what = "program";
+        const TfNote *end = held->end;
+        *hold = (tf_inside_step(f->host) || tf_in_step(f->host, e->space) == e->space) &&
+            tf_same(tf_program(f->host, e->space), end->by ? end->version : end->left) &&
+            tf_authority_current(read->known);
+    } else {
+        Space *now = e->space;
+        /* Inside a step the name stands for the step's copy of the space. */
+        *hold = !e->space_ref || (f->host->resolve_space(f->host->context,
+            e->space_ref, &now) &&
+            (!e->space || tf_named_space(now) == tf_named_space(e->space)));
+        if (e->space) now = e->space;
+        /* Another answer has found that it holds in the step's copy, which is
+         * looked at from there on. */
+        Space *found = (Space *)held->token.space;
+        if (now && found && found != now && tf_named_space(found) == now) now = found;
+        *hold = *hold && tf_space_read_holds(f, held, now);
+        if (*hold && held->token.space) e->space = (Space *)held->token.space;
+        what = !e->space ? "empty service" : held->chosen ? "one copy service" :
+            read->by->pattern ? "pattern service" : "whole service";
+    }
+    if (transform_trace())
+        fprintf(stderr, "[transform] %s read %s\n", what, *hold ? "current" : "stale");
+    return f->interrupted ? TF_INTERRUPTED : TF_CONTINUE;
+}
+
+/* A read of a let's code: *HOLD whether it would read the same now.  The
+ * question asks that, and no pattern of the rule. */
+static TfStatus tf_read_holds(TfFire *f, TfEntry *e, bool *hold) {
+    space_look_question(true);
+    TfStatus status = tf_read_is_so(f, e, hold);
+    space_look_question(false);
+    return status;
 }
 
 /* The filter recognizes the host's unshadowed comparison and a closed
@@ -4899,6 +4682,41 @@ static bool tf_integer_test(TfFire *f, const TfConjunct *c) {
     return true;
 }
 
+/* The question of WALK under the bindings so far, and the variables that its
+ * code may still bind.  False: out of memory. */
+static bool tf_let_resolve(TfLetWalk *walk) {
+    TfFire *f = walk->fire;
+    const TfConjunct *c = walk->conjunct;
+    walk->resolved = atom_has_vars(c->expression) ? tf_apply(f, c->expression)
+                                                  : c->expression;
+    if (!walk->resolved || !f->host->evaluate_bound || !atom_has_vars(walk->resolved))
+        return walk->resolved != NULL;
+    /* A proposal, and the answer it prefers, show the code with all the values
+     * its evaluation gave. */
+    Atom *open = f->propose || c->preferred ? walk->resolved
+                                            : tf_open_variables(f, walk->at);
+    open = open && open != walk->resolved ? tf_apply(f, open) : open;
+    if (!open || !(walk->unbound = tf_variable_tuple(f, open)))
+        return false;
+    if (walk->unbound->expr.len == 0u) walk->unbound = NULL;
+    return true;
+}
+
+/* Its answers, and what each gave those variables. */
+static bool tf_let_evaluate(TfLetWalk *walk, Atom ***results, Atom ***givens,
+                            size_t *len, Atom **error) {
+    TfFire *f = walk->fire;
+    f->effects = true;
+    space_look_question(true);
+    bool evaluated = f->host->evaluate_bound
+        ? f->host->evaluate_bound(f->host->context, f->scratch, walk->conjunct->expression,
+                                  tf_bindings(f), walk->unbound, results,
+                                  walk->unbound ? givens : NULL, len, error)
+        : f->host->evaluate(f->host->context, f->scratch, walk->resolved, results, len, error);
+    space_look_question(false);
+    return evaluated;
+}
+
 /* The tuple and value use the same substitution. Snapshot both before
  * unifying the result with its pattern, which can further bind the tuple. */
 static Atom *tf_let_answer(TfLetWalk *walk, Atom *result) {
@@ -4909,36 +4727,34 @@ static Atom *tf_let_answer(TfLetWalk *walk, Atom *result) {
     return value && instance ? atom_expr2(f->scratch, value, instance) : NULL;
 }
 
-/* A direct match projecting a variable is a positive choice. Keep its
- * particular row under the bindings of this reply. A test of a collection
- * of replies cannot be narrowed this way. Restore the uninstantiated
- * question before asking the generator for its next answer. */
-static TfStatus tf_after_reply(TfLetWalk *walk) {
+static bool tf_let_match(TfFire *f, Atom *pattern, Atom *value) {
+    /* PeTTa can return private list carriers. HE uses structural matching. */
+    return f->host->dialect == CETTA_TRANSFORM_DIALECT_HE
+        ? tf_unify(f, pattern, value)
+        : petta_semantics_match_lowered_head(f->scratch, pattern, value, &f->builder);
+}
+
+/* What the code read can change before this answer's firing commits. Keep
+ * the values the question's variables had when it was asked and the answer it
+ * was given: (ARGUMENTS VALUE), and for code with variables the firing had
+ * not bound, those and what the answer gave them, (ARGUMENTS VALUE VARIABLES
+ * GIVEN). The caller keeps the answer before it binds anything. An answer
+ * that read nothing stands. */
+static bool tf_keep_answer(TfLetWalk *walk, Atom *value, Atom *given) {
     TfFire *f = walk->fire;
-    for (size_t i = walk->slot; i < f->entries.len; ++i) {
-        TfEntry *e = &f->entries.items[i];
-        if (e->access != TF_PROBE || !e->space) continue;
-        TfServiceRead *question = e->observation;
-        if (!question->projected || !atom_has_vars(question->pattern)) continue;
-        Atom *row = tf_apply(f, walk->resolved->expr.elems[2]);
-        if (!row) return TF_ERROR;
-        if (atom_has_vars(row)) break;
-        /* An argument can be lent by a machine that resumes after this
-         * answer. Keep the saved projection and its ordinal together. */
-        row = atom_deep_copy(f->scratch, row);
-        if (!row) return TF_ERROR;
-        TfServiceRead *reply = arena_alloc(f->scratch, sizeof(*reply));
-        if (!reply) return TF_ERROR;
-        *reply = *question;
-        reply->pattern = row;
-        if (!tf_let_classes_rank(f->scratch, &walk->projections, row, &reply->rank))
-            return TF_ERROR;
-        e->observation = reply;
-        TfStatus status = tf_walk(f, walk->at + 1u);
-        f->entries.items[i].observation = question;
-        return status;
+    const CettaReadLog *log = f->reads ? f->reads->scope.log : NULL;
+    walk->kept = NULL;
+    if (!log || log->path == walk->begun || !f->host->ask_again)
+        return true;
+    if (!walk->arguments) {
+        Atom *parameters = tf_variable_tuple(f, walk->conjunct->expression);
+        walk->arguments = parameters ? tf_apply(f, parameters) : NULL;
     }
-    return tf_walk(f, walk->at + 1u);
+    Atom *parts[4] = {walk->arguments, value, walk->unbound,
+                      given ? given : walk->unbound};
+    walk->kept = walk->arguments
+        ? atom_expr(f->scratch, parts, walk->unbound ? 4u : 2u) : NULL;
+    return walk->kept != NULL;
 }
 
 /* Run the tail while this answer is current. The proposals of a single
@@ -4956,20 +4772,18 @@ static bool tf_visit_answer(TfLetWalk *walk, Atom *result, Atom *given) {
         walk->groups = groups;
         walk->cap = cap;
     }
-    if (!f->propose && !tf_asking_answer(walk, result, given, true)) {
+    uint32_t mark = bindings_builder_save(&f->builder);
+    if (!f->propose && !tf_keep_answer(walk, result, given)) {
         walk->status = TF_ERROR;
         return false;
     }
-    uint32_t mark = bindings_builder_save(&f->builder);
     if (walk->unbound && given && !tf_let_match(f, walk->unbound, given)) {
         bindings_builder_rollback(&f->builder, mark);
         return true;
     }
     if (!f->propose) {
-        walk->reads.paused = true;
         if (tf_let_match(f, walk->conjunct->pattern, result))
-            walk->status = tf_after_reply(walk);
-        walk->reads.paused = false;
+            walk->status = tf_walk_on(walk);
     } else {
         Atom *answer = tf_let_answer(walk, result);
         if (!answer) {
@@ -4993,6 +4807,167 @@ static bool tf_visit_let(void *data, Atom *result, Atom *given) {
     bool more = tf_visit_answer(data, result, given);
     space_look_question(true);
     return more;
+}
+
+/* ── A question asked again ───────────────────────────────────────────── */
+
+typedef struct {
+    TfLetWalk *walk;
+    const TfEntry *question;    /* TF_LET, with the answer that was kept */
+    Atom *value, *given;
+    size_t at;                  /* how many answers there have been */
+    bool found, failed;
+} TfAskedAgain;
+
+/* The kept answer is one value with the values its evaluation gave the
+ * question's variables: compare the two together.  The firing rests on what
+ * the way to the same answer reads now. */
+static bool tf_same_answer(void *data, Atom *value, Atom *given) {
+    TfAskedAgain *again = data;
+    TfLetWalk *walk = again->walk;
+    TfFire *f = walk->fire;
+    const size_t at = again->at++;
+    if (!again->given) {
+        again->found = atom_alpha_eq(value, again->value);
+    } else {
+        Atom *kept = atom_expr2(f->scratch, again->value, again->given);
+        Atom *now = given ? atom_expr2(f->scratch, value, given) : NULL;
+        again->failed = !kept || (given && !now);
+        again->found = kept && now && atom_alpha_eq(now, kept);
+    }
+    if (again->found) {
+        CettaReadLog *log = f->reads ? f->reads->scope.log : NULL;
+        if (log && at < walk->paths.len) cetta_read_log_go(log, walk->paths.items[at]);
+        if (log) walk->path = log->path;
+        walk->kept = again->question->atom;
+        walk->outer = f->lets;
+        f->lets = walk;
+        again->failed = !tf_rest_on(f);
+        f->lets = walk->outer;
+    }
+    return !again->failed && !again->found;
+}
+
+/* The question at *LET of ENTRIES, which only looked, is asked again, as it
+ * was asked then: *HOLD whether the code still gives its answer. No other
+ * answer takes its place, and code that would do something now has none: it is
+ * stopped before that. What it reads now takes the place of what it had read,
+ * the entries from FIRST on. */
+static TfStatus tf_premise_again(TfFire *f, TfEntries *entries, size_t first,
+                                 size_t *let, bool *hold) {
+    const TfEntry question = entries->items[*let];
+    const TfConjunct *c = &f->plan.items[question.conjunct];
+    Atom *const *kept = question.atom->expr.elems;
+    const bool open = question.atom->expr.len == 4u;
+    CettaEvalOnlyLooks looks;
+    TfLetWalk walk = {.fire = f, .conjunct = c, .at = question.conjunct,
+                      .slot = f->entries.len, .looks = &looks};
+    TfAskedAgain again = {.walk = &walk, .question = &question, .value = kept[1],
+                          .given = open ? kept[3] : NULL};
+    Atom *parameters = tf_variable_tuple(f, c->expression);
+    Bindings asked;
+    bindings_init(&asked);
+    bool ready = parameters != NULL;
+    for (CettaExprIndex i = 0u; ready && i < parameters->expr.len; i++) {
+        Atom *argument = kept[0]->expr.elems[i];
+        ready = atom_eq(parameters->expr.elems[i], argument) ||
+            bindings_add_var(&asked, parameters->expr.elems[i], argument);
+    }
+    Atom *error = NULL;
+    if (ready) {
+        tf_begin_question(&walk);
+        space_look_question(true);
+        ready = f->host->ask_again(f->host->context, f->scratch, c->expression, &asked,
+            open ? kept[2] : NULL, tf_same_answer, &again, &error);
+        space_look_question(false);
+        tf_end_question(&walk);
+    }
+    bindings_free(&asked);
+    if (transform_trace())
+        fprintf(stderr, "[transform] evaluate let (again): %s\n",
+                again.found ? "same answer" : "answer gone");
+    *hold = again.found;
+    if (!ready || again.failed) {
+        f->error = error;
+        return f->interrupted ? TF_INTERRUPTED : TF_ERROR;
+    }
+    const size_t reads = f->entries.len - walk.slot;
+    if (again.found) {
+        /* Without reads the answer rests on nothing. */
+        const size_t after = entries->len - *let - 1u;
+        for (size_t i = *let + 1u - first; i < reads; i++)
+            if (!tf_entries_push(entries, question)) return TF_ERROR;
+        memmove(&entries->items[first + reads], &entries->items[*let + 1u],
+                after * sizeof(*entries->items));
+        memcpy(&entries->items[first], &f->entries.items[walk.slot],
+               reads * sizeof(*entries->items));
+        entries->len = first + reads + after;
+        *let = first + reads;
+    }
+    f->entries.len = walk.slot;
+    return TF_CONTINUE;
+}
+
+/* Whether the program still makes the tests of an `all`, which have refused
+ * atoms without a question, as it did. */
+static bool tf_tests_stand(TfFire *f) {
+    CettaNativeQueryFilter filter;
+    if (!f->plan.has_all || tf_knowledge_current(&f->walked)) return true;
+    for (size_t i = f->plan.kernel_len; i < f->plan.len; i++) {
+        const TfConjunct *c = &f->plan.items[i];
+        if (c->tested && !f->host->guard_filter(f->host->context, f->scratch, c->pattern,
+                                                c->expression, &filter))
+            return false;
+    }
+    return true;
+}
+
+/* Whether all that the questions of ENTRIES read is so now, or, where ASKS,
+ * the questions still have their answers: *HOLD.  Code runs then, and no space
+ * is held. */
+static TfStatus tf_questions_stand(TfFire *f, TfEntries *entries, bool asks, bool *hold) {
+    *hold = true;
+    for (size_t i = 0u; *hold && i < entries->len;) {
+        const size_t first = i;
+        while (i < entries->len && tf_is_read(&entries->items[i])) {
+            TfStatus status = tf_read_holds(f, &entries->items[i], hold);
+            if (status != TF_CONTINUE) return status;
+            if (!*hold) break;
+            i++;
+        }
+        if (*hold) {
+            i += i < entries->len;
+            continue;
+        }
+        while (i < entries->len && entries->items[i].access != TF_LET) i++;
+        /* One that did something has happened, and is not asked again. */
+        if (!asks || i == entries->len || entries->items[i].slot) return TF_CONTINUE;
+        TfStatus status = tf_premise_again(f, entries, first, &i, hold);
+        if (status != TF_CONTINUE) return status;
+    }
+    return TF_CONTINUE;
+}
+
+static TfStatus tf_candidate_stands(TfFire *f, TfCandidate *c, bool asks, bool *hold) {
+    *hold = !c->fallen && tf_tests_stand(f);
+    TfStatus status = TF_CONTINUE;
+    if (!f->conditions_kept || c->error) return status;
+    for (size_t part = 0u; status == TF_CONTINUE && *hold && part <= c->firing_len; part++)
+        status = tf_questions_stand(f, part ? &c->firings[part - 1u].entries : &c->kernel,
+                                    asks, hold);
+    return status;
+}
+
+/* The questions that the candidates FROM up to UNTIL rest on have the answers
+ * now that they had, or a candidate is fallen. */
+static TfStatus tf_candidates_asked(TfFire *f, size_t from, size_t until) {
+    TfStatus status = TF_CONTINUE;
+    for (size_t i = from; f->plan.has_let && status == TF_CONTINUE && i < until; i++) {
+        bool hold = true;
+        status = tf_candidate_stands(f, &f->candidates[i], true, &hold);
+        f->candidates[i].fallen = !hold;
+    }
+    return status;
 }
 
 static TfStatus tf_label_let(TfLetWalk *walk) {
@@ -5043,6 +5018,7 @@ static TfStatus tf_label_let(TfLetWalk *walk) {
 static TfStatus tf_walk(TfFire *f, size_t at) {
     if (!tf_spend(f))
         return TF_INTERRUPTED;
+    __attribute__((cleanup(tf_walk_leave))) const TfWalkPlace place = tf_walk_place(f);
     if (!f->extension && at == f->plan.propose_len) {
         if (f->propose) return tf_propose(f);
         if (f->branch == SIZE_MAX) return TF_ERROR;
@@ -5063,11 +5039,16 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
         current.space = NULL;
         bool resolved = f->host->resolve_space(f->host->context,
             current.space_ref, &current.space);
-        /* A joint condition says itself what it asks for. */
-        if (resolved && !(c->joint && current.space))
-            tf_observe_query(f, current.space, current.space_ref,
-                             c->joint || c->part || f->host->logic ? NULL
-                             : c->exact && c->found_by ? c->found_by : c->pattern);
+        /* What a read or take can meet is a condition of the list of matches.
+         * A match of it rests on the atoms it met (tf_report_firing), which
+         * were listed before they are visited. */
+        if (f->host->observe_query && resolved && !c->exact) {
+            Atom *probe = c->joint || c->part || f->host->logic ? NULL : c->pattern;
+            if (probe && atom_has_vars(probe)) probe = tf_apply(f, probe);
+            f->host->observe_query(current.space, current.space_ref, probe);
+            if (place.log && (c->kind == TF_READ || c->kind == TF_TAKE))
+                cetta_read_log_go(place.log, place.path);
+        }
         if (!resolved && f->host->dialect == CETTA_TRANSFORM_DIALECT_HE) {
             Atom *parts[4] = {atom_symbol(f->scratch, "match"), current.space_ref,
                 c->pattern, f->template_atom};
@@ -5205,6 +5186,10 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
         return status;
     }
     case TF_LET: {
+        bool met;
+        TfStatus claimed = tf_claims_met(f, &met);
+        if (claimed != TF_CONTINUE || !met)
+            return claimed;
         Atom **results = NULL;
         size_t result_len = 0u;
         Atom *error = NULL;
@@ -5217,10 +5202,10 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
         bool keep_answer = f->propose && !c->preferred;
         __attribute__((cleanup(tf_end_question))) TfLetWalk walk = {
             .fire = f, .conjunct = c, .at = at, .slot = f->entries.len};
-        if (!tf_let_resolve(&walk) || !tf_asking_begin(&walk))
+        if (!tf_let_resolve(&walk))
             return f->effects ? TF_ERROR : TF_FAIL;
         Atom *unbound = walk.unbound;
-        tf_question_enter(&walk, NULL);
+        tf_begin_question(&walk);
         if (keep_answer && !unbound)
             walk.integer_test = tf_integer_test(f, c);
         if (transform_trace())
@@ -5243,8 +5228,7 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
             free(walk.groups);
             return status;
         }
-        evaluated = tf_let_evaluate(&walk, f->scratch, &results, &givens, &result_len,
-                                    &error);
+        evaluated = tf_let_evaluate(&walk, &results, &givens, &result_len, &error);
         if (!evaluated) {
             free(results);
             free(givens);
@@ -5255,29 +5239,16 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
         size_t answer_count = he ? 0u : result_len;
         for (size_t i = 0u; he && i < result_len; i++)
             answer_count += !atom_is_error(results[i]);
-        bool asked = true;
-        for (size_t i = 0u; !f->propose && asked && i < result_len; i++)
-            asked = tf_asking_answer(&walk, results[i], givens ? givens[i] : NULL, false);
         Atom *preferred = c->preferred ? tf_apply(f, c->preferred) : NULL;
-        if (!asked || (c->preferred && !preferred)) {
+        if (c->preferred && !preferred) {
             free(results);
             free(givens);
             return TF_ERROR;
         }
-        walk.reads.paused = true;
-        /* A later branch may look up a space the first answer did not
-         * read. Save the batch before walking any continuation, since its
-         * own conditions reuse the tail of the same entries array. */
-        size_t observations = f->entries.len - walk.slot;
-        TfEntry *batch = NULL;
-        if (he && observations && f->entries.items[f->entries.len - 1u].first_reply) {
-            batch = arena_alloc(f->scratch, observations * sizeof(*batch));
-            if (!batch) {
-                free(results);
-                free(givens);
-                return TF_ERROR;
-            }
-            memcpy(batch, f->entries.items + walk.slot, observations * sizeof(*batch));
+        if (f->reads) {
+            tf_question_did(&walk);
+            f->reads->asking = false;
+            f->reads->scope.answers = NULL;
         }
         /* Only the explicitly written tf:let-first requests a preference. */
         for (unsigned pass = 0u; pass < (preferred ? 2u : 1u); pass++) {
@@ -5291,8 +5262,9 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
                             if (!fault || !tf_reserve_candidate(f) || f->branch == SIZE_MAX)
                                 status = TF_ERROR;
                             else
-                                f->candidates[f->candidate_len++] =
-                                    (TfCandidate){.branch = ++f->branch, .error = fault};
+                                f->candidates[f->candidate_len++] = (TfCandidate){
+                                    .branch = ++f->branch, .error = fault,
+                                    .path = tf_keep_path(f)};
                         } else status = tf_semantic_error(f, results[i]);
                     }
                     continue;
@@ -5302,19 +5274,17 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
                         status = walk.status == TF_CONTINUE ? TF_ERROR : walk.status;
                     continue;
                 }
-                if (batch) {
-                    f->entries.len = walk.slot;
-                    for (size_t j = 0; j < observations; ++j)
-                        if (batch[j].first_reply <= i)
-                            f->entries.items[f->entries.len++] = batch[j];
-                }
                 uint32_t mark = bindings_builder_save(&f->builder);
-                if (unbound && givens && givens[i] && !tf_let_match(f, unbound, givens[i])) {
-                    bindings_builder_rollback(&f->builder, mark);
-                    continue;
+                Atom *given = unbound && givens ? givens[i] : NULL;
+                if (i < walk.paths.len)
+                    cetta_read_log_go(f->reads->scope.log, walk.paths.items[i]);
+                if (!tf_keep_answer(&walk, results[i], given)) {
+                    status = TF_ERROR;
+                    break;
                 }
-                if (tf_let_match(f, c->pattern, results[i]))
-                    status = tf_after_reply(&walk);
+                if ((!given || tf_let_match(f, unbound, given)) &&
+                    tf_let_match(f, c->pattern, results[i]))
+                    status = tf_walk_on(&walk);
                 bindings_builder_rollback(&f->builder, mark);
             }
         }
@@ -5327,6 +5297,8 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
     }
     case TF_NAMED:
     case TF_STATE:
+    case TF_PROGRAM:
+    case TF_MEMORY:
     case TF_PROBE:
     case TF_EDIT:
         break; /* an entry's access, never a conjunct's */
@@ -5338,14 +5310,6 @@ static TfStatus tf_walk(TfFire *f, size_t at) {
 
 static bool tf_exact_occurrences(const TfFire *f) {
     return f->host->logic && f->host->logic->exact_occurrences;
-}
-
-static bool tf_entry_eq(const TfEntry *left, TfKind access, const TfEntry *right, bool exact) {
-    if (exact)
-        return left->access == access && left->space == right->space &&
-            atom_eq(left->atom, right->atom);
-    return left->access == access && atom_alpha_eq(left->space_ref, right->space_ref) &&
-           atom_alpha_eq(left->atom, right->atom);
 }
 
 typedef struct {
@@ -5410,33 +5374,6 @@ typedef struct TfReadyReceipt {
     bool publications_owned;
     bool protocol;
 } TfReadyReceipt;
-
-/* COPIES copies of ATOM the commit took from SPACE_REF. */
-typedef struct {
-    Atom *space_ref;
-    Atom *atom;
-    size_t copies;
-} TfTaken;
-
-#define TF_TAKEN_INLINE 8u
-
-/* A firing into a space.  Should a make be refused after the takes
- * (tf_unmake), TAKEN says what to add back: the copies the commit took, in
- * the order they left, kept in place for a few groups so that the commit
- * allocates nothing more.  EFFECTS, one for each make when the host foresees
- * them (admit_makes), says what each did, so that the undo takes away an
- * atom a make added, nothing where it added nothing, and puts back the atom
- * a make displaced. */
-struct TfDestination {
-    Atom *space_ref;
-    Atom *count;
-    TfTaken *taken;
-    size_t taken_len;
-    TfTaken taken_inline[TF_TAKEN_INLINE];
-    bool split;
-    CettaTransformMake *effects;
-    size_t effect_count;
-};
 
 /* The hash a group of equal entries shares.  Up to renaming, entries are
  * grouped by the dialect's equality (tf_entry_eq), so they are hashed by its
@@ -5619,14 +5556,20 @@ static bool tf_reads_kept(const TfFire *f, const Space *space) {
            space_prefix_epoch(space) < f->read_clock;
 }
 
-/* A take of the atom READ reads counts, with its own copies, the copy the
- * read needs (tf_valid). */
-static bool tf_read_taken(TfGroups *g, const TfEntry *read) {
+/* The group that takes the atom ENTRY claims, whole or else parts of it. */
+static TfGroup *tf_take_of(TfGroups *g, const TfEntry *entry) {
     size_t *slot = NULL;
-    return tf_group_find(g, TF_TAKE, read,
-                         tf_entry_hash(TF_TAKE, read, g->exact), &slot) != NULL ||
-           tf_group_find(g, TF_EDIT, read,
-                         tf_entry_hash(TF_EDIT, read, g->exact), &slot) != NULL;
+    TfGroup *take = tf_group_find(g, TF_TAKE, entry,
+                                  tf_entry_hash(TF_TAKE, entry, g->exact), &slot);
+    return take ? take : tf_group_find(g, TF_EDIT, entry,
+                                       tf_entry_hash(TF_EDIT, entry, g->exact), &slot);
+}
+
+/* The copies of its atom that TAKE's firing needs: those it takes, whole or
+ * parts of them, and one more when it also reads the atom. */
+static size_t tf_copies_needed(const TfGroup *take) {
+    return (take->entry->access == TF_TAKE ? take->count : 0u) + take->edits +
+           (take->reads > 0u ? 1u : 0u);
 }
 
 /* A retained decision still holds when nothing it read has changed: the
@@ -5709,21 +5652,28 @@ static TfStatus tf_visit_copies(TfFire *f, Space *space, Atom *atom,
 
 typedef struct {
     size_t limit, *count;
+    AtomId *id;
 } TfCopyCount;
 
 static bool tf_count_copy(TfFire *f, const SpaceMatchScan *scan,
                           SpaceMatchScanOccurrence occurrence, Atom *copy,
                           void *data) {
-    (void)f, (void)scan, (void)occurrence, (void)copy;
+    (void)f, (void)scan, (void)copy;
     TfCopyCount *copies = data;
+    if (copies->id) {
+        if (*copies->count && occurrence.id != *copies->id)
+            return true;
+        *copies->id = occurrence.id;
+    }
     return ++(*copies->count) != copies->limit;
 }
 
-/* Those counted: LIMIT at most, where it is not 0. */
+/* Those counted: LIMIT at most, where it is not 0.  ID, when not NULL, becomes
+ * the record of the first, and only the copies with that record count. */
 static TfStatus tf_each_copy(TfFire *f, Space *space, Atom *atom,
-                             size_t limit, size_t *count) {
+                             size_t limit, size_t *count, AtomId *id) {
     return tf_visit_copies(f, space, atom, tf_count_copy,
-                           &(TfCopyCount){limit, count});
+                           &(TfCopyCount){limit, count, id});
 }
 
 /* tf:stored: how many copies of the entry's atom are stored.  The PeTTa
@@ -5743,7 +5693,7 @@ static bool tf_stored(TfFire *f, const TfEntry *entry, size_t limit,
         g_match_spaces_custom = spaces_answer;
         return status == TF_CONTINUE;
     }
-    return tf_each_copy(f, entry->space, entry->atom, limit, out) ==
+    return tf_each_copy(f, entry->space, entry->atom, limit, out, NULL) ==
            TF_CONTINUE;
 }
 
@@ -5789,7 +5739,7 @@ static TfStatus tf_valid(TfFire *f, TfGroups *g, bool retain, bool *valid) {
             if (tf_group_find(g, TF_TAKE, group->entry,
                               tf_entry_hash(TF_TAKE, group->entry, g->exact), &slot))
                 continue;
-            size_t needed = group->edits + (group->reads > 0u ? 1u : 0u);
+            size_t needed = tf_copies_needed(group);
             if (!tf_group_stored(f, g, i, needed))
                 return f->effects ? TF_ERROR : TF_FAIL;
             *valid = group->stored >= needed;
@@ -5800,7 +5750,7 @@ static TfStatus tf_valid(TfFire *f, TfGroups *g, bool retain, bool *valid) {
         if (group->entry->access != TF_TAKE) {
             if (group->entry->access == TF_READ && !reads_kept &&
                 !tf_reads_kept(f, group->entry->space) &&
-                !tf_read_taken(g, group->entry)) {
+                !tf_take_of(g, group->entry)) { /* a take counts its copy */
                 if (!tf_group_stored(f, g, i, 1u))
                     return f->effects ? TF_ERROR : TF_FAIL;
                 *valid = group->stored != 0u;
@@ -5823,13 +5773,68 @@ static TfStatus tf_valid(TfFire *f, TfGroups *g, bool retain, bool *valid) {
                     CETTA_RUNTIME_COUNTER_TRANSFORM_TAKE_PREPARATION_DECLINED);
         }
         first_take = first_take && own;
-        size_t needed = take->count + take->edits + (take->reads > 0u ? 1u : 0u);
+        size_t needed = tf_copies_needed(take);
         if (!take->prepared && !tf_group_stored(f, g, i, needed))
             return f->effects ? TF_ERROR : TF_FAIL;
         *valid = take->stored >= needed;
         if (retain && *valid)
             take->validated = space_read_token(take->entry->space);
     }
+    return TF_CONTINUE;
+}
+
+/* Whether two entries claim one atom and more than one copy of it. */
+static bool tf_claims_clash(const TfEntry *a, const TfEntry *b, bool exact) {
+    return !tf_condition_kind(a->access) && !tf_condition_kind(b->access) &&
+           (a->access != TF_READ || b->access != TF_READ) &&
+           tf_entry_eq(a, a->access, b, exact);
+}
+
+/* Whether the spaces hold, now that the match has met them, the copies it
+ * claims of the atoms it met since the last let: an atom is met where a copy
+ * is left for the claim.  Two claims of one atom can need more than the copy
+ * they met, and a let answered on another branch can have removed that one.
+ * Asked before code runs, which could add the copy that is missing, and when
+ * the match is complete; the commit asks again (tf_valid).  An extension's
+ * claims are its whole candidate's. */
+static TfStatus tf_claims_met(TfFire *f, bool *met) {
+    enum { TF_FEW_CLAIMS = 8 };
+    const TfEntry *claims = f->entries.items;
+    const size_t len = f->entries.len;
+    const size_t from = f->lets ? f->lets->slot : 0u;
+    const bool exact = tf_exact_occurrences(f);
+    const bool left = space_prefix_epoch_clock() != f->read_clock;
+    *met = true;
+    bool ask = from < len && len > TF_FEW_CLAIMS;
+    for (size_t i = from; !ask && i < len; i++) {
+        ask = left && !tf_condition_kind(claims[i].access) &&
+              !tf_reads_kept(f, claims[i].space);
+        for (size_t j = 0u; !ask && j < i; j++)
+            ask = tf_claims_clash(&claims[i], &claims[j], exact);
+    }
+    if (!ask)
+        return TF_CONTINUE;
+    const TfFootprint match = {.kernel = &f->entries};
+    TfGroups g = {0};
+    bool counted = tf_groups_build(&match, &g, exact);
+    for (size_t i = from; counted && *met && i < len; i++) {
+        /* Of the rule that fires, its first claim, the row itself is held. */
+        if (tf_condition_kind(claims[i].access) || (i == 0u && f->plan.rule))
+            continue;
+        TfGroup *take = tf_take_of(&g, &claims[i]);
+        if (take ? take->stored != 0u : !left || tf_reads_kept(f, claims[i].space))
+            continue;
+        size_t needed = take ? tf_copies_needed(take) : 1u, stored = 0u;
+        counted = tf_stored(f, take ? take->entry : &claims[i], needed, &stored);
+        if (take)
+            take->stored = stored;
+        *met = stored >= needed;
+    }
+    tf_groups_free(f, &g);
+    if (!counted)
+        return f->interrupted ? TF_INTERRUPTED : f->effects ? TF_ERROR : TF_FAIL;
+    if (!*met && f->extension)
+        f->unmet = true;
     return TF_CONTINUE;
 }
 
@@ -5873,57 +5878,32 @@ static TfStatus tf_condition_again(TfFire *f, const TfEntry *e, Space *space,
     return status;
 }
 
-static bool tf_named_stands(const CettaTransformHost *host, const TfNamedRead *read) {
-    const Registry *registry = host->named_registry();
-    return registry == read->registry && read->revision != UINT64_MAX &&
-        registry_state_revision(registry, read->name) == read->revision;
-}
-
-/* What a question has read, as E says, is so now. */
-static bool tf_read_stands(TfFire *f, const TfEntry *e, bool inside) {
-    if (e->access == TF_NAMED || e->access == TF_STATE)
-        return *e->fate == TF_SET ||
-            (*e->fate == TF_RESTS && (e->access == TF_NAMED ? tf_named_stands(f->host, e->named)
-                                                            : tf_state_stands(e->cell, e->image)));
-    /* Its question has the answers that it had: nothing has changed since it was asked. */
-    if (tf_read_in_copy(e->observation))
-        return tf_elsewhere_stands(f->host, f->elsewhere) || !tf_program_tells(f);
-    size_t rank;
-    bool stands = tf_probe_stands(f, e, inside, &rank);
-    if (transform_trace() && !f->interrupted)
-        fprintf(stderr, "[transform] %s service read %s\n",
-                !e->space ? "empty" : e->observation->projected ? "projection" :
-                e->observation->pattern ? "pattern" : "whole", stands ? "current" : "stale");
-    return stands;
-}
-
 /* tf:conditions-hold: each condition the walk asked answers at the commit as
  * it answered the walk (an absence is still absent, a unique still has one
  * match, a collection still collects the same atoms), as the step asks
  * every condition of the state it happens at.  A condition is asked again
  * only where its space has changed since the walk asked it: a space at the
  * same revision answers the same, and a name that had none may have one now.
- * A view over a base space is asked again.
+ * A view over a base space is asked again.  What a let's code read has to be so
+ * still: where it was not, the let has been asked again before this
+ * (tf_candidates_asked), when no space was held.
  * The walk keeps conditions where evaluation or admission can intervene. */
 static TfStatus tf_conditions_hold(TfFire *f, const TfFootprint *fp,
                                    bool *hold) {
     *hold = true;
     if (!f->conditions_kept)
         return TF_CONTINUE;
-    const bool inside = f->host->step_copy &&
-        f->host->step_copy(f->host->context, NULL, NULL);
     for (size_t part = 0u; *hold && part <= fp->firing_len; part++) {
         const TfEntries *entries = part == 0u ? fp->kernel : &fp->firings[part - 1u].entries;
         for (size_t i = 0u; *hold && i < entries->len; i++) {
-            const TfEntry *e = &entries->items[i];
-            if (tf_from_question(e)) {
-                space_look_question(true);
-                *hold = tf_read_stands(f, e, inside);
-                space_look_question(false);
-                if (f->interrupted) return TF_INTERRUPTED;
+            TfEntry *e = &entries->items[i];
+            if (tf_is_read(e)) {
+                TfStatus status = tf_read_holds(f, e, hold);
+                if (status != TF_CONTINUE)
+                    return status;
                 continue;
             }
-            if (!tf_condition_kind(e->access))
+            if (!tf_condition_kind(e->access) || e->access == TF_LET)
                 continue;
             Space *space = e->space;
             if (!space &&
@@ -6527,6 +6507,34 @@ static TfStatus tf_edits_write(TfFire *f, const TfGroups *g, Atom **taken,
     return TF_CONTINUE;
 }
 
+/* Tell an enclosing observer what the firing about to be made rests on beside
+ * what is on its path already: of each stored atom it met as many copies as it
+ * needs, its own takes among them.  Others may remove the copies beyond those.
+ * What an extension met is all on the path (tf_walk). */
+static void tf_report_firing(TfFire *f, const TfFootprint *fp, TfGroups *g) {
+    CettaReadLog *log = f->host->reads;
+    if (!log || !f->host->observe_query) return;
+    for (size_t i = 0u; i < fp->kernel->len; ++i) {
+        const TfEntry *e = &fp->kernel->items[i];
+        if (!e->space || tf_condition_kind(e->access)) continue;
+        const TfGroup *take = g->len ? tf_take_of(g, e) : NULL;
+        if (take && take->entry != e) continue; /* told with the first */
+        size_t needed = take ? tf_copies_needed(take) : 1u, stored = 0u;
+        /* A copy it reads has to stay when it has taken its own.  How many
+         * more there are is of no use past some. */
+        bool stays = !take || take->reads > 0u;
+        AtomId id = CETTA_ATOM_ID_NONE;
+        bool counted = tf_each_copy(f, e->space, e->atom, stays ? needed + 64u : 1u,
+                                    &stored, &id) == TF_CONTINUE &&
+            id != CETTA_ATOM_ID_NONE && stored >= (stays ? needed : 1u);
+        CettaReadPath asked = log->path;
+        f->host->observe_query(e->space, NULL, f->host->logic ? NULL : e->atom);
+        if (counted)
+            cetta_read_log_choose_copies(log, asked, id,
+                stays ? (uint32_t)(stored - needed) : 0u, (uint32_t)needed);
+    }
+}
+
 /* tf:apply-takes: each distinct taken atom, in footprint order.  The PeTTa
  * library takes the copies the firing takes, stored atoms that are the taken
  * atom, and no atom it only unifies with (the host's take_atom, or the first
@@ -6562,7 +6570,9 @@ static TfStatus tf_edits_write(TfFire *f, const TfGroups *g, Atom **taken,
  *    (Error TEMPLATE
  *    (TransformUndoIncomplete CAUSE (lost (SPACE ATOM COPIES) ...) (left
  *    ...))), CAUSE the error it met, and each lost atom named with its
- *    space and its copies (tf_undo_incomplete). */
+ *    space and its copies (tf_undo_incomplete).
+ *  - An enclosing observer is told what it rests on before it removes
+ *    anything (tf_report_firing). */
 static TfStatus tf_commit(TfFire *f, const TfFootprint *fp, TfGroups *g, bool publications_owned) {
     /* Multiplicity groups omit conditions and can be empty for a
      * read-only premise. Publication depends on every visited space. */
@@ -6579,6 +6589,8 @@ static TfStatus tf_commit(TfFire *f, const TfFootprint *fp, TfGroups *g, bool pu
     if (!noted)
         return f->effects ? TF_ERROR : TF_FAIL;
     size_t used = 0u;
+    /* A state's image and an empty location have no token to note. */
+    bool unnoted = false;
     if (grouped) {
         for (size_t i = 0u; i < g->len; i++)
             if (g->groups[i].entry->space)
@@ -6587,9 +6599,12 @@ static TfStatus tf_commit(TfFire *f, const TfFootprint *fp, TfGroups *g, bool pu
         for (size_t part = 0u; part <= fp->firing_len; part++) {
             const TfEntries *entries = part == 0u ? fp->kernel
                 : &fp->firings[part - 1u].entries;
-            for (size_t i = 0u; i < entries->len; i++)
+            for (size_t i = 0u; i < entries->len; i++) {
                 if (entries->items[i].space)
                     noted[used++] = space_read_token(entries->items[i].space);
+                else if (entries->items[i].access != TF_LET)
+                    unnoted = true;
+            }
         }
     }
     if (!tf_spend(f))
@@ -6600,6 +6615,7 @@ static TfStatus tf_commit(TfFire *f, const TfFootprint *fp, TfGroups *g, bool pu
         if (!basis) return TF_ERROR;
     }
     f->committing = true;
+    tf_report_firing(f, fp, g);
     Atom **instances = arena_alloc(f->answer_arena,
                                    sizeof(Atom *) * (fp->firing_len ? fp->firing_len : 1u));
     if (!instances)
@@ -6754,8 +6770,7 @@ static TfStatus tf_commit(TfFire *f, const TfFootprint *fp, TfGroups *g, bool pu
     /* Admission and metering can call back into the host. A change of
      * knowledge or access policy here cancels this attempt before writes. */
     bool valid = true;
-    if (f->conditions_kept && used < capacity) {
-        /* State images and empty locations have no token in noted. */
+    if (f->conditions_kept && unnoted) {
         TfStatus status = tf_conditions_hold(f, fp, &valid);
         if (status != TF_CONTINUE) return status;
     }
@@ -7120,7 +7135,7 @@ static bool tf_entries_copy(AtomDeepCopySession *copy, const TfEntries *src, TfE
         TfEntry e = src->items[i];
         if (!tf_condition_kind(e.access))
             e.receipt = 0u; /* its synchronous witness ends when the walk unwinds */
-        if (tf_from_question(&e)) {
+        if (tf_is_read(&e)) {
             /* The scratch arena owns this pinned token for the whole turn. */
             if (!tf_entries_push(dst, e)) return false;
             continue;
@@ -7153,8 +7168,7 @@ static TfStatus tf_keep_candidate(TfFire *f, TfEntries *kernel, TfFiring *firing
                                   size_t firing_len) {
     if (!tf_reserve_candidate(f)) return TF_ERROR;
     TfCandidate kept = {.branch = f->branch, .chosen = f->chosen,
-                        .walked = kernel->len, .all = f->all};
-    if (!tf_asking_keep(f, f->asking, &kept.asking)) return TF_ERROR;
+                        .path = tf_keep_path(f)};
     if (f->plan.has_all && f->host->extension_basis_out) {
         kept.extension_basis = bindings_capture_value(f->answer_arena, bindings_builder_bindings(&f->builder));
         if (!kept.extension_basis) return TF_ERROR;
@@ -7367,7 +7381,7 @@ static bool tf_candidates_in_step(TfFire *f, size_t from, size_t until,
                                    : &candidate->kernel;
             for (size_t k = 0u; k < entries->len; k++) {
                 TfEntry *entry = &entries->items[k];
-                if (!entry->space || entry->access == TF_PROBE ||
+                if (!entry->space || tf_is_read(entry) ||
                     (written && entry->access != TF_EDIT))
                     continue;
                 Space *now = host->step_space(host->context, entry->space, written);
@@ -7410,46 +7424,28 @@ static void tf_pending_clear(TfPending *pending) {
 /* The copies of a step end when it is committed, and the spaces hold what they
  * held.  What an answer that waits has read inside the step, or before the step
  * wrote where it read, it has read of the spaces from then on.  So each such
- * read is asked whether it stands, while the copies can still tell; and once all
+ * read is asked whether it holds, while the copies can still tell; and once all
  * is done, before anybody else can change it, the answers' entries name the
  * spaces, and their reads count from there. */
-typedef struct TfLanded {
-    Space *space;
-    const SpaceEntry *since;
-    struct TfLanded *next;
-} TfLanded;
-
 struct TfWaiting {
     TfFire fire;           /* as far as reading goes */
     TfPending *pending;
-    TfLanded *landed;
     bool complete;         /* false: out of memory */
-    bool knows;            /* the program is as the questions found it last */
 };
 
 typedef bool (*TfEntryVisit)(void *context, TfEntry *e);
-
-static bool tf_entries_each(const TfEntries *entries, TfEntryVisit visit, void *context) {
-    bool all = true;
-    for (size_t i = 0u; all && i < entries->len; i++)
-        all = visit(context, &entries->items[i]);
-    return all;
-}
 
 /* Whether VISIT says so of all that the LEN ANSWERS rest on. */
 static bool tf_answers_each(const TfCandidate *answers, size_t len,
                             TfEntryVisit visit, void *context) {
     bool all = true;
-    for (size_t i = 0u; all && i < len; i++) {
-        const TfCandidate *answer = &answers[i];
-        all = tf_entries_each(&answer->kernel, visit, context);
-        for (size_t r = 0u; all && r < answer->firing_len; r++)
-            all = tf_entries_each(&answer->firings[r].entries, visit, context);
-        for (const TfAsking *q = answer->asking; all && q; q = q->before)
-            all = tf_entries_each(&q->reads, visit, context);
-        for (const TfAsking *q = answer->all; all && q; q = q->beside)
-            all = tf_entries_each(&q->reads, visit, context);
-    }
+    for (size_t i = 0u; all && i < len; i++)
+        for (size_t r = 0u; all && r <= answers[i].firing_len; r++) {
+            const TfEntries *entries = r ? &answers[i].firings[r - 1u].entries
+                                         : &answers[i].kernel;
+            for (size_t k = 0u; all && k < entries->len; k++)
+                all = visit(context, &entries->items[k]);
+        }
     return all;
 }
 
@@ -7459,185 +7455,89 @@ static bool tf_waiting_each(TfWaiting *w, TfEntryVisit visit) {
                            visit, w);
 }
 
+/* E, a reading that holds, counts from now on, and of what the program names
+ * outside the step: of THING, which has VERSION now. */
+static bool tf_read_from_now(TfFire *f, TfEntry *e, const void *thing, uint64_t version) {
+    typedef struct {
+        TfSubject of;
+        TfPattern by;
+        TfNote note;
+        TfHeld held;
+    } TfNow;
+    const TfNote *read = e->held->read;
+    if (thing && e->access != TF_NAMED && !space_retain_in_arena(thing, f->scratch))
+        return false;
+    TfNow *now = arena_alloc(f->scratch, sizeof(*now));
+    if (!now) return false;
+    *now = (TfNow){.of = {.kind = read->of->kind, .thing = thing, .name = read->of->name},
+                   .by = {.pattern = read->by->pattern},
+                   .note = {.of = &now->of, .by = &now->by, .version = version,
+                            .known = read->known},
+                   .held = *e->held};
+    now->held.read = now->held.end = &now->note;
+    now->held.own = NULL;
+    e->held = &now->held;
+    return true;
+}
+
 /* The thread has left its step, or the step is done: a named state that E read
- * is one of the table that HOST, outside, has. */
-static bool tf_named_outside(void *host, TfEntry *e) {
-    TfNamedRead *read = e->access == TF_NAMED ? e->named : NULL;
-    const Registry *names = read ? ((const CettaTransformHost *)host)->named_registry() : NULL;
-    if (!read || read->registry == names)
-        return true;
-    if (read->revision != UINT64_MAX)
-        read->revision = registry_state_revision(names, read->name);
-    read->registry = names;
-    return true;
+ * is one of the table that F's host, outside, has. */
+static bool tf_named_outside(void *fire, TfEntry *e) {
+    TfFire *f = fire;
+    if (e->access != TF_NAMED || !e->held->read) return true;
+    const Registry *names = f->host->named_registry();
+    const TfSubject *of = e->held->read->of;
+    return of->thing == names ||
+        tf_read_from_now(f, e, names, registry_state_revision(names, of->name));
 }
 
-/* What the legs before READ had found in ENDED, or, if that is NULL, in any copy of the
- * step's, is kept as rows. */
-static bool tf_legs_keep(TfFire *f, const TfServiceRead *read, const Space *ended) {
-    bool kept = true;
-    space_look_question(true);
-    for (size_t i = 0u; kept && read->legs && i < read->leg; i++) {
-        TfLeg *leg = &read->legs->at[i];
-        const Space *space = leg->rows || !leg->since ? NULL : leg->since->space;
-        if (!space || !(ended ? space == ended : space->stands_for != NULL))
-            continue;
-        Atom **rows;
-        CettaCount len;
-        if (!space_entry_candidates(leg->since, read->legs->patterns->expr.elems[i], &rows, &len))
-            continue;       /* nobody knows, then */
-        leg->rows = arena_alloc(f->scratch, (len + 1u) * sizeof(*leg->rows));
-        for (kept = leg->rows != NULL; kept && leg->row_len < len; leg->row_len++)
-            kept = (leg->rows[leg->row_len] = atom_deep_copy(f->scratch, rows[leg->row_len]));
-        free(rows);
-    }
-    space_look_question(false);
-    return kept;
-}
-
-typedef struct {
-    TfFire *fire;
-    const Space *space;
-    const TfOwn *own;   /* of the question in which it ends */
-} TfEnded;
-
-/* What E notes of a space that ends is judged for good. */
-static bool tf_note_ends(void *context, TfEntry *e) {
-    const TfEnded *end = context;
-    TfServiceRead *read = e->access == TF_PROBE ? e->observation : NULL;
-    if (!read) return true;
-    if (!tf_legs_keep(end->fire, read, end->space)) read->fallen = true;
-    for (size_t i = 0u; read->legs && i < read->legs->patterns->expr.len; i++)
-        if (read->legs->at[i].space == end->space) read->legs->at[i].space = NULL;
-    if (e->space == end->space) e->space = NULL;
-    if (read->token.space == end->space) {
-        *(read->own == end->own ? &read->over : &read->fallen) = true;
-        read->token.space = NULL;
-    }
-    return true;
-}
-
-/* SPACE ends.  Only the code that runs had it, so that nobody changes it any more, and
- * what WALK's question has read there is no condition from now on.  For an answer that
- * a question before it gave, what it rests on is gone. */
-static void tf_observe_ended(void *raw, const Space *space) {
-    TfLetWalk *walk = raw;
-    TfFire *f = walk->fire;
-    TfOwn *own = walk->own;
-    TfEnded end = {.fire = f, .space = space, .own = own};
-    (void)tf_entries_each(&f->entries, tf_note_ends, &end);
-    (void)tf_answers_each(f->candidates, f->candidate_len, tf_note_ends, &end);
-    for (size_t i = 0u; own && i < own->row_len; i++)
-        if (own->rows[i].space == space) own->rows[i].space = NULL;
-    for (size_t i = 0u; own && i < own->take_len; i++)
-        if (own->takes[i].space == space) own->takes[i].space = NULL;
-    for (TfDirectRead *at = f->direct; at; at = at->next)
-        if (at->entry.space == space) space_entry_end(&at->entry);
-}
-
-/* Inside the step, whose copies end with it: how many rows in them are its own. */
-static void tf_own_ends(TfFire *f, TfOwn *own) {
-    for (size_t i = 0u; !own->ended && i < own->row_len; i++) {
-        TfOwnRow *its = &own->rows[i];
-        CettaTransformCopy copy = {0};
-        if (!f->host->step_copy(f->host->context, its->space, &copy) || !copy.space)
-            continue;
-        its->now = space_own_copies(copy.space, its->id, tf_own_steps(own, its->since),
-                                    its->since, its->then, UINT64_MAX);
-        its->since = 0u;
-    }
-    own->ended = true;
-}
-
-/* Inside the step.  What E read and what stands has been read in the step's copy
- * as it is now. */
+/* Inside the step: what E read there, or before the step wrote there, is asked
+ * while the copies can tell. */
 static bool tf_waiting_asked(void *context, TfEntry *e) {
     TfWaiting *w = context;
     TfFire *f = &w->fire;
-    if (e->access == TF_NAMED && !tf_named_stands(f->host, e->named))
-        e->named->revision = UINT64_MAX;
-    TfServiceRead *read = e->access == TF_PROBE ? e->observation : NULL;
-    if (read && !tf_legs_keep(f, read, NULL))
-        return false;
-    if (read)
-        tf_own_ends(f, read->own);
-    if (read && tf_read_in_copy(read))
+    if (!tf_is_read(e) || !e->held->read || e->access == TF_STATE || e->access == TF_MEMORY)
         return true;
-    Space *space = read ? (Space *)read->token.space : NULL;
-    CettaTransformCopy own = {0};
-    if (!space || (space->stands_for
-            ? space_read_token_unmoved(read->token, space)
-            : !f->host->step_copy(f->host->context, space, &own)))
+    CettaTransformCopy copy = {0};
+    const bool copied = e->space && !e->space->stands_for &&
+        f->host->step_copy(f->host->context, e->space, &copy);
+    if (e->space && !e->space->stands_for && !copied) return true;
+    bool hold = false;
+    if (tf_read_holds(f, e, &hold) != TF_CONTINUE) return false;
+    if (hold) {
+        /* What the program says is then what the step leaves it. */
+        if (copied && e->access == TF_PROGRAM) e->space = copy.space;
         return true;
-    size_t rank;
-    space_look_question(true);
-    (void)tf_probe_stands(f, e, true, &rank);
-    space_look_question(false);
-    return !f->interrupted;
-}
-
-static TfLanded *tf_waiting_space(TfWaiting *w, Space *space) {
-    TfLanded *at = w->landed;
-    while (at && at->space != space)
-        at = at->next;
-    if (at)
-        return at;
-    at = arena_alloc(w->fire.scratch, sizeof(*at));
-    if (!at || !space_retain_in_arena(space, w->fire.scratch))
-        return NULL;
-    *at = (TfLanded){.space = space, .next = w->landed};
-    return w->landed = at;
-}
-
-/* SPACE, which has now what the step's copy had, is followed from here on.  NULL: out of
- * memory. */
-static const TfLanded *tf_waiting_follows(TfWaiting *w, Space *space) {
-    TfLanded *at = tf_waiting_space(w, space);
-    if (at && !at->since)
-        at->since = tf_direct_open(&w->pending->direct, w->fire.scratch, space);
-    return at && at->since ? at : NULL;
-}
-
-/* A question has asked for a name that nothing had, which can lead to each of the spaces
- * where it has put something itself. */
-static bool tf_own_lands(TfWaiting *w, TfOwn *own) {
-    for (size_t i = 0u; i < own->row_len; i++) {
-        TfOwnRow *its = &own->rows[i];
-        if (its->since || !its->now || !its->space)
-            continue;
-        const TfLanded *at = tf_waiting_follows(w, its->space);
-        if (!at)
-            return false;
-        its->since = at->since->serial;
-        its->then = its->now;
     }
+    e->held = arena_alloc(f->scratch, sizeof(*e->held));
+    if (!e->held) return false;
+    *e->held = (TfHeld){0};
     return true;
 }
 
 /* The step is done, and E names what its copies stood for. */
 static bool tf_waiting_lands_one(void *context, TfEntry *e) {
     TfWaiting *w = context;
-    (void)tf_named_outside((void *)w->fire.host, e);
+    TfFire *f = &w->fire;
+    if (e->access == TF_NAMED) return tf_named_outside(f, e);
+    const bool read = tf_is_read(e);
     if (e->space && e->space->stands_for) {
-        TfLanded *at = tf_waiting_space(w, e->space->stands_for);
-        if (!at)
-            return false;
-        e->space = at->space;
-        e->revision = UINT64_MAX;  /* a condition is asked again */
+        Space *space = tf_named_space(e->space);
+        if (!space_retain_in_arena(space, f->scratch)) return false;
+        if (read && e->held->read) {
+            if (!tf_read_from_now(f, e, space, e->access == TF_PROGRAM
+                                                   ? tf_program(f->host, space)
+                                                   : space_revision(space)))
+                return false;
+            if (e->access == TF_PROBE) {
+                e->held->token.space = NULL;
+                tf_held_renew(f, e->held, space);
+                if (!e->held->token.space) e->held->read = NULL;
+            }
+        }
+        e->space = space;
+        if (!read) e->revision = UINT64_MAX;  /* a condition is asked again */
     }
-    TfServiceRead *read = e->access == TF_PROBE ? e->observation : NULL;
-    if (!read || (read->token.space && !read->token.space->stands_for))
-        return true;
-    if (!read->token.space)
-        return read->fallen || read->over || tf_own_lands(w, read->own);
-    const TfLanded *at = tf_waiting_follows(w, read->token.space->stands_for);
-    if (!at)
-        return false;
-    read->token = space_read_token(at->space);
-    read->edits = at->since;
-    /* All that its question has changed itself is there. */
-    read->passed = read->own->len;
-    read->landed = read->landed ? read->landed : at->since->serial;
     return true;
 }
 
@@ -7645,7 +7545,9 @@ static bool tf_waiting_lands(void *context) {
     TfWaiting *w = context;
     TfPending *pending = w->pending;
     CETTA_LOOK_COVER(asked_before);
+    w->fire.direct = pending->direct;
     w->complete = w->complete && tf_waiting_each(w, tf_waiting_lands_one);
+    pending->direct = w->fire.direct;
     /* The copies end; what else is held for the answers can go once nothing is. */
     for (TfDirectRead *read = pending->direct; read; read = read->next)
         if (read->entry.space && read->entry.space->stands_for)
@@ -7654,13 +7556,11 @@ static bool tf_waiting_lands(void *context) {
         return false;
     for (size_t i = 0u; i < pending->plan.len; i++) {
         TfConjunct *c = &pending->plan.items[i];
-        c->space = c->space && c->space->stands_for ? c->space->stands_for : c->space;
+        c->space = c->space && c->space->stands_for ? tf_named_space(c->space) : c->space;
     }
     /* What left a copy and came back never left its space. */
     pending->read_clock = 0u;
-    pending->program = w->knows ? tf_knowledge(w->fire.host->program) : (TfKnowledge){0};
-    for (TfElsewhere *at = pending->elsewhere; at; at = at->next)
-        tf_elsewhere_now(at, w->knows ? at->space : NULL);
+    pending->walked = tf_knowledge(w->fire.host->program);
     return true;
 }
 
@@ -7668,13 +7568,15 @@ static CettaTransformStepFate tf_waiting_commit(TfLook *look, Atom *source, Aren
                                                 TfPending *pending, Atom **error) {
     const CettaTransformSteps *steps = look->host->steps;
     TfWaiting w = {.fire = {.host = look->host, .scratch = a, .committing = true,
-                            .direct = pending->direct},
+                            .plan = pending->plan, .walked = pending->walked,
+                            .known = pending->known, .direct = pending->direct},
                    .pending = pending};
     w.complete = steps->enter(look->step) && tf_waiting_each(&w, tf_waiting_asked);
     pending->direct = w.fire.direct;
-    w.knows = w.complete && pending->program.theory.space == tf_program(look->host) &&
-        tf_knowledge_current(&pending->program) &&
-        tf_elsewhere_stands(look->host, pending->elsewhere);
+    /* The tests of an `all` that the program no longer makes as it did. */
+    if (w.complete && !tf_tests_stand(&w.fire))
+        for (size_t i = pending->next; i < pending->len; i++)
+            pending->items[i].fallen = true;
     CettaTransformStepFate fate =
         steps->commit(look->step, source, a, error, tf_waiting_lands, &w);
     if (fate != CETTA_TRANSFORM_STEP_STANDS || !w.complete)
@@ -7690,7 +7592,8 @@ static CettaTransformOutcome tf_fire_attempt(
     Arena *a, Atom *space, Atom *sources, Atom *template_atom, Atom *target,
     const CettaTransformHost *host, const TfPlan *prepared, Atom *selected,
     CettaTransformCandidateCursor **reader, TfPending *pending,
-    TfSection *run_step, TfLook *look, bool *lost, Atom **answer_out) {
+    TfSection *run_step, TfLook *look, const CettaReadMark *asked_at, bool *lost,
+    Atom **answer_out) {
     *answer_out = NULL;
     *lost = false;
     if (host && host->extension_basis_out) *host->extension_basis_out = NULL;
@@ -7725,7 +7628,7 @@ static CettaTransformOutcome tf_fire_attempt(
     bool looks = false;
     if (held) {
         /* A run that holds them since its look has waited then. */
-        TfHeld took = tf_plan_hold(step, &planner, &f.plan, false, target,
+        TfHoldFate took = tf_plan_hold(step, &planner, &f.plan, false, target,
                                    step->section.held ? NULL : template_atom, &scratch);
         planned = took == TF_HELD;
         if (took == TF_HOLD_STOPPED)
@@ -7765,7 +7668,11 @@ static CettaTransformOutcome tf_fire_attempt(
         (host->logic && host->logic->selected_occurrence) ||
         (host->spend && !host->spend_poll_only);
     f.read_clock = space_prefix_epoch_clock();
+    CettaReadLog *log = host->reads;
+    uint32_t kept = log ? log->kept : 0u;
     f.separate_branches = pending != NULL;
+    if (f.plan.has_let && host->program)
+        f.walked = tf_knowledge(tf_program_space(host));
     size_t next = 0u;
     if (resuming) {
         f.plan = pending->plan;
@@ -7773,22 +7680,13 @@ static CettaTransformOutcome tf_fire_attempt(
         f.candidate_len = pending->len;
         f.read_clock = pending->read_clock;
         f.conditions_kept = pending->conditions_kept;
-        f.program = pending->program;
-        f.elsewhere = pending->elsewhere;
-        f.programs = pending->programs;
+        f.walked = pending->walked;
+        f.known = pending->known;
         f.direct = pending->direct;
         f.effects = true;
         next = pending->next;
         *pending = (TfPending){0};
     }
-    /* Between the last question and the firing no code runs, unless answers
-     * wait.  One that an (all ...) asks counts as several. */
-    size_t questions = pending != NULL;
-    for (size_t i = 0u; f.plan.has_let && i < f.plan.len; i++)
-        if (f.plan.items[i].kind == TF_LET)
-            questions += f.plan.has_all && i >= f.plan.kernel_len ? 2u : 1u;
-    f.asks_again = f.plan.has_let && questions > 1u && host->program &&
-        host->read_enter && host->read_leave;
     TfStatus status = resuming ? TF_CONTINUE : tf_walk(&f, 0u);
     /* The answers that have waited are looked at one by one. */
     size_t until = resuming ? next + 1u : f.candidate_len;
@@ -7804,8 +7702,7 @@ static CettaTransformOutcome tf_fire_attempt(
         if (!tf_look_acted(look)) {
             tf_look_rest(look);
             if (look->step)
-                (void)tf_answers_each(f.candidates, f.candidate_len, tf_named_outside,
-                                      (void *)host);
+                (void)tf_answers_each(f.candidates, f.candidate_len, tf_named_outside, &f);
         }
     }
     look->did = f.acts != 0u;
@@ -7818,15 +7715,20 @@ static CettaTransformOutcome tf_fire_attempt(
     CettaLook *asked = looks ? tf_look_asked(look) : NULL;
     for (bool waits = decide && (looks || (resuming && shared)) &&
                       next < until, waited = false; waits;) {
-        TfHeld took = tf_step_hold(&own_step, host, &scratch, NULL, false, asked,
+        TfHoldFate took = tf_step_hold(&own_step, host, &scratch, NULL, false, asked,
                                    f.candidates + next, until - next, target);
         if (took == TF_HOLD_RENAMED && resuming) {
             tf_step_close(&own_step);
             continue;
         }
-        if (took == TF_HELD && resuming && f.asks_again && !f.candidates[next].fallen &&
-            f.candidates[next].program != tf_program_now(&f) && tf_program_tells(&f)) {
-            /* Another branch has changed the program meanwhile. */
+        bool stands = true;
+        if (took == TF_HELD && resuming && !f.candidates[next].fallen) {
+            status = tf_candidate_stands(&f, &f.candidates[next], false, &stands);
+            decide = waits = status == TF_CONTINUE;
+            if (!decide) break;
+        }
+        if (!stands) {
+            /* Another branch has changed what a question read meanwhile. */
             tf_step_close(&own_step);
             status = tf_candidates_asked(&f, next, until);
             (void)tf_candidates_in_step(&f, next, until, false);
@@ -7874,6 +7776,10 @@ static CettaTransformOutcome tf_fire_attempt(
         status = TF_CONTINUE;
         while (next < until && status == TF_CONTINUE) {
             size_t i = next++;
+            /* What became of the branches answered before can count for the
+             * further ones, whose paths were found before that. */
+            if (log && resuming) cetta_read_log_part(log, asked_at, f.candidates[i].path);
+            else if (log) cetta_read_log_go(log, f.candidates[i].path);
             if (f.candidates[i].error) {
                 f.error = f.candidates[i].error;
                 status = TF_ERROR;
@@ -7889,7 +7795,7 @@ static CettaTransformOutcome tf_fire_attempt(
             if (status != TF_CONTINUE || f.candidates[i].fallen)
                 continue;
             if (f.plan.has_let && host->program)
-                f.knowledge = tf_knowledge(tf_program(host));
+                f.knowledge = tf_knowledge(tf_program_space(host));
             bool is_new = true;
             if (f.plan.memory)
                 status = tf_candidate_new(&f, &f.candidates[i], &is_new);
@@ -7979,13 +7885,15 @@ static CettaTransformOutcome tf_fire_attempt(
             : atom_symbol(a, "TransformRealizationFailed");
     }
     tf_ready_free(&f);
+    /* The run holds what it keeps of them (CettaTransformRun.asked). */
+    if (log && log->kept > kept) log->kept = kept;
     if (pending && next < f.candidate_len &&
         (outcome == CETTA_TRANSFORM_FIRED ||
          (outcome == CETTA_TRANSFORM_NONE && resuming) ||
          (outcome == CETTA_TRANSFORM_ERROR && host->dialect == CETTA_TRANSFORM_DIALECT_HE))) {
         *pending = (TfPending){f.plan, f.candidates, f.candidate_len, next,
-                               f.read_clock, f.conditions_kept, f.program,
-                               f.elsewhere, f.programs, f.direct};
+                               f.read_clock, f.conditions_kept, f.walked, f.known,
+                               f.direct};
         f.direct = NULL;
         f.candidates = NULL;
         f.candidate_len = 0u;
@@ -8027,14 +7935,14 @@ static CettaTransformOutcome tf_fire_execute(
     Arena *a, Atom *space, Atom *sources, Atom *template_atom, Atom *target,
     const CettaTransformHost *host, const TfPlan *prepared, Atom *selected,
     CettaTransformCandidateCursor **reader, TfPending *pending,
-    TfSection *run_step, TfLook *search, bool *withheld, bool *spoilt,
-    Atom **answer_out) {
+    TfSection *run_step, TfLook *search, const CettaReadMark *asked_at, bool *withheld,
+    bool *spoilt, Atom **answer_out) {
     TfLook look = {0};
     for (;;) {
         bool lost;
         CettaTransformOutcome outcome = tf_fire_attempt(
             a, space, sources, template_atom, target, host, prepared, selected,
-            reader, pending, run_step, &look, &lost, answer_out);
+            reader, pending, run_step, &look, asked_at, &lost, answer_out);
         if (!lost && search && outcome == CETTA_TRANSFORM_NONE &&
             tf_look_acted(&look)) {
             host->steps->take_over(search->step, look.step);
@@ -8061,7 +7969,7 @@ CettaTransformOutcome cetta_transform_step(
     Arena *a, Atom *space, Atom *sources, Atom *template_atom, Atom *target,
     const CettaTransformHost *host, Atom **answer_out) {
     return tf_fire_execute(a, space, sources, template_atom, target, host,
-                           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, answer_out);
+                           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, answer_out);
 }
 
 CettaTransformOutcome cetta_transform_fire(
@@ -8129,6 +8037,7 @@ static CettaTransformOutcome cetta_transform_propose_impl(
         .template_atom = call->expr.elems[3],
         .scope = &scope,
         .propose = true,
+        .read_clock = space_prefix_epoch_clock(),
     };
     TfPlanner planner = {host, call->expr.elems[1]};
     CettaTransformOutcome outcome = CETTA_TRANSFORM_DECLINED;
@@ -8596,6 +8505,7 @@ static CettaTransformOutcome tf_reads_only_attempt(
         .scope = &scope,
         .reads_answers = &answers,
         .bag = bag,
+        .read_clock = space_prefix_epoch_clock(),
     };
     TfPlanner planner = {host, space};
     CettaTransformOutcome outcome = CETTA_TRANSFORM_DECLINED;
@@ -9067,7 +8977,7 @@ struct CettaTransformRun {
     Atom *propose;
     Atom *target;
     Arena proposals;
-    ArenaMark asked;      /* PROPOSALS as they stand before a look */
+    ArenaMark unasked;    /* PROPOSALS as they stand before a look */
     TfLook look;          /* what the search read, and what its questions did,
                            * where the plan's spaces are not held until the
                            * first firing */
@@ -9081,6 +8991,12 @@ struct CettaTransformRun {
     CettaTransformDemand demand;
     CettaTransformObservation observation;
     TfPending pending;
+    /* For an enclosing observer (CettaTransformHost.reads): where the run
+     * was asked for, the log's length when its next answer was, and where
+     * the firing being answered stood. */
+    CettaReadMark asked;
+    uint32_t called;
+    CettaReadMark answered;
     bool has_questions;
     bool split, initialized, held, streaming, release_before_write;
     bool skip_proposal_errors, published, first_firing;
@@ -9127,7 +9043,7 @@ CettaTransformRun *cetta_transform_run_open(
         cetta_transform_run_close(run);
         return NULL;
     }
-    run->asked = arena_mark(&run->proposals);
+    run->unasked = arena_mark(&run->proposals);
     return run;
 }
 
@@ -9234,7 +9150,7 @@ static CettaTransformOutcome tf_run_start(CettaTransformRun *run, TfSection *ste
         tf_run_remembers(run);
     run->held = shared && tf_plan_holds(&run->plan, false);
     if (run->held) {
-        TfHeld took = tf_plan_hold(step, &planner, &run->plan, false, run->target,
+        TfHoldFate took = tf_plan_hold(step, &planner, &run->plan, false, run->target,
                                    run->demand == CETTA_TRANSFORM_FIRST
                                        ? NULL : run->propose->expr.elems[3],
                                    &run->proposals);
@@ -9345,7 +9261,10 @@ static void tf_run_again(CettaTransformRun *run) {
     run->plan = (TfPlan){0};
     run->matches = NULL;
     run->proposal_position = 0u;
-    arena_reset(&run->proposals, run->asked);
+    arena_reset(&run->proposals, run->unasked);
+    /* What was read in vain is on no answer's path. */
+    if (run->host->reads)
+        cetta_read_log_go(run->host->reads, run->asked.path);
     run->initialized = run->passed = run->kept = run->stands = false;
     run->repeats = run->again = run->observation.undecided = false;
 }
@@ -9480,8 +9399,8 @@ static CettaTransformOutcome tf_run_fire(CettaTransformRun *run, Atom *selected,
         CettaTransformOutcome outcome = tf_fire_execute(&run->attempt, args[1],
             args[2], args[3], run->target, run->host, &run->plan, selected,
             run->release_before_write ? &run->cursor : NULL, pending,
-            run->held ? step : NULL, search ? &run->look : NULL, &withheld,
-            &run->spoilt, fired);
+            run->held ? step : NULL, search ? &run->look : NULL, &run->asked,
+            &withheld, &run->spoilt, fired);
         if (search)
             space_look_rest(search);
         tf_run_searches(run, true);
@@ -9494,7 +9413,7 @@ static CettaTransformOutcome tf_run_fire(CettaTransformRun *run, Atom *selected,
     }
     CettaTransformOutcome outcome = tf_fire_attempt(&run->attempt, args[1],
         args[2], args[3], run->target, run->host, &run->plan, selected, NULL,
-        pending, NULL, &run->look, lost, fired);
+        pending, NULL, &run->look, &run->asked, lost, fired);
     run->spoilt = run->look.spoilt;
     if (!*lost && outcome != CETTA_TRANSFORM_NONE)
         *lost = !tf_look_commit(&run->look, args[3], &run->attempt, pending, &outcome,
@@ -9519,7 +9438,12 @@ static bool tf_run_goes_past_errors(const CettaTransformRun *run) {
 
 static CettaTransformOutcome tf_run_next(CettaTransformRun *run, Atom **value) {
     __attribute__((cleanup(tf_step_close))) TfSection step = {0};
+    CettaReadLog *log = run->host->reads;
     for (;;) {
+        if (log && run->fired) {
+            cetta_read_log_leave(log, &run->answered, log->len);
+            cetta_read_log_part(log, &run->answered, 0u);
+        }
         if (!run->initialized) {
             *value = NULL;
             CettaTransformOutcome started = tf_run_start(run, &step, value);
@@ -9567,9 +9491,13 @@ static CettaTransformOutcome tf_run_next(CettaTransformRun *run, Atom **value) {
             candidate = run->candidate;
             run->repeats = false;
         } else if (!resuming) {
+            /* The matches refused so far, and the list of them, are on no
+             * other's path. */
+            if (log) cetta_read_log_refuse(log, &run->asked);
             arena_reset(&run->attempt, run->empty_attempt);
             outcome = run->stands ? CETTA_TRANSFORM_NONE
                                   : tf_run_candidate(run, &candidate);
+            if (log) cetta_read_log_refuse(log, &run->asked);
             run->candidate = candidate;
             run->again = false;
         }
@@ -9585,6 +9513,7 @@ static CettaTransformOutcome tf_run_next(CettaTransformRun *run, Atom **value) {
         if (outcome != CETTA_TRANSFORM_FIRED) {
             if (!tf_run_settle(run, &outcome, &candidate))
                 continue;
+            if (log && !raised) cetta_read_log_exhaust(log, &run->asked);
             *value = candidate;
             return raised && outcome == CETTA_TRANSFORM_ERROR &&
                     tf_run_goes_past_errors(run)
@@ -9625,6 +9554,14 @@ static CettaTransformOutcome tf_run_next(CettaTransformRun *run, Atom **value) {
             return tf_run_stop(run, outcome);
         }
         run->published = true;
+        if (log) {
+            /* A transform is free to choose which match fires.  What this
+             * one did stands before the next, also when it has no instance. */
+            cetta_read_log_chosen(log, run->called);
+            run->answered = cetta_read_log_mark(log);
+            cetta_read_log_leave(log, &run->asked, log->len);
+            run->called = log->len;
+        }
         if (run->plan.memory) {
             rule_memory_keep(run->plan.memory);
             /* A rule that is equal to it fires on the same. */
@@ -9644,6 +9581,13 @@ CettaTransformOutcome cetta_transform_run_next(CettaTransformRun *run, Atom **va
     *value = NULL;
     if (run->observation.completion != CETTA_TRANSFORM_PENDING)
         return CETTA_TRANSFORM_NONE;
+    CettaReadLog *log = run->host->reads;
+    if (log) {
+        /* The answers given name what stands before this. */
+        if (!run->asked.first) run->asked = cetta_read_log_mark(log);
+        else cetta_read_log_leave(log, &run->asked, log->len);
+        run->called = log->len;
+    }
     run->within = tf_within_step();
     tf_run_searches(run, true);
     CettaTransformOutcome outcome = tf_run_next(run, value);
@@ -9655,6 +9599,9 @@ CettaTransformOutcome cetta_transform_run_next(CettaTransformRun *run, Atom **va
     run->looks = false;
     tf_look_end(&run->look);
     space_claim_end(&run->turn);
+    /* An error is what became of all that the run did. */
+    if (log && outcome == CETTA_TRANSFORM_ERROR)
+        cetta_read_log_join(log, &run->asked, true);
     return outcome;
 }
 
@@ -9687,6 +9634,16 @@ fail:
     return NULL;
 }
 
+/* Who gathers the answers of a transform rests on all that it read. */
+typedef struct {
+    CettaReadLog *log;
+    CettaReadMark asked;
+} TfGathering;
+
+static void tf_gathered(const TfGathering *gathering) {
+    if (gathering->log) cetta_read_log_join(gathering->log, &gathering->asked, true);
+}
+
 CettaTransformOutcome cetta_transform_collect(
     Space *program, Arena *a, Atom *call, const CettaTransformHost *host,
     bool count_only, Atom **collection_out, uint64_t *count_out) {
@@ -9699,6 +9656,8 @@ CettaTransformOutcome cetta_transform_collect(
         return CETTA_TRANSFORM_DECLINED;
     if (host->dialect == CETTA_TRANSFORM_DIALECT_HE)
         return CETTA_TRANSFORM_DECLINED;
+    __attribute__((cleanup(tf_gathered))) const TfGathering gathering = {
+        host->reads, host->reads ? cetta_read_log_mark(host->reads) : (CettaReadMark){0}};
     Atom *space = call->expr.elems[1];
     Atom *sources = call->expr.elems[2];
     Atom *template_atom = call->expr.elems[3];

@@ -34,8 +34,10 @@
  *      lock is held no space guard may be taken, and a leaf holder never
  *      calls out, evaluates, or enters a foreign runtime;
  *   3. the embedded Prolog engine and every other foreign lock are entered
- *      only while this thread holds no guard and no leaf lock
- *      (cetta_guard_any_held is false).
+ *      only while this thread holds no space guard and no leaf lock
+ *      (cetta_guard_resource_held is false).  What Prolog calls back may
+ *      need the world channel, so entering the engine takes it first: an
+ *      import or a transaction, which holds it already, may call Prolog.
  *
  * A section whose guard set is found by reading (a space handle read out of
  * a space, an overlay base, module dependencies) takes the guards it knows
@@ -191,8 +193,10 @@ bool cetta_guard_held_around(const CettaGuardSection *section,
 bool cetta_guard_written_elsewhere(const CettaGuard *guard);
 /* Whether the calling thread holds the world channel. */
 bool cetta_world_held(void);
-/* Whether the calling thread holds any guard or leaf lock: the condition
- * under which no foreign runtime may be entered. */
+/* Whether the calling thread holds a space guard or a leaf lock: no foreign
+ * runtime may be entered then. */
+bool cetta_guard_resource_held(void);
+/* Whether it holds any guard at all, the world channel included. */
 bool cetta_guard_any_held(void);
 /* Whether it holds nothing but what SECTION took. */
 bool cetta_guard_section_alone(const CettaGuardSection *section);

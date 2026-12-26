@@ -40,8 +40,8 @@
                            (let* (((io:pending $id) (io:submit (timer:after 600000))) ($_ (io:cancel $id)))
                              (uses $what (- $n 1)))
                            asked-meanwhile)))
-!(println! (poll (collapse (hyperpose ((asked poll (polls)) (uses poll 40000))))))
-!(println! (wait-ready (collapse (hyperpose ((asked wait-ready (looks)) (uses wait-ready 40000))))))
+!(println! (poll (collapse (hyperpose ((asked poll (polls)) (uses poll 400000))))))
+!(println! (wait-ready (collapse (hyperpose ((asked wait-ready (looks)) (uses wait-ready 400000))))))
 
 ; Who has found none has taken none: the next time it may go another way.
 !(bind! &way (new-space))

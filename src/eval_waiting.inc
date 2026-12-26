@@ -429,7 +429,7 @@ static Atom *eval_rule_to_keep(EvalTransformProducer *producer, Atom *rule) {
     Registry names;
     registry_init(&names);
     registry_bind_id(&names, g_builtin_syms.self, atom_space(&producer->source, own));
-    rule = eval_read_registry_words(&names, &producer->source, rule);
+    rule = eval_read_registry_words(&names, NULL, &producer->source, rule);
     registry_free(&names);
     return rule;
 }

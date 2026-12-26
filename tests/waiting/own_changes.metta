@@ -106,7 +106,7 @@
 !(show said-hello)
 !(nobody-waits)
 
-; every question says yes, and one changes what another has read: once, and each time
+; every question says yes, and a later one changes what an earlier one has read: they follow one another
 (= (stamp $x) (if (== (times (stamped $x)) 0) (let $a (add-atom &log (stamped $x)) yes) yes))
 (= (count-up $x) (let $a (add-atom &log (mark $x)) yes))
 !(await (transform &q (, (take (visitor $x)) (let $n (times (stamped $x))) (let yes (stamp $x)))
@@ -118,6 +118,30 @@
 !(add-atom &q (caller dora))
 !(println! (marks (times (mark dora))))
 !(show spoilt)
+!(nobody-waits)
+
+; two rules count the same pile and take one of it: each needs two, so one of them fires
+!(bind! &pile (new-space))
+!(superpose ((add-atom &pile (coin a)) (add-atom &pile (coin b))))
+(= (coins) (let $all (collapse (match &pile (coin $x) $x)) (size-atom $all)))
+(= (take-coin) (let* (($all (collapse (match &pile (coin $x) $x))) ($c (car-atom $all))
+                      ($a (remove-atom &pile (coin $c)))) $c))
+!(whenever (transform &q (, (read (pay)) (let 2 (coins)) (let $c (take-coin))) (add-atom &out (paid ann $c))))
+!(whenever (transform &q (, (read (pay)) (let 2 (coins)) (let $c (take-coin))) (add-atom &out (paid bob $c))))
+!(add-atom &q (pay))
+!(let* (($all (collapse (transform &out (take (paid $who $c)) $who))) ($n (size-atom $all)) ($left (coins)))
+   (println! (paid $n left $left)))
+!(nobody-waits)
+
+; one alternative of the question changes each time what the other has read: once more, and then it rests
+!(bind! &turns (new-space))
+!(add-atom &turns (turn 0))
+(= (turn-now) (let $n (match &turns (turn $m) $m) (ok $n)))
+(= (turn-now) (let* (($n (match &turns (turn $m) $m)) ($k (+ $n 1)) ($a (remove-atom &turns (turn $n)))
+                     ($b (add-atom &turns (turn $k)))) later))
+!(whenever (transform &q (, (read (go)) (let $y (turn-now)) (let (ok $n) $y)) (add-atom &out (at $n))))
+!(println! (turned (collapse (match &turns (turn $n) $n))))
+!(show turns)
 !(nobody-waits)
 
 ; the question has a space of its own

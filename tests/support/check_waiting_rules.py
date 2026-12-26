@@ -20,9 +20,10 @@ PROFILES = {
     "he": ("", "he-compat", "he-dtt", "extended", "ai"),
 }
 # Only these profiles have HE's branches, stacks and queues, snapshots, and a bind! in PeTTa
-# that gives a name that has a space another.
+# that gives a name that has a space another.  And only there a table goes when something is written.
 ONLY = {program: ("extended", "ai")
-        for program in ("he/branches", "petta/renamed", "petta/kept_in_order", "emptied", "laid_together")}
+        for program in ("he/branches", "petta/renamed", "petta/kept_in_order", "petta/tabled", "emptied",
+                        "laid_together")}
 # In these what metta answers is evaluated to its end.
 ONLY["he/written_elsewhere"] = ("", "extended", "ai")
 # An uncaught error of PeTTa's ends the run with status 2.
@@ -103,7 +104,8 @@ def prompt(binary, language):
 
 def refused(binary, language):
     """An answer from outside that its space refuses is an error of the turn in which it
-    came.  It costs neither the session nor the other answers, and can be read once."""
+    came.  It costs neither the session nor the other answers, and can be read once.
+    The prompt's own library writes the first atom, and the rule is the second."""
     lines = """!(import! &self waiting)
 !(import! &self io)
 !(bind! &door (new-space))
@@ -118,7 +120,7 @@ def refused(binary, language):
 """
     done = subprocess.run([binary, "--repl", "--lang", language], input=lines, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, timeout=120,
-                          env=dict(os.environ, CETTA_DIAG_SPACE_WRITE_REFUSE_AT="2"))
+                          env=dict(os.environ, CETTA_DIAG_SPACE_WRITE_REFUSE_AT="3"))
     said = ["refused" if "DiagnosticWriteRefused" in line else line for line in done.stdout.splitlines()
             if line.startswith(("(came", "(still-there", "(read", "(WaitingRuleFailedV1"))]
     if done.returncode == 0 and said == ["refused", "(came 2)", "(still-there (io:event 1 (timer:fired 0)))",

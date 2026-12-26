@@ -421,6 +421,14 @@ static bool petta_atom_vector_push(
     PettaAtomVector *vector, Atom *atom);
 static void petta_remove_record_at(size_t index);
 
+/* An equation or a type derived from those the space holds: it says nothing
+ * they do not say, under a name no program spells. */
+static bool petta_specializer_admit_derived(
+    PettaSpecializerContext *context, Atom *derived) {
+    CETTA_SCOPED_THEORY_KEPT(derivation);
+    return space_admit_atom(context->space, context->persistent, derived);
+}
+
 static bool petta_specializer_trace_enabled(void) {
     static _Thread_local int enabled = -1;
     if (enabled < 0) {
@@ -4500,7 +4508,7 @@ static bool petta_materialize_lifted(
             ok = false;
             break;
         }
-        if (!space_admit_atom(context->space, context->persistent, derived)) {
+        if (!petta_specializer_admit_derived(context, derived)) {
             record->artifact_len--;
             if (!context->declined)
                 context->capacity = true;
@@ -4649,9 +4657,7 @@ static bool petta_materialize_specialization(
             context->capacity = true;
             return false;
         }
-        if (!space_admit_atom(
-                context->space, context->persistent,
-                derived)) {
+        if (!petta_specializer_admit_derived(context, derived)) {
             record->artifact_len--;
             petta_pattern_free(pattern);
             if (!context->declined)
@@ -4696,9 +4702,7 @@ static bool petta_materialize_specialization(
             context->capacity = true;
             return false;
         }
-        if (!space_admit_atom(
-                context->space, context->persistent,
-                annotation)) {
+        if (!petta_specializer_admit_derived(context, annotation)) {
             record->artifact_len--;
             free(types);
             context->capacity = true;
@@ -5340,6 +5344,7 @@ static void petta_withdraw_record_at(PettaWithdrawals *withdrawals, size_t index
 
 /* Take the withdrawn equations out, a space at a time. */
 static void petta_withdrawals_apply(PettaWithdrawals *withdrawals) {
+    CETTA_SCOPED_THEORY_KEPT(derivations);
     CETTA_SPACE_CHANGES_UNTOLD(told);
     for (size_t from = 0u; from < withdrawals->len; ) {
         Space *space = withdrawals->items[from].space;
@@ -5380,6 +5385,7 @@ static void petta_remove_rows(const PettaSpecializationRecord *record, Space *sp
 }
 
 static void petta_remove_record_at(size_t index) {
+    CETTA_SCOPED_THEORY_KEPT(derivation);
     PettaSpecializationRecord *record =
         &g_petta_specializations.items[index];
     if (record->space &&

@@ -71,7 +71,7 @@ form is an atom of the initial state.
 | `(backend B)` | what decides the firings: `c` or `x86-flat` |
 | `(observe O)` | `outcomes`, or one `run` |
 | `(schedule S)` | how a run chooses its steps: `canonical` or `rotating` |
-| `(budget N)` | units of work for the exploration |
+| `(budget N)`, `(budget N (again M))` | units of work for the exploration, and of them for a second search for every answer (section 1) |
 | `(region NAME ...)` | the rules `every` and `unique` range over |
 | `(halt T)` | a fixed atom `T`, the goal of a query: a state that holds it is an outcome, with no step; one declaration an atom, and several mean any of them |
 | `(tcalc 0.1)` | the version of the calculus the program is written for |
@@ -116,6 +116,13 @@ calculus that 0.1 does not have: a named space, `(put SPACE TERM)`
 (`refused_named_space`); a disequation, `(tell (/= A B))`
 (`refused_disequation`); and a clause that would collect atoms into a term
 (`refused_collect`).
+
+A term nests as deep as memory allows, in the text of a program, in a question
+and in an answer. A variable stands at most 4096 lists deep in a term, the two
+sides of a rewrite nest at most as deep, and premises nest at most 1024 deep in
+premises; a program that goes further is refused with that reason. The names of
+binders are printed down to the same depth: what stands deeper is written with
+`(lam BODY)` and `^N`, which reads as the same term.
 
 ### Binders, premises and checked commands
 
@@ -185,7 +192,9 @@ scoped substitution.
 that a singleton is its member and that `Zero` is the empty bag. A selected
 member can then be a sub-bag. With `(context bag each)` these sub-bags are
 also places for rewriting. The same declarations on `vec` keep the order of
-its members and use contiguous sub-vectors as places.
+its members and use contiguous sub-vectors as places. A unit without
+`flatten` is still no member, so a variable of the pattern can take one
+member, or no member and be the unit.
 
 Two flattening operations can share a sort. If `D` erases its singleton
 wrapper, `D(C(A,B))` can match the part `C(A,B)` of `C(A,B,K)`.
@@ -216,7 +225,10 @@ element types and have the ordinary laws of their collection kind.
 Flattening a singleton requires the member and result sorts to agree.
 A structural collection of `T` has a different sort from `T`, so a
 flattening declaration belongs on the homogeneous constructor. The
-free name `((Free T) NAME)` carries its declared sort.
+free name `((Free T) NAME)` carries its declared sort. A derivation
+writes its judgments with the words `arguments`, `sequent` and `given`,
+and no collection can have one of them as its head. A constructor of the
+same name is written as a text, `"arguments"`.
 
 A compiled module declares its complete object signature after resolving
 imports, parameters and joins. A raw program can omit this declaration
@@ -254,6 +266,49 @@ An `(equation NAME (at SORT LEFT = RIGHT) ...)` declares typed equality.
 An abstraction parameter can add `(body DOMAIN)` at that place. Its argument
 sort is written `(Arrow DOMAIN CODOMAIN)`.
 
+The sort of an equation or a rewrite can have variables that its left side
+does not have. Where the law is used, the sort of the place gives them their
+values, and the premises are asked at these:
+
+```scheme
+(equation "Means" (at $A $a = $b
+  (when (relation "stands" (sorts "Sort" $A $A) $A $a $b))))
+```
+
+A term is equal to what it stands for, at every sort `$A`. If `"x"` is a text
+of `T` and of `U` and stands for `"y"` at the one and for `"z"` at the other,
+then the pair of `"x"` and `"x"` in `Prod T U` is equal to the pair of `"y"`
+and `"z"`, and not to the pair of `"z"` and `"y"`. A question says the sort of
+its root, and the constructor around a place says the sort of the place. A
+term in the store has the sort that it has by itself. If it has several or
+none, the law is undecided there, and the run says that it is not finished.
+If a premise finds another value than the place has, the law does not apply
+there.
+
+Several functions can fit a sort such as `(@apply $f ("T"))` at a place of the
+sort `T`, and then the place does not decide `$f`. The law and its premises
+are undecided there, too: they can hold for one of these functions. Only what
+fails for each of them is refused.
+
+The right side of a rewrite can use these variables, too. "A term of a
+product is a pair" is such a law. Alone it goes at its own result again and
+again. So it takes only a term that is not written as a pair, which a
+judgment can say:
+
+```scheme
+(infer Pair (($A "Sort") ($B "Sort") ($x $A) ($y $B))
+  --- (a-pair $A $B ("pair" $A $B $x $y)))
+(infer NoPair (($A "Sort") ($B "Sort") ($p ("Prod" $A $B)))
+  (absent (a-pair $A $B $p)) --- (no-pair $A $B $p))
+(rewrite "Expand" (at ("Prod" $A $B) $p
+  ~> ("pair" $A $B ("fst" $A $B $p) ("snd" $A $B $p))
+  (when (relation "no-pair" (sorts "Sort" "Sort" ("Prod" $A $B)) $A $B $p))))
+```
+
+A program is refused when it is read if the right side of a rewrite has a
+variable that neither its left side, nor its sort, nor a premise has, or if a
+premise is asked at a sort that nothing before it gives.
+
 `(prove SORT LEFT = RIGHT)` searches for a finite conversion witness. A
 `(prove SORT LEFT ~> RIGHT)` searches for exactly one permitted rewrite,
 with any finite number of equations before and after it. The two forms
@@ -283,6 +338,14 @@ name. The same premise suffices under an ordinary constructor such as
 Parameters leave the one-based numbering of premises unchanged. Supply
 the same parameter list and premises when replaying the proof.
 The result is a `conditional-proof-reading` at that premise context.
+
+A parameter can also stand for a collection, as a whole field
+`((Free (HashBag "T")) "xs")` or as the rest of a written one,
+`((HashBag "T") ("A") (@rest ((Free (HashBag "T")) "xs")))`. The question
+asks for every value of it. `proved` means that the claim holds for each
+value, `refused` that it fails for some value. Otherwise the answer is
+`unfinished`. A free name of a collection sort is read in the same way in
+a question without parameters, and in one whose parameters do not list it.
 
 `(check-proof CLAIM)` returns the replay verdict. The witness of a claim
 can be a native application `(@apply (p. WITNESS) ARGUMENT)` with several
@@ -374,7 +437,9 @@ in the sort position of a rewrite instance, step premise, or proof goal.
 For example, `(at (sorts Coin Side) (Toss) ~> (Heads))` forms the input at
 Coin and the result at Side. In a proof of this step, conversion before
 the rewrite takes place at Coin and conversion after it takes place at
-Side. A typed frame requires a replacement in the same sort as its hole.
+Side. A typed frame requires a replacement in the same sort as its hole. The
+sort of the place gives values to variables of `INPUT`. `OUTPUT` uses only
+variables that the rest of the rule has.
 
 In an authored rule, each use of a formal shares its sort. Thus `x ~> x`
 has one reading per sort. A collection literal at either endpoint
@@ -487,8 +552,8 @@ not apply to a fresh input, a listed presentation, an open assumption
 or a path premise. A path can succeed with zero steps.
 
 An equation can use its other endpoint to determine a parameter.
-The redex and the premises fix their shared values first. Search fills
-only the remaining slots. When a premise succeeds late, search revisits
+The redex, the sort of its place and the premises fix their shared values
+first. Search fills only the remaining slots. When a premise succeeds late, search revisits
 earlier choices for those slots. With a specified target, search also
 follows equation instances from that target. A witness records an
 instance used backwards as `(symmetry TERM EDGE)`. `EDGE` takes `TERM`
@@ -736,15 +801,38 @@ records `(inhabitant TERM)` in the same scope as the premise. A binder
 can supply a value under its body. A proof cannot declare a new free
 name by mentioning it in an intermediate term.
 
+A parameter that only the result of a rewrite names stands for every
+value of its sort. In the following theory `Next(x)` steps to each term
+of sort `T`, and to a free name if the question contains it.
+
+```text
+Rewrites { Choose . x:T, w:T |- (Next x) ~> w; }
+```
+
+The compiler emits `(inhabited SORT TERM)` with the variable `w` as its
+term, and the proof cites the value as `(inhabitant TERM)`. If `T` has no
+values, the rule never fires. A claim about one step says what the step
+makes, and the search compares this with the result of the rule first. So
+a rule `Go ~> Wrap(w)` proves `Go ~> Wrap(Ok)` with `Ok` for `w`, refuses
+`Go ~> Ok`, and asks each further premise with the value already known.
+This also holds for a step inside a term or below a binder. Where the
+comparison does not settle the value, the search first proposes the parts
+of a requested result, then the terms of the grammar in rounds. This is so
+if the rule puts `w` into a collection, or applies a function it asks for
+to anything but a bound name, and also in a path of several steps and in a
+theory with equations. The search does not claim to have tried every value
+there, so the absence of a path through such a rule and a statement about
+all successors of `Next(x)` remain undecided.
+
 A theory map carries each remaining obligation with its sort. For example,
 if a rewrite requires values of `V` and `H`, a later declaration of a
 constant of sort `V` leaves only the proof for `H`. Its citation still
 refers to the second premise of the source. A source proof cannot use a
 constant introduced in the receiving language.
 
-To produce alternatives for a result variable, bind it in a premise.
+To allow only some values of a result variable, bind it in a premise.
 For example, the following declarations allow both `A` and `B` as results
-of `Next(x)`.
+of `Next(x)`, and nothing else.
 
 ```text
 Judgments { value() -> (T); }
@@ -754,14 +842,32 @@ Rewrites { Choose . x:T, w:T | value(w) |- (Next x) ~> w; }
 
 All occurrences of `w` in one result share that answer. Returning
 `Both(w,w)` produces the two equal pairs. Under a binder, the supplied
-value keeps its original scope. Writing just `w:T` in the rule context
-does not request the enumeration of `T`.
+value keeps its original scope.
 
 A quoted constructor label such as `"Ready"` names an operation. Its
 nullary term is `("Ready")`. Search enumerates that application once.
 In a sort scheme, a nullary sort code can also appear by name as
 a sort argument. The declaration of `Arrow` identifies the universe
 of these codes even when the language calls it something else.
+
+At the place of a sort, `"S"` and `("S")` are the same sort, and answers
+write the name. This includes the sorts inside `Arrow`, `Pi`, `Multi`,
+`result` and the collection sorts, and the tag of a structural collection
+or of a typed name such as `((Free "S") "x")`. The arguments of a declared
+family are terms. The sorts `("At" "Z")` and `("At" ("Z"))` have a text and
+a constructor as their index and stay different.
+
+Sorts are compared by their values. A later field can have a function of
+the fields before it as its sort: in
+`(telescope "at" (Pi (Arrow "Nat" "Sort") (P. (Pi "Nat" (n. (Pi (@apply P n) (p. (result "T"))))))))`
+the third argument of `("at" (n. ("Vector" n)) ("zero") $p)` has the sort
+`("Vector" ("zero"))`. `(Arrow A B)` and `(Pi A (n. B))` with an unused `n`
+stay two sorts. A function `$f` of the one is written `(n. (@apply $f n))`
+at a place of the other. An argument is checked before it is used there. Each
+application that is computed costs one unit of the budget, so a check that
+runs out of units is `incomplete`. In a declared sort at most 4096 of them
+are computed when the program is read. The sort in the tag of a collection
+or of a free name is not computed: write `(HashBag "Nat")`.
 
 ```lisp
 (rewrite Union
@@ -920,7 +1026,21 @@ endpoint sorts. An authored inference can ask for reachability with
 bound to each member. The carrier may also be `(HashSet T)` or `(Vec T)`.
 Each member starts from the same assignment. Its proof stays in the
 ordered `(each-proof ...)` witness and its new bindings stay local.
-The source spelling is `forAll(items, x, PREMISE)`.
+`(each (HashBag T) $items (x. (when PREMISE ...)))` asks several things
+about each member. A value that one premise finds is known to the ones
+after it, and the evidence of a member is `(premises PROOF ...)`.
+The source spelling is `forAll(items, x, PREMISE)`. A name that stands
+only in the premise of one such test has a value for each member. A name
+that also stands in a side of the rule or in another premise has one
+value for all members. For example, `forAll(xs, x, x ~> y)` lets each
+member step to a term of its own. If the result of the rule contains `y`
+too, all members step to the same term. A declaration of `y` changes
+neither reading, and both hold under binders. If nothing but the members
+could supply a common value, the compiled rule asks for one before it
+tests them. A search that finds none then ends as unfinished, because it
+cannot have tried every value. A name that stands only in the test
+`n # x` of each member has a value for each member too, and the compiled
+test of the member asks for it.
 
 `(fresh T NAME TERM)` checks whether `TERM` is independent of `NAME`.
 A name may be a `((Free S) NAME)` value or a variable in the current
@@ -928,6 +1048,67 @@ scope. Opened variables are distinguished by their binders, so a second
 binder with the same spelling cannot cause a clash. To fix a free name in
 the declaration, write `(literal-name NAME)`. The source notation is
 `name # term`. Replay checks freshness after instantiation.
+
+A module can write `n # "Pair"(x, y)` where nothing else in the rule uses
+`y`. The premise then says that `n` is absent from `x` and from some
+value of `y`. Names can be changed, so a sort with any value has one
+without `n`. The compiled test therefore reads the pair with an arbitrary
+new name in place of `y`, and a last premise asks for a value of its
+sort. On the left of `#`, a name that is neither declared nor used
+elsewhere in the rule is the free name with that spelling. The name of a
+binder around a variable of the term takes this binder away from the
+variable. So the rule `Eta . | x # f |- "Lam"(^x."App"(f, x)) ~> f;`
+only applies if `f` does not contain `x`. Any other name there ranges
+over the names of its sort. If nothing else supplies its value, a premise
+in front of the test asks for one.
+
+A name that stands below binders is a function of them. Premises give it
+places as well as the sides: the answer of a step on a body stands below
+the binders of that body, and so do the names in a test of the members of
+a body. The place with the fewest binders decides on which of them the
+name depends, without those that a freshness test takes away. For
+example, the premise `p ~> q` of `"Lam"(^x.p) ~> "Lam"(^x.q)` can lead to
+a `q` that contains `x`. With `x # q` as a second premise it cannot. The
+rest of a collection is such a name too: the members of `rest` in
+`"New"(^k."New"(^l."Par"({...rest})))` can use `k` and `l`, and with
+`l # rest` only `k`. At the other places the binders with the same names
+supply the arguments, and a field without a name for its binder takes the
+one at the same distance from the root of the rule. If they do not supply
+every argument, the rule is refused. A name with a value for each member
+of a body cannot leave out a binder of that body. The formal definition in
+Lean reads such a rule; the compiler refuses it.
+
+In a premise about a body the name of a binder means that binder. So the
+rule `Go . p:Term | p ~> "Var"(w) |- "Lam"(^w.p) ~> "Ok"();` asks for a
+step to the variable of the body itself. A name that the rule declares is
+always the parameter, and outside of the binder `w` is another name.
+
+`(subst ^x.p a)` is `p` with `a` for `x`, and the name `x` tells which
+argument of `p` that is. So the result
+`"Two"(^a.^b.(subst (subst ^y.^x.p a) b))` of `"Two"(^x.^y.p)` exchanges
+the two arguments of `p`. A freshness test cannot take away a binder that
+gets a value in this way.
+
+The premises of a rule in a module hold together, so the order in which
+they are written has no meaning. The compiler puts each premise after
+those that supply the values it reads, and it starts a step from a known
+term if there is one. Premises that do not depend on each other keep
+their written order. A witness lists the proofs in the compiled order.
+
+A rule of a module can use a name without declaring it. The name takes
+its sort from the field of a constructor or the argument of a call where
+it stands, in a side or in a premise. The end of a step and the whole
+subject of a freshness test give no sort. If only ends of steps contain
+the name, as `s` in `forAll(cs, c, c ~> s)`, the rule has a reading at
+each sort. A name that is a whole side of a rewrite and stands in no such
+step takes the sort of the other side. If both sides are such names, the
+rewrite has a reading at each sort. An equation `x = x` has one at each
+sort too, while `x = y` needs a declaration or a position that gives a
+sort. A collection that only the tests of its members contain needs a
+declaration as well, because it could be a bag, a set or a vector. The
+rest of a collection can stand in one side of an equation, as in
+`"Zero"() = "Sum"({"Zero"(), ...us})`. The result of a rewrite cannot
+name a rest that nothing else supplies.
 
 For a fixed telescope such as `^[x,y].body:[Key -> Key -> Expr]`,
 the binder names belong to the two successive arrows. For a variadic
@@ -1076,7 +1257,9 @@ equation in the current rule frame. Earlier premises can supply either
 operand. A `mode` may end with `(sorts SORT ...)`,
 giving one formation sort for each input and then each output. `query`
 checks these sorts on its inputs and reports only formed answers. An
-optional `(out OUTPUT ...)` asks for a particular formed answer.
+optional `(out OUTPUT ...)` asks for a particular formed answer. The places
+of a mode without sorts take every term, also one that is not formed, and
+say nothing about the sorts of the names in it.
 For dependent ports, `(telescope TYPE)` supplies the `Pi` fields in the
 judgment's order. The `(in ...)` and `(out ...)` lists give their zero-based
 positions. The reader can check a supplied port as soon as the terms its sort
@@ -1093,6 +1276,68 @@ tuple according to its own input and output positions.
 An ordinary sorted mode may also use zero-based input and output positions.
 In this case the sorts still follow the input and output lists. Its
 sequent records one tuple in declaration order, like a telescope.
+
+A mode may end with `(first)`. A question about this judgment then ends with
+its first answer, and the inferences are tried in the order in which they are
+written. A proof that needed another answer is left `undecided`, not `refused`.
+
+```lisp
+(mode colour (in) (out 0) (sorts "Colour") (first))
+(mode likes (in 0) (out) (sorts "Colour"))
+(infer Red --- (colour ("Red")))
+(infer Blue --- (colour ("Blue")))
+(infer Likes (($c "Colour")) (colour $c) --- (likes $c))
+(query colour)          ; one answer, ("Red")
+(query likes ("Red"))   ; answered
+(query likes ("Blue"))  ; undecided, and answered without (first)
+```
+
+With `(budget N (again M))` a question that ends undecided is searched once more,
+from its beginning and for every answer, with at most `M` of the units that are
+left. Then `(first)` only says what is looked at first: what it hides is found,
+and what has no proof is refused. If `M` units are not enough, the question stays
+undecided, with the answers of both searches. The question itself has one answer
+also then, if its own mode says so.
+
+```lisp
+(budget 100000 (again 1000))
+(query likes ("Blue"))   ; answered
+(query likes ("Green"))  ; refused
+```
+
+An inference that never ends keeps the later ones from their turn. In
+`(first (NAME UNITS) ...)` an inference has an allowance. When so many units of
+the budget have been used since it began, it is laid aside and the next
+inference is tried. What is laid aside goes on beside the others with half of
+the units, and alone when the others have ended without an answer. So an
+allowance says which work comes first, and nothing is done twice. With a budget
+that is large enough the verdict is the same for every number. The search for a
+judgment that has to be absent is not laid aside. Until it ends, no other
+inference has a turn, whatever the allowance says.
+
+```lisp
+(mode even (in $n) (first (Above 100)))
+(infer Above (even ("S" ("S" $n))) --- (even $n))
+(infer Below (even $n) --- (even ("S" ("S" $n))))
+(infer Zero --- (even ("Z")))
+(query even ("S" ("S" ("Z"))))  ; answered, and incomplete without (Above 100)
+```
+
+A question without unknowns is answered depth first, one premise after the
+other, as long as matching is enough for its inferences. It goes over to a queue,
+where all questions and inferences take turns, when it meets a question that is
+still open, itself among them, when an unknown is left, when an inference has
+used an eighth of its allowance, and when it has used more than its share while
+other work waits. What has been answered until then is kept.
+So two judgments can ask each other, and an inference that does not end keeps no
+other question from its turn. The answers, the verdicts and every number that a
+program can read are the same in both ways, except behind a mode with `(first)`.
+If one inference has several answers there, each way takes the one that it finds
+first, and a question that needs another one is `undecided`. The units that are
+used differ, too: with a budget or an allowance that is just enough, one way can
+end `incomplete`, or go on to the next inference, where the other has its answer.
+With `CETTA_CHECK=tcalc.shortcuts=reference` every question goes through the
+queue, and finds out by itself what it needs to know of the inferences.
 
 The full forms `(query (J ARG ...))` and `(derive (J ARG ...))` always
 take the arguments in declaration order. The selected mode determines
@@ -1124,6 +1369,29 @@ the unit and collapses singletons. The proof still cites both parents
 in their original order. Supplying the inferred arguments explicitly
 gives the same comparison at a closed input.
 
+A premise compares values as well, when it puts a collection together from
+what was found. With `$x` found as `b`, the test `(/= (set $x a) (set a $x))`
+fails, `(read (kept (set $x a)))` finds the atom `(kept (set b a))`, and
+`(each $m (Group $x $y) ...)` asks nothing about a member that is the unit of
+`Group`. The same holds for the sides of an equation, for the terms that the
+signature or a suggestion proposes, for the reply of a provider and for the
+premises of a command. If a collection still has an unknown, it is matched
+with all choices of its members, as in an inference head.
+
+An inference holds for every value of its unknowns, for `f` as well as for
+`(x. (@apply f x))`. For an unknown that is found applied the search takes the
+longer form, as a rule of the store does. Few inferences can tell the two
+apart. One that also needs the unknown alone, such as
+
+```lisp
+(infer ok (short $f) --- (ok (All (x. (@apply $f x)))))
+```
+
+may hold for the shorter form only. Where nothing is found with the longer
+one, a question about `ok` is therefore `undecided` and not `refused`, and so
+is a premise `(absent (ok ...))`. A derivation says which function the
+inference is about: `(instance N ("f" VALUE))`.
+
 `(derive (J ARG ...) (suggest TERM ...))` tries the given closed terms
 first. A typed question can continue beyond the hints. A declared
 parameter can be chosen before a guard checks its value, or when the
@@ -1150,13 +1418,22 @@ returns the formed judgment for use at another stage.
 `(read-judgment DERIVATION)` checks it against the program's declarations
 and reports the checked conclusion. The checker matches each positive
 inference with its cited children and replays computed claims. An absence
-premise requires a completed search in the given context.
+premise requires a completed search in the given context. This search has the
+settings of a question, so it has a second one with `(budget N (again M))`.
 `(read-judgment DERIVATION (conclusion (J ARG ...)))` also requires the
 exact requested conclusion. This checks every port, including the ones
 inferred by the producer. A checked child can supply a missing argument
 in the caller's scope. For instance, a transitivity proof can recover the
 middle term from the first citation. The checker still requires both
 premises, their contexts and their order to agree with the rule.
+
+A step cites the atoms that it reads by their numbers, `(reads N ...)` in the
+order of its `read` premises. The atoms of the program are counted from one as
+they are written, and each atom that a command makes has the next number. An
+atom keeps its number while others come and go, and no number is given twice.
+So a derivation that was written before a command says the same after it, and is
+invalid from then on if the command took one of its atoms. In a set that is
+written with an atom twice, both numbers stand for it until it is taken.
 
 Use `(derive (J ARG ...) (shared))` to share repeated terms in a receipt.
 The same suffix follows an input query or a list of suggestions. The
@@ -1166,9 +1443,76 @@ strings, `(name N)`, `(bound N)`, `(lam BODY)` and `(app "HEAD" ARG ...)`.
 Each child position points strictly backwards. Operand positions in the
 sequents, contexts and instance bindings refer to this table. Parent
 positions still address the proof nodes in order, including repeated uses.
-The ordinary reader checks either spelling. For a shared receipt it prints
+The ordinary reader checks either spelling. The members of a set or a bag can
+be written in any order, since a step agrees with its premises on values. The
+proof of a computed step counts the members as its own claim writes them, and
+where a rule takes a part of a collection, the conclusion of the step shows
+which part this is. For a shared receipt it prints
 the checked root with a local term table that also supplies the positions
 in any requested instance and premise observations.
+
+A derivation can list its contexts too. The list `(contexts ENTRY ...)`
+stands before the first step, behind the table of terms if there is one.
+Its entries are numbered from one. The entry `(context OUTER ASSUMPTION
+...)` is the context with the number `OUTER`, an earlier entry, followed by
+these assumptions. Zero is the empty context and has no entry. A sequent
+then has a number in the place of its context:
+
+```text
+(derivation
+  (terms "T" "all" (name 0) (name 1) (bound 0) (lam 5) (app "@tuple" 2 6) (lam 7) (app "@tuple" 2 8))
+  (contexts (context 0 (hypothesis 0 0 (arguments 3)) (binding 3 1))
+            (context 1 (hypothesis 0 0 (arguments 4)) (binding 4 1)))
+  (assumption (sequent 0 (arguments 4) 2) 3)
+  (inference (sequent 0 (arguments 7) 1) 0 (fresh 1 1) (parents 1) (reads) (members))
+  (inference (sequent 0 (arguments 9) 0) 0 (fresh 0 1) (parents 2) (reads) (members)))
+```
+
+An assumption step counts all assumptions of its context from the outside,
+so the third one of context 2 is about `(name 1)`. A context remains a set.
+An entry adds at least one assumption and is cited by a step or by a later
+entry. It binds a name once, and no name that its outer context mentions.
+A step can also write its context out as before. With the list a text grows
+by what each step adds, and the formation of an assumption is checked once
+for all steps below it.
+
+A step can assume less than the premise that cites it, since what is
+derived from some assumptions is derived from more. So it can have the
+least context that it needs, and premises with different contexts can cite
+it. In the example the second step uses nothing of context 1 and can stand
+in context 0. It can assume nothing else: each of its assumptions is one
+that the inference makes, or one that the conclusion has and that no
+`reset` takes away. If it uses a name that the premise binds, it has the
+binding too. Whatever an inference assumes has to be formed, also where no
+step uses it. A step that rests on an inference with `absent` or `empty`
+has the whole context of its premise, and so has a premise of a computed
+claim. The last step has exactly the context of the question.
+
+A name has one sort in all steps that share it. Its binding in the context
+says which one. Without a binding the statements say it, by the place of the
+name in a judgment, in a declared constructor or in the value of a variable
+of the inference. A name comes from outside of each binder that it stands
+below, so none fits a place whose sort mentions what is bound there. A step
+hands on to the steps that cite it what it and its premises say of the names
+of its statement and of its context. What is said of a name ends at the
+inference that opens it, so another branch can use the same number for a
+name of another sort. A statement about a name whose sort is not known yet
+waits for a step that says it, and a derivation in which one still waits at
+the end is undecided. What an inference asks to be absent and what it
+assumes for that are statements of its step like the others. An absent
+question has no answer, so its outputs are patterns, and an input whose sort
+depends on an output is not checked.
+
+By a theorem an inference keeps the sorts if its text is formed for all values
+of its unknowns, all fields, places of judgments and unknowns are terms or
+functions of terms with declared sorts, the names that it opens stand for terms,
+no function sort is an element of a sort, equal terms are written alike, no sort
+of an input depends on an output, and its premises are judgments, `absent`,
+`check` and `empty`. The steps of all other inferences are checked one by one,
+and so is what a question, a proof text, a lemma or a session says.
+`tcalc_main --plans FILE` writes for each inference and each question of a
+program `(sorts kept)` or `(sorts checked)`. With
+`CETTA_CHECK=tcalc.shortcuts=checked` every step is checked.
 
 The same table can carry a whole rewrite proof or just its witness.
 `(check-proof (shared (terms ...) ROOT))` checks the claim at `ROOT`.
@@ -1191,9 +1535,12 @@ When the choice matters, the inference site can carry a substitution,
 for example `(instance 4 ("x" ("Right")) ("y" ("Left")))`. Replay checks
 the values in the incoming scope before matching the conclusion. The
 order of a set of assumptions does not choose the substitution.
-In premise position a quoted head always calls a declared judgment.
+A quoted head always calls a declared judgment, in a premise, in a
+question and in the conclusion of an inference or a derivation.
 For example, `("empty" $xs)` calls the judgment named `empty` while
-`(empty (F))` checks the assumption family `F`.
+`(empty (F))` checks the assumption family `F`. A program may also
+declare a judgment `prove`. Then `(prove SORT LEFT = RIGHT)` remains the
+computation, and `("prove" $x $y)` or `(prove $x $y)` is the judgment.
 An open question supplies its own context. For example, the following
 rule can cite a local assumption about the declared name.
 
@@ -1270,16 +1617,22 @@ The `proofs` summary distinguishes a saturated family (`complete`), a
 finite prefix with possible further proofs (`pending`) and a work cut
 (`incomplete`). A recursive rule can add a proof at every height even
 when its only answer is known. A prefix with no proofs leaves the
-question open unless search established absence.
+question open unless search established absence. A `derive` without
+`(proofs N)` lists the derivations that it has found; if a limit of units or
+memory ended the run, these can be only some of them, and nothing says so.
 
 Use `(lemma NAME (context ENTRY ...) DERIVATION)` to retain an open proof.
 The interpreter checks the body once when it loads the judgments. A premise
 `(by NAME (arguments TERM ...) JUDGMENT)` applies that proof to its typed
 object arguments and asks for its hypotheses at those arguments. Evidence
 keeps the application and its ordered premise citations. Lemma bodies can
-use positive scoped calls and equality proofs from unconditional laws.
+use positive scoped calls and equality proofs from unconditional laws,
+and the free names that their own sequent has.
 Store reads, absence, and other effect-sensitive checks can be declared as
-hypotheses and established when the lemma is used.
+hypotheses and established when the lemma is used. What rests on `absent` or
+`empty` is right in its own context only, so a call is `undecided` where it
+would have to establish a hypothesis that the body uses below a `with` or a
+`fresh`. A parameter without a body can use all its hypotheses there.
 A proof parameter is written
 `(parameter NAME CAPTURES (context ENTRY ...) JUDGMENT)`. Its context
 declares the typed names and the hypotheses needed at an application.
@@ -1322,6 +1675,17 @@ An `admit` rule can check premises against
 the entry store and publish a conclusion through `(fire COMMAND INPUT ...)`.
 The command's checked takes and makes are published together in the native
 Space. A refused command leaves the entry store intact.
+The premises are asked before anything is published, so no command is a
+reason for itself. A program can say the sorts of the arguments: with
+`(mode learn (in 0 1) (out) (sorts "Term" "Type"))` the command
+`(fire learn ("a") ("a"))`, whose second argument is no type, is `refused`,
+whatever its rule says. The mode has the arguments of the request in the order
+in which they are written, and no outputs.
+With `(store multiset)` an atom that is published again is there twice, and
+only two takes remove it. With `(store set)` it is there once, in whatever
+order the members of its sets and bags are written: publishing it again
+changes nothing, and one take removes it. `(published ATOM)` is printed for
+each atom of the command, also for one that the set had before.
 
 Scoped judgments use CeTTa's [inference service](../native/tcalc/tcalc_inference.c).
 Batch queries over a versioned Space and resumable clients use the same
@@ -1337,6 +1701,83 @@ answers. A host that opts into stable imports permits reuse of a label
 and its copy count at the same revision. A different rigid head can then
 be skipped while preserving the original ordinal and source charge.
 Conversion-sensitive reads still visit the full candidate sequence.
+
+### Numbers in binary digits
+
+A program that computes with natural numbers can write them in binary, the
+last digit first, with three constructors: zero, twice a number, and twice
+a number and one. One declaration names them, in this order:
+
+```lisp
+(binary-digits ("Zero") "Even" "Odd")
+```
+
+Six is then `("Even" ("Odd" ("Odd" ("Zero"))))`. The store keeps such a
+number as one entry with its digits in machine words, where it would have
+a list for each digit. For the program a number stays the term that is
+written. Rules and inferences find its last digit and the number in front
+of it, they build numbers digit by digit, and every answer is the same as
+without the declaration.
+
+A digit in front of a variable or of anything else that is no number is an
+ordinary term. So is a zero digit in front of zero: `("Even" ("Zero"))`
+and `("Zero")` are two terms, although both stand for 0.
+
+The digits are two names, and zero is a third one, alone or as a list
+that has only this name, in quotes. A program declares them once.
+
+#### Judgments that the machine answers
+
+A program can have a judgment whose inferences add two numbers digit by
+digit, and say that the machine adds them:
+
+```lisp
+(binary-digits ("Zero") "Even" "Odd" ("Off") ("On"))
+(compute (sum $a $b) (sum $a $b))
+(compute (gives ("Digitwise" $i $j $k) $a $b) (digitwise $i $j $k $a $b))
+```
+
+The first part of a `compute` is a judgment with a pattern for each input,
+the second an operation on the variables of these patterns. A variable that
+the operation does not take begins with `$_`. The outputs of the judgment
+are what the operation finds.
+
+| Operation | What it finds |
+|---|---|
+| `(next $a)`, `(previous $a)` | a + 1, and a - 1. Nothing is before 0. |
+| `(sum $a $b)`, `(difference $a $b)` | a + b, and a - b. There is no difference if a < b. |
+| `(less $a $b)` | Nothing. The judgment holds if a < b, and has no output. |
+| `(product $a $b)`, `(power $a $b)` | a times b, and a to the power of b, which is 1 for b = 0. |
+| `(quotient $a $b)` | Two outputs, a divided by b and the remainder. By 0 they are 0 and a. |
+| `(behind $a $b)` | a without its last b digits. |
+| `(residue $a $b $m)` | The remainder of a to the power of b, divided by m. By 0 it is the power. |
+| `(logarithm $a)` | The greatest k such that 2 to the power of k is at most a, and 0 for a = 0. |
+| `(digitwise $i $j $k $a $b)` | The number with the digit i where only b has a digit one, j where only a has it, k where both have it, and 0 elsewhere. |
+
+`digitwise` takes digits. Behind the constructors of numbers `binary-digits`
+then names the constants for the digits 0 and 1.
+
+A `compute` says how an answer is found, and nothing else. The judgment has
+inferences, and they have to derive what the operation finds. This is a claim
+of the program, which nobody checks here. If the inferences can derive the
+result zero also as `("Even" ("Zero"))`, there are two answers without the
+`compute` and one with it. So the only thing that is lost is the second way
+to write a result zero when nobody expects it. `(absent J)` says of such a
+judgment that the operation finds nothing.
+
+The inferences answer a question of the judgment
+
+* if an input is no number, for instance a digit in front of a variable,
+* if something else than a number is expected of the answer. Then they also
+  answer all that this question leads to,
+* if an assumption, or a line that a session was given, is about the judgment
+  or about one that its inferences can come to ask.
+
+In a derivation the answer is one step, `(computed (sequent N (arguments ..)
+(context ..)))`. Who reads the derivation computes it again. The work of an
+operation is in proportion to the machine words that it reads, writes or
+multiplies, 64 digits each. A number of more than some four thousand million
+digits is a limit, `(limit number)`, and no refusal.
 
 ### Which equality is being asked?
 
@@ -1458,8 +1899,16 @@ $ cetta --lang tcalc --profile 'step=one' tests/tcalc/token_race.tcalc
   found among the states reached contain a cycle, so some run never ends; and
   `(memory exhausted)` when memory ran out.
 
+A question about a judgment can also end where no larger budget helps. A line
+behind its `incomplete` then names the limit: `(limit nesting)` for a term that
+nests deeper than the stack that can be had, `(limit size)` for one step that
+goes through more than some eight million terms, `(limit number)` for a computed
+number with more digits than one can have, and `(limit memory)` when the machine
+refused memory. The next question is asked as usual.
+
 The exit status is 0 for a run, 2 for a refused program or profile (with the
-line and column of the form refused), and 1 when memory ran out.
+line and column of the form refused), and 1 when memory ran out outside of such
+a question or when the answers could not be written, as on a full disk.
 
 ## 3. The semantics, version 0.1
 
@@ -1571,6 +2020,7 @@ are proved to decide a firing's identity, admission and result separately
 | `backend` | `c` | the C core decides every firing | `c` |
 | | `x86-flat` | ground flat firings decided by the linked `flat_fire` image (section 7) | |
 | `budget` | N | units of work: states expanded, bags examined, orders tried | 100000 |
+| `again` | N | units of a second search, for every answer, where one for first answers ends undecided (section 1) | 0 |
 | `region` | rule names | the rules `every` and `unique` range over | every rule |
 | `observe` | `outcomes` | the outcomes, explored breadth first | `outcomes` |
 | | `run` | one run, its steps chosen by the schedule, printed as `(state …)` lines in order; it ends with no step, back at a configuration it has been in (`(cycle true)`, section 5), or at the budget | |
@@ -2009,7 +2459,9 @@ receipts separated by `;` nest, as in f1r3lang.
 | `(tcalc:collection-order MEMBERS OPEN)` | `(CollectionOrder POSITIONS)` gives the stable permutation of the supplied members after opening their shared `OPEN` outer abstractions |
 
 A program can be supplied as tcalc text or as an expression of its forms.
-MeTTa can build and take apart the expression form.
+MeTTa can build and take apart the expression form. A string of it keeps
+its characters. A symbol has to be one word of the notation, so that one
+made from another text is an Error.
 
     !(tcalc:outcomes ((step one) (token 1)
                       (rule a (take (token $x)) (make (got a $x)))
@@ -2025,6 +2477,270 @@ handed back as states. A refusal is an `Error` holding the runner's message.
 Every operation runs the same runner as the command line on the canonical text
 of its arguments, so a program answers here as it does there.
 `tests/tcalc/module.metta` is the example, run in both lanes by `make test-tcalc`.
+
+### A session: one program, many operations
+
+`(tcalc:open PROGRAM PROFILE)` reads a program once and returns a session. The
+operations of a session add to it: terms, lines that later derivations cite,
+and the facts of its commands. Their arguments are not evaluated: `ENTRIES` is
+the list `(ENTRY ...)` itself, and no call that returns one. An `Error`
+changes nothing.
+
+| operation | answer |
+|---|---|
+| `(tcalc:terms SESSION TABLE FIRST ENTRIES)` | `(terms TABLE NEXT)`: the entries now stand at the end of this table, the first with the number `FIRST` |
+| `(tcalc:release SESSION TABLE (NUMBER ...))` | `(released TABLE)`: these entries of the table stand for nothing from now on |
+| `(tcalc:given SESSION LABEL STATEMENT)` | `(given LABEL)`: a line that is taken as it stands |
+| `(tcalc:extend SESSION CONSTRUCTOR (STATEMENT ...))` | `(extended HEAD)`: a constructor that the program does not have, with all that is said about it |
+| `(tcalc:lemma SESSION LABEL DERIVATION)` | `(lemma LABEL VERDICT)`: the last sequent of the derivation is a line if the verdict is `checked` |
+| `(tcalc:prove SESSION JUDGMENT DERIVATION)` | `(proof VERDICT)`: whether the derivation ends with exactly this judgment, without names and hypotheses |
+| `(tcalc:submit SESSION TABLE JUDGMENT TEXT)` | what `tcalc:terms`, `tcalc:lemma` or `tcalc:prove` answers to somebody else's text |
+| `(tcalc:line SESSION LABEL)` | `(line LABEL STATEMENT)`, or `(line LABEL none)` |
+| `(tcalc:ask SESSION TABLE QUESTION)` | `(asked VERDICT (terms TABLE FIRST ENTRY ...) ANSWER ...)`: the values that answer a question, as entries of this table |
+| `(tcalc:fire SESSION TABLE COMMAND)` | `(fired VERDICT (terms TABLE FIRST ENTRY ...) PART ...)`: the atoms that a command publishes, as entries of this table |
+| `(tcalc:command SESSION FORM)` | the answers to a question or a command with their proofs, as the program would give them |
+| `(tcalc:facts SESSION)` | the atoms of its store |
+
+A line is a judgment `(J ARG ...)`, or `(sequent CONTEXT JUDGMENT)` with the
+names and the hypotheses of `(context (binding @0 SORT) ... (given JUDGMENT)
+...)`. It says that the judgment holds at all values of the names wherever the
+hypotheses hold. A derivation cites a line with one step,
+
+```text
+(inference (sequent J (arguments ARG ...) CONTEXT) (line LABEL VALUE ...) (parents STEP ...))
+```
+
+with a value for each name in the order of the bindings, and a step for each
+hypothesis in their order. A value has the sort of its name.
+
+A hypothesis can be a sequent itself, with names and hypotheses of its own. It
+holds if its judgment does at all values of its names, wherever its hypotheses
+hold. So a line can say what an inference with `(fresh ($x SORT) PREMISE)` and
+`(with (F ARG ...) PREMISE)` says, such as generalization and induction:
+
+```text
+(sequent (context (binding @0 (Arrow ("P") ("T"))) (given (sequent (context (binding @1 ("P"))) (ok (@apply @0 @1)))))
+  (ok ("all" @0)))
+(sequent (context (binding @0 (Arrow ("P") ("T"))) (given (ok (@apply @0 ("zero"))))
+                  (given (sequent (context (binding @1 ("P")) (given (ok (@apply @0 @1)))) (ok (@apply @0 ("s" @1))))))
+  (ok ("all" @0)))
+```
+
+The step for such a hypothesis proves its judgment for new names and can assume its
+hypotheses. The step that cites the line says which names these are, all in one row, as
+for an inference: `(fresh 0 1)` is one name, `@0`. In the proof of a lemma that assumes
+the sequent, a step with `(hypothesis N VALUE ...)` in the place of `(line LABEL VALUE ...)`
+uses it at these values of its names, with a step for each of its hypotheses. `N` is its
+number among the assumptions of that step. A derivation with a table of terms writes such an
+assumption as `(hypothesis FAMILY MODE (arguments ARG ...) CONTEXT)`. The hypotheses of a
+hypothesis are judgments, and a question has no hypothesis that is a sequent.
+
+A step can give
+the parameters of an inference as `(instance RULE (PLACE VALUE) ...)`, with the
+places counted from 0, since MeTTa can rename the variables of a program that is
+an expression. A label is a term
+that is written in place, and it is given once. A question is answered with the
+lines that are given, as with the inferences of the program and after them, in
+the order in which they came. A lemma is only cited: it adds nothing to what
+can be derived, so no question looks for it. What rests on `absent` or `empty`
+is right in its own context only. So a derivation is `undecided` where such a
+step stands for a hypothesis that the lemma uses below a `with` or a `fresh`.
+The proof of a lemma puts values for the names of a hypothesis that is a sequent.
+So the step for this one, with all that it rests on, has to hold at all values of
+its names, as a lemma does, or the derivation is `undecided`. What it reads from
+the store holds at all of them, since an atom has no names. For a line that is given
+this makes no difference, as for an inference: it asks for a new name and no more.
+
+A document of a language adds to its logic: a definition is a new constant and
+what it stands for, a theorem is a new constant and what it shows, and a type is
+a new sort. `tcalc:extend` adds such a constant to the program:
+
+```metta
+!(tcalc:extend (get-state &logic) (telescope "c" (Pi "Sort" (A. (result ("Fun" A ("Prop"))))))
+   ((sequent (context (binding @0 "Sort")) (stands ("Fun" @0 ("Prop")) ("c" @0) (of doc 17)))))
+```
+
+The constructor is written as in a program, `(telescope HEAD TYPE)` or
+`(result-sort HEAD SORT)`, and its statements as for `tcalc:given`. The `N`th one
+is the line `(said HEAD N)`. It is an `Error`, and nothing is added, if the
+program has the constructor already, if one of its sorts is no sort of the program
+or has a name that the sort does not bind itself, if a statement is not formed, or
+if the inputs of its judgment do not have the constructor at all values of the
+names. The sorts of a program are those that its
+declarations use, the terms that are formed at the sort of such a sort, as `("Fun"
+("Prop") ("Prop"))` is, and what `HashBag`, `HashSet`, `Vec` and `Multi` make of
+these. The sorts of functions are among them if the program declares `Arrow`.
+
+No earlier question can have asked for what is said about a new constructor:
+what was answered stays answered, and what was refused stays refused, unless it
+was read from an atom of the store that already had this constructor. A statement
+about a constructor that the program has is a `tcalc:given`, and after it a
+question can have answers that it did not have before. A session keeps no answer
+from one question to the next, so nothing that rested on an absence outlives such
+a statement.
+
+That a statement holds is the word of the caller, with `tcalc:extend` as with
+`tcalc:given`. It answers every later question, also the one whether it holds. So a
+claim of a document is asked first, or its derivation is proved, and what is
+answered is given. An answer that rests on `absent` or `empty` is not given: a
+later line can take away what it rests on. The type of a definition's value is
+asked before the constant exists. The other way round,
+`(tcalc:extend SESSION (result-sort "l" "Term") ((declared ("l") ("o"))))` makes
+the question `(type ("app" ("f") ("l")) ("o"))` hold, and the value of `l` would
+mention `l` itself. The session cannot see this: a rule of recursion mentions its
+constructor on both sides and is right.
+
+The verdict is `checked`, `invalid`, `undecided`, `incomplete` or
+`needs-obligations`. It is `undecided` where the derivation does not
+say a value that its step needs, such as the member of a collection that a
+parameter stands for, and in a lemma with a premise `(check (apart U V))` whose
+two sides can become equal at some values of the names. It is
+`needs-obligations` for a derivation that need not hold at all values of its
+names, because a step reads the store, finds something absent, takes an
+assumption away, or follows a rule in one direction (`~>`). Such a derivation can
+prove a judgment without names, and it is no lemma.
+
+Each operation has the whole budget of the program. When it ends before the
+answer is known, the verdict is `incomplete`, or there is an `Error` that names
+the budget where an operation has no verdict. No limit is told as a refusal, and
+what a limit has ended has added nothing. The terms that were found to be formed
+stay known until terms are dropped (below), so the same operation can come further
+when it is asked again. The limits that do not depend on the budget are those of a
+program's text (section 1), which are an `Error` of `tcalc:open`, and three that an
+operation can meet: a term that nests too deeply, one step that goes through too many
+terms, and memory. The operation then answers with an `Error` that names the limit,
+and the session goes on. Where the terms of the session have no room any more, each
+further operation answers so. Where no memory is left for that either, the process
+ends with a message.
+
+A table is a word and grows by the entries of the `(terms ...)` list of a
+derivation. A part of an entry is an earlier number of the same table,
+`(of TABLE NUMBER)`, or another entry in place. `(abstract PART BODY)` is the
+abstraction of `BODY` over the closed term `PART`, and `(at ABSTRACTION PART)`
+is the body of an abstraction with the closed term `PART` for its variable. What
+these two walk through counts against the budget. A derivation that begins
+with `(terms TABLE)` takes its numbers from that table. In a judgment, a
+context or a value, `(of TABLE NUMBER)` stands for an entry without loose
+indices: in a question, a statement and a value `a term here has no loose index`.
+Terms of any depth can be written, as entries and in place.
+
+A document that is read record by record names terms that no later record uses.
+`(tcalc:release SESSION TABLE (NUMBER ...))` says so of these entries, of all of
+them or, with an `Error`, of none. What was made with them stays as it is: other
+entries, lines, and the atoms of the store. The number of an entry that was
+released stays taken, and to name it is an `Error`. The term itself can be written
+again, as another entry. No answer depends on what was released, but for the
+numbers that tell its values: a value is told by an entry that was not released,
+and gets a new one if no other entry shows it.
+
+Most of the terms that an operation makes are needed by it alone. So a session drops
+terms between two operations: the next one begins with that when the terms take twice
+as much memory as after the last time, and at least 16 megabytes. What stays is what
+the session holds: the terms of the program, the constructors that were added, the
+entries that were not released, the lines, and the atoms of the store. So the memory
+of a session follows from what it holds and not from the number of its operations.
+Within one operation nothing is dropped. No answer changes by it, nor the number of an
+entry or the name of a variable. But the next operations have to find again that their
+terms are formed, and that counts against their budgets: about one unit for each
+different part of a term. So a budget that is hardly larger than the terms of an
+operation can suffice at one time and not at another. The budgets of the proof checkers
+are far from that: the largest operation for Lean's `Init.Core` needs 567,452 units
+instead of 562,161, and it may use more than a million times as many.
+
+A session also keeps what its questions need to know of the inferences and lines, such
+as which of them can conclude what. So a question or a proof costs no more among many
+lines. What a derivation assumes is no line any more when the derivation has been
+checked, and nothing stays of what was found out about it.
+
+What a caller has from one operation to the next stays right: the session, its tables
+with the numbers that were not released, the labels of its lines and its constructors.
+A program in MeTTa has nothing else. A program in C can also have terms (`TcTerm`), of
+the table that it gives to `tc_judgment_session_open`. So such a session drops nothing
+until the program allows it with `tc_session_drops_terms`. From then on a term that is
+new, or that an operation has told, is known only until the next operation begins.
+`tcalc_session_open`, which the operations above use, makes the table itself and allows
+it. For tests, `CETTA_TCALC_SESSION_ROOM` is another number of bytes than 16 megabytes,
+with 0 terms are dropped before each operation, and with `CETTA_TCALC_POOL_STATS=1` a
+session prints at its end how often it has dropped terms.
+
+An entry can leave out what sorts show. `(construct HEAD PART ...)` is a
+constructor of the program with these parts and with each field that the sort of
+a later part shows. With
+
+```text
+(telescope "Ap" (Pi "Sort" (A. (Pi "Sort" (B. (Pi ("Fun" A B) (f. (Pi A (x. (result B))))))))))
+(telescope "c" (Pi "Sort" (A. (result ("Fun" A ("Prop"))))))
+```
+
+`(construct "Ap" 5 7)` is `("Ap" A B f x)`: the sort of entry 5 shows `A` and `B`.
+No part of `"c"` shows its field, so it is written `(construct "c" 1)`. The sort of
+the whole term shows it in `(construct-at 3 "c")`, where entry 3 is `("Fun" A
+("Prop"))`. The head is a word or a text, as in the program. `(name N SORT)` is the
+name `@N` with its sort, `(bound N SORT)` an index with its sort and `(lam SORT
+PART)` an abstraction with that of its variable. A part of
+another sort than the program declares is an `Error` with both sorts, and so is a
+missing part, or one too many. A judgment with such an entry is checked as any other
+one, so the sort that a variable comes with here decides nothing.
+
+A `QUESTION` is a judgment or `(sequent CONTEXT JUDGMENT)`, with all arguments
+of the judgment or with its inputs alone. The verdict is `answered`, `refused`,
+`incomplete` or `undecided`. There is an `ANSWER` for each way to fill the
+outputs that the question leaves open, with a part for each of them: the number
+of an entry of the table, or `(of TABLE NUMBER)` when an entry of another table
+already shows the value. The list `(terms TABLE FIRST ENTRY ...)` has the
+entries that are new, in the notation of `tcalc:terms`. An entry shows its value
+when it is written with the value's own parts, so an entry `(of ...)`,
+`(abstract ...)` or `(at ...)` does not, nor one with the sort of a variable, nor one
+that leaves out a field. Two parts are the same exactly when the
+values are. A command answers in the same form with a part for each atom that it
+publishes, and its verdict is `published`, `refused`, `incomplete`, `undecided`
+or `stale`. An argument of another sort than the mode of the command says is an
+`Error` here, as an ill-formed question is. In a program with `(store set)` an atom
+that is there already has its part in the answer and is not put again, and a
+derivation can cite it at every place where the program has it. Neither says how
+the answer was found. For that there is `tcalc:command` with a question
+`(derive ...)`.
+
+`tcalc:submit` is for a text that the caller has not read. It is exactly one of
+three forms: `(terms TABLE FIRST ENTRY ...)` with the table that the caller
+names, `(lemma LABEL DERIVATION)`, or a derivation of the caller's judgment.
+The caller writes `()` for the judgment when no proof is expected. No text can
+make a line that is taken as it stands.
+
+```metta
+!(bind! &logic (new-state none))
+!(change-state! &logic (tcalc:open
+   ((budget 10000) (step one) (native-binder lam)
+    (result-sort "P" "Sort") (result-sort "T" "Sort") (result-sort "a" "P")
+    (telescope "p" (Pi ("P") (x. (result ("T")))))
+    (telescope "q" (Pi ("P") (x. (result ("T")))))
+    (mode ok (in 0) (out) (sorts "T"))
+    (family ok ok)
+    (infer PQ (($x ("P"))) (ok ("p" $x)) --- (ok ("q" $x)))) ""))
+
+; every P has p, and what follows from that for one of them
+!(tcalc:given (get-state &logic) every-p (sequent (context (binding @0 ("P"))) (ok ("p" @0))))
+!(tcalc:lemma (get-state &logic) every-q
+   (derivation
+     (inference (sequent 0 (arguments ("p" @0)) (context (binding @0 ("P")))) (line every-p @0))
+     (inference (sequent 0 (arguments ("q" @0)) (context (binding @0 ("P")))) 0 (parents 1))))
+!(tcalc:prove (get-state &logic) (ok ("q" ("a")))
+   (derivation (inference (sequent 0 (arguments ("q" ("a"))) (context)) (line every-q ("a")))))
+```
+
+The last three answer `(given every-p)`, `(lemma every-q checked)` and `(proof checked)`.
+With a judgment `(mode type (in 0) (out 1) ...)` in the program,
+`(tcalc:ask SESSION t (type ("f")))` answers
+`(asked answered (terms t 1 "to" "o" (app "@tuple" 2) (app "@tuple" 1 3 3)) (4))` when the
+type of `f` is `("to" ("o") ("o"))` and the table is new.
+`tests/tcalc/sessions.metta` has each form beside a wrong one.
+
+Files of other provers are checked in sessions, each with the definition of its logic:
+Lean's exports (`docs/lean_export_check.txt`), Dedukti's files (`docs/dedukti_check.txt`),
+Megalodon's documents (`docs/megalodon_check.txt`), HOL Light's theorems
+(`docs/hol_light_check.txt`) and MM0's libraries (`docs/mm0_check.txt`), all by programs in
+MeTTa. `make test-tcalc-libraries` checks small ones and changes that make them wrong, and
+`mk/proof_libraries.mk` says how to check a whole library.
 
 ## 10. Rule modules read by demand
 
@@ -2088,13 +2804,13 @@ semantics, so it is the reference the compiled code must agree with:
   does not compile it.
 
 `test-tcalc-modules` (`tests/tcalc/modules/run.sh`) checks the readings and refusals, and runs rulec's
-compiled modules against the reading: the lambda client on its 21 cases, and the Megalodon kernel on
-the calls `tests/rulec/mgmodule/handles.metta` makes (captured from mgmodule as it runs, with
-`RCM_CAPTURE`) and on 13 recorded proof checks. The reading of the Megalodon kernel is checked in
-(`megalodon_kernel.tcalc`). `make tcalc-modules-regenerate MEGALODON_MODULE=...` makes it again from
-the module, and `docs/megalodon.txt` says where the module's text is. A judgment the
-module means as a function but whose rules are not shown exclusive needs a declared choice; none is
-the reading's default.
+compiled lambda client against the reading on its 21 cases. The reading of the Megalodon kernel is
+asked 9 recorded calls about a theory and 13 recorded proof checks. That reading is checked in
+(`megalodon_kernel.tcalc`), and its first line names the digest of the module it is a reading of. The
+text of the module is in MeTTapedia's history: commit `adf800a16` has it as
+`metta/gslt/module/MegalodonKernel.module`. `make tcalc-modules-regenerate MEGALODON_MODULE=...` makes
+the reading again. A judgment the module means as a function but whose rules are not shown exclusive
+needs a declared choice; none is the reading's default.
 
 The reading by calls reads a judgment as a function, as rulec does. A GSLT module's own meaning,
 its rewrite steps modulo its equations, is the program of section 11.
@@ -2111,11 +2827,20 @@ contraction and separate declarations for its permitted places and value laws. A
 several formed instances can be written `(rewrite NAME (LEFT ~> RIGHT) (LEFT ~> RIGHT))`.
 The interpreter uses the native scoped matcher when the terms contain binders.
 
-Run `make test-tcalc-gslt` to compile the module corpus, check the selected
-observations and replay their witnesses. The target uses the adjoining
-MeTTapedia checkout. Set `METTAPEDIA_LEAN_ROOT` to its `lean/mettapedia`
-directory for another checkout. Results go to
-`runtime/tcalc/gslt-corpus/coverage.tsv` by default.
+`make -j test-tcalc-scripts`, a part of `make test-all`, runs every script
+`tests/tcalc/check_NAME.py` and every suite `tests/tcalc/modules/NAME/run.sh`
+as a target of its own, `test-tcalc-script-NAME` or `test-tcalc-suite-NAME`,
+with its output in `runtime/tcalc/scripts`. A script is called as
+`check_NAME.py CETTA WORK`, so a new one runs without being named anywhere.
+What some need beside that stands in `native/tcalc/build.mk`. Where modules of
+MeTTapedia or another checker are missing, the script or the part that needs
+them is reported as `not available here`, which is no pass. The targets use the
+adjoining MeTTapedia checkout. Set `METTAPEDIA_LEAN_ROOT` to its
+`lean/mettapedia` directory for another checkout.
+
+Run `make test-tcalc-gslt` for the same scripts and to compile the module
+corpus, check the selected observations and replay their witnesses. Results go
+to `runtime/tcalc/gslt-corpus/coverage.tsv` by default.
 `make test-tcalc-gslt-strict` adds `--require-complete` and fails on
 every recorded presentation gap and disagreement between readings.
 The full strict run also writes `grammar.tsv` beside the coverage ledger.
@@ -2133,7 +2858,7 @@ For a direct run of the four-stage example, use
 
 The proof suites check authored rules on proof objects exported by their
 source systems. In a regular run each missing stock checker is reported as
-a skip. The strict run requires them. For long proofs the inference
+`not available here`. The strict run requires them. For long proofs the inference
 interpreter can propose a shared derivation. The original compiled
 rewrites check the proposed result with its exact ordered premises.
 
@@ -2384,9 +3109,9 @@ Such a module gives no strategy for a proof. A question can suggest a
 term that only the premises mention, for example the middle term of an
 equation by transitivity. A true statement that the search does not
 find stays open. The modules `HOLProofs`, `MegalodonProofs`, `MM0Proofs`
-and `LeanProofs` say what checking a proof involves. The engines of
-`docs/proof_engines.txt` read whole documents. No document reader runs
-`DeduktiProofs`. The corpus asks it for its answer to each form of term.
+and `LeanProofs` say what checking a proof involves. The corpus asks
+`DeduktiProofs` for its answer to each form of term. The document readers
+of `docs/proof_engines.txt` run none of these modules.
 
 Direct compilation, theory maps and transitions between stages all use
 `gslt:read-presentation`. It reads the sort parameters of the selected
@@ -2543,8 +3268,103 @@ the proof of a judgment, a computed judgment has no inferences to prove it,
 and equations that a `Formation` judgment restricts do not hold for all
 terms. With recorded equality the condition of an equation may ask a
 judgment, and rewrites, distinctness and collections are refused. Each
-refusal names the declaration. `make test-tcalc-judgments-with-proofs` checks
-both translations in HE and PeTTa.
+refusal names the declaration. `make test-tcalc-script-judgments_with_proofs`
+checks both translations in HE and PeTTa.
+
+#### Computing the premises of a page
+
+A page says when its judgments hold, and leaves open how to find out.
+`Conversion` above can change a type anywhere, so a search goes through all
+the equal types. `lib/tcalc_gslt_computed.metta` exposes
+`(gslt:compile-computing PATH THEORY LIBRARY STRATEGY)`. It reads the
+inferences of a page through a second page, which computes some of its
+judgments. In
+[computed_premises.module](../tests/tcalc/computed_premises.module) the
+theory `Typing` gives types to terms and to small programs. Among its
+inferences are
+
+```
+Conversion . t:Term, A:Ty, B:Ty | [Ty] A == B, typed(t, A) |- typed(t, B);
+Definition . a:Term, b:Term -> Term, A:Ty, B:Ty |
+  typed(a, A), fresh x:Term with typed(x, A) in { typed(?b[x], B) } |- runs((Let a ^x.?b[x]), B);
+Annotation . a:Term, A:Ty | typed(a, A) |- runs((The a A), A);
+```
+
+`Checking` extends it by judgments that compute: `type(Term) -> (Ty)` answers
+with a type, `checks(Term, Ty)` compares, and `assumed(Term) -> (Ty)` is what
+is known of a variable. `Kernel` extends that by the meaning of each result,
+and a strategy says how the page is asked.
+
+```
+Theory Kernel() {
+  Checking()
+  Inferences {
+    AssumedTyped . t:Term, A:Ty | typed(t, A) |- assumed(t, A);
+    MeansType . t:Term, A:Ty | type(t, A) |- typed(t, A);
+    MeansChecks . t:Term, A:Ty | checks(t, A) |- typed(t, A);
+  }
+}
+Strategy Answers for Kernel {
+  Given { runs(p, _); inhabited(A); }
+  computed: typed;
+  runs: all; type: all; constant: all;
+  *: first;
+}
+```
+
+The inferences of the outermost theory say what is told and what the results
+mean, and `computed` names the judgments that are only asked through them. The
+inferences of `runs` then become
+
+```lisp
+(infer Definition (($a "Term") ($b (Arrow "Term" "Term")) ($A "Ty") ($B "Ty"))
+  (type $a $A) (fresh ($x "Term") (with (assumed $x $A) (type (@apply $b $x) $B))) ---
+  (runs ("Let" $a (x. (@apply $b x))) $B))
+(infer Annotation (($a "Term") ($A "Ty")) (checks $a $A) --- (runs ("The" $a $A) $A))
+```
+
+A premise takes the first meaning that can be asked where the premise stands:
+what the computation is given is known there, and what it answers is not. The
+premise `typed(a, A)` becomes `type` in `Definition`, where nothing tells `A`,
+and `checks` in `Annotation`, where the program does. The inferences of
+`typed` itself are left out, and the search for equal types with them.
+
+What a premise assumes is told by an inference in the other direction. By
+`AssumedTyped` an assumed `typed(x, A)` becomes `assumed(x, A)`, a judgment
+that no inference concludes. The last premise of such an inference is what is
+assumed there, and the ones before it have to be assumed around it:
+
+```
+AssumedValued . x:Expr, v:Expr, A:Expr | x ∈ A, value(x, v, A) |- valued(x, v, A);
+```
+
+The result is `(Compiled RULES FRAMES TEXT LEFT)`. `LEFT` lists the other
+inferences that are not in the program, each with the reason. Here it is
+`Witness`, which asks for some term of a given type:
+
+```lisp
+(LCons ("Witness" (gslt:bad "nothing computes a premise" (judgment "typed" ...))) LNil)
+```
+
+The words `all` and `first` say which answers a question wants of a judgment.
+In the program `first` is `(first)` at the end of a `mode`. Such a question
+ends with the first answer in the order of the inferences. A search that needed
+another one is `undecided` and never `refused`. The constant `One` has the
+types `Base` and `Arrow(Base, Base)`, and the function in
+
+```lisp
+(query runs ("Let" ("Fun" ("Endo" ("Base")) (x. x)) (y. ("App" y ("One")))))
+```
+
+accepts the second. The answer is `("Endo" ("Base"))`. With the strategy
+`Hasty`, which wants one type of a constant, it is `(queried runs undecided)`.
+
+The meanings are claims about the two theories, and the compiler takes them as
+they are written. If a computation gives a type that the term does not have,
+the program answers with it. That each result has its meaning is to be proved
+from the inferences of both theories.
+`make test-tcalc-script-computed_premises` compares the answers for many
+programs with their types in `Typing`, in HE and PeTTa.
 
 #### Checking a schedule of receiving steps
 
@@ -2828,13 +3648,17 @@ image for the structural bag and another for a named collection.
 Transport uses the instance selected by source replay. The endpoints
 alone can coincide even when the premise uses a different collection.
 
-For each reading, a map can also select the witnesses for its final
-`inhabited` premises. The map keeps the authored calls in their original
-order. It compares the resulting declaration with the receiver, including
+The receiving declaration can use other names, one for one, and it can
+have fewer premises, another order of them, or one of them twice. For
+each of its premises the map selects a premise of the source and takes
+the proof of that premise from the checked source step. It compares the
+declaration with the selected premises with the receiver, including
 the sort at each position. For instance, source domains `V, V, H` with
 values `a, b, c` supply `a, c, b, a` for `V, H, V, V`. The two available
-values of `V` are used in order before the first is reused. A demand for
-a different domain needs its own justification.
+values of `V` are used in order before the first is reused. A premise
+that the source does not have needs its own justification. For example,
+a rule in which all members step to one common term is no image of the
+rule in which each member steps to a term of its own.
 
 Each premise carries its checked witness to the corresponding receiving
 port. Suppose a map sends `A → B` to `A → Mid → B`. A rule with the
@@ -4259,6 +5083,110 @@ reads no rule's sorts, so the program of such a module is that of its rules, and
 equations would read them through the typing below. A sort no constructor forms (a family the block
 does not declare, `List`, `Vector`, `Answer`) has atoms.
 
+### A language's own notation
+
+The `Terms` of a page say how its constructors are written, and a program can
+read and write the terms of the language that way. `guide.module` in
+`tests/langdef/notation/` has this theory, and a second one, `Unordered`,
+with `+` and `*` and no order between them:
+
+```text
+Theory Calculus() {
+  Types { Term; }
+  Terms {
+    One . |- "1" : Term;
+    Add . a:Term, b:Term |- a "+" b : Term;
+    Mul . a:Term, b:Term |- a "*" b : Term;
+    Call . f:Term, a:Term |- f "(" a ")" : Term;
+    Fun . ^x.b:[Term -> Term] |- "fun" x "=>" b : Term;
+    priorities left Call > left Mul > left Add > Fun;
+  }
+  Rewrites { Beta . b:Term -> Term, a:Term |- (fun x => ?b[x])(a) ~> ?b[a]; }
+}
+```
+
+The program `guide.metta` beside it, which `make test-language-notation` runs,
+reads, prints and matches texts of both:
+
+```lisp
+!(import! &self (library lang))
+!(lang:use calc "tests/langdef/notation/guide.module" "Calculus")
+
+; A text as a term, and a term as a text
+!(println! (a-term (lang:parse calc "1 + 1 * 1")))
+!(println! (a-text (lang:repr calc ("Mul" ("Add" ("One") ("One")) ("One")))))
+
+; Texts as patterns and templates: $a is a variable of the program, and $b[x] is the whole abstraction x. b.
+(= (twice calc#"$a"#) calc#"$a + $a"#)
+(= (called calc#"fun x => $b[x]"# $a) calc#"(fun x => $b[x])($a)"#)
+!(println! (a-sum (lang:repr calc (twice calc#"1 * 1"#))))
+!(println! (a-call (lang:repr calc (called calc#"fun y => y * y"# calc#"1 + 1"#))))
+
+; What cannot be read, or can be read in two ways, is refused.
+!(println! (no-term (lang:parse calc "1 + * 1")))
+!(lang:use loose "tests/langdef/notation/guide.module" "Unordered")
+!(println! (without-an-order (lang:parse loose "1 + 1 * 1")))
+!(println! (with-brackets (lang:parse loose "1 + (1 * 1)")))
+```
+
+It prints:
+
+```text
+(a-term ("Add" ("One") ("Mul" ("One") ("One"))))
+(a-text "(1 + 1) * 1")
+(a-sum "1 * 1 + 1 * 1")
+(a-call "(fun y => y * y)(1 + 1)")
+(no-term (LangTextRefusedV1 "line 1, column 5: \"*\" stands where a name, \"(\", \"fun\", \"?\", \"...\" or \"1\" can follow"))
+(without-an-order (LangTextRefusedV1 "the text has two readings, (1 + 1) * 1 and 1 + (1 * 1)"))
+(with-brackets ("Add" ("One") ("Mul" ("One") ("One"))))
+```
+
+**Reading.** An operator takes an operand only where a term of its sort can
+stand. If two operators could take the same operand, the `priorities` line
+decides: `>` goes from the tightest to the loosest, and `left` or `right`
+says from which side operators of one group are taken together. Without an
+order for the two, both ways count, and a text with two readings is refused.
+Several lines add up, a theory can order the constructors of the theories it
+joins, and lines that contradict each other are refused. An operator limits
+an operand only on a side where this one is open, so `1 + fun x => x` needs
+no brackets. The body of a binder goes on to the end of its row.
+
+**Lists.** `xs sep(",")` is a list of any length. At the end of an operator
+no word closes it: it goes on wherever its separator follows, until an outer
+operator takes its operator, and of several such lists the one that began
+last goes on. An operator that is itself written with the separator of a list
+around it stands in brackets there.
+
+**Names.** A name that is bound or declared is this variable, even where a
+constructor without arguments is written like it. Any other word of the
+notation stands for itself wherever the text can go on with it, and is a name
+elsewhere. `«fun»` is always a name, and a name that is no identifier, such as
+`«x-1»`, is written so. `"Add"(1, x)`, a constructor with its arguments, is a
+text in every notation. The printer uses it where the notation has no text of
+its own for a term, for instance if two constructors are written alike.
+
+**Texts in a program.** `calc#"..."#` is its term where it stands, in a fact,
+a pattern or a template. `$a` in it is a variable of the program, `#$a` if the
+notation writes a `$` itself, and stands for a term in which no variable
+bound around it occurs. `$b[x]` may use `x`; right behind the binder,
+`x => $b[x]`, it is the whole abstraction. `...$rest` are the other members of
+a collection. These texts are read in the `extended` profile; `lang:parse` and
+`lang:repr`, which take strings, work in every profile. `lang:show` writes the
+terms in any other data as texts.
+
+**Rules.** Equations, rewrites and inferences can be written in the notation,
+as `Beta` is, or with the names of the constructors,
+`"Call"("Fun"(^x.?b[x]), a) ~> ?b[a]`, each rule in one of the two ways. In the
+second one a name that nothing declares is a variable, unless a constructor
+without arguments has this name. In an `Inferences` block a line
+`typed ::= _ "in" _;` gives a judgment its notation.
+
+**Refusals.** A text that is no term is refused with its line and column and
+with what can stand there, a text with two readings with both of them.
+`lang:repr` reads back what it writes, so a printed text is a text of this
+term, up to the names of its bound variables. A term without a text, such as
+one with a free name that contains `»`, is refused too.
+
 ### The clauses
 
 The program follows the clause layout of `clausesOf`. The compiler reads binding declarations on
@@ -5037,6 +5965,54 @@ load the theory with no strategy selected. Imports bring theory definitions
 into scope. A strategy for `base.Lambda` lives in the document that writes
 that block. Each evaluation call reads the root presentation and its strategy
 catalogue from the same parsed document.
+
+A theory of judgments is asked questions, and a `Strategy` block can say how.
+
+```text
+  Strategy Answers for Adding {
+    Given { sum(a, _, c); less(a, b); }
+    computed: less;
+    sum: all;
+    *: first;
+  }
+```
+
+`Given` names, for each judgment, the arguments that a question supplies. An
+underscore stands for an argument that the answer supplies. The words after
+it belong to the program that asks: here `less` is only ever computed, `sum`
+wants every answer, and every other judgment wants one. The block changes
+which questions find an answer. It never changes what the theory derives.
+`tcalc:module-strategies` returns it as `(QuestionStrategy NAME THEORY GIVEN
+WORDS)`. It evaluates no term, so an evaluator does not select it, and a
+strategy for terms may have the same name.
+
+If the theory has inferences for numbers in binary digits, two more blocks
+behind `Given` say that the machine answers these judgments.
+
+```text
+  Strategy Answers for Numbers {
+    Given { sum(a, b, _); less(a, b); gives(t, a, b, _); }
+    Digits { (Zero); Even; Odd; (Off); (On); }
+    Arithmetic {
+      sum(a, b, _) by sum;
+      less(a, b) by less;
+      gives((Digitwise i j k), a, b, _) by digitwise;
+    }
+    *: first;
+  }
+```
+
+`Digits` names the constructors for zero, for twice a number and for twice a
+number and one. The constants for the digits 0 and 1 follow if an operation
+takes digits. A constructor without an argument stands in brackets. A line of
+`Arithmetic` names a judgment and the operation that answers it. The operation
+takes the variables of the given arguments in the order in which they are
+written, and it finds the arguments that are written `_`. The operations are
+those of [Numbers in binary digits](#numbers-in-binary-digits). The inferences
+of such a judgment stay in the program, since they say what the answers are.
+Inspection shows both blocks behind the words. In
+[numbers_on_a_page.module](../tests/tcalc/numbers_on_a_page.module) two
+strategies ask the same theory with and without the machine.
 
 For recursive data, mark each field that must itself contain a value. The
 following strategy returns a pair after visiting its right field and then

@@ -1257,6 +1257,8 @@ void  arena_set_block_recycling(Arena *a, bool enabled);
  * arena that has an older generation cannot serve as one: the link is then
  * left unset. */
 void  arena_set_older_generation(Arena *young, const Arena *older);
+/* The arena `young` has as its older generation, or NULL. */
+const Arena *arena_older_generation(const Arena *young);
 /* Share one atom per symbol and per small integer within each reset epoch of
  * this arena.  Atoms are immutable, so sharing is invisible to observers;
  * a reset or free forgets every shared atom with the storage it lived in. */
@@ -1780,6 +1782,12 @@ size_t atom_string_storage_references_test(const Atom *atom);
 Atom *atom_string(Arena *a, const char *val);
 static inline size_t atom_string_len(const Atom *atom) {
     return atom->ground.slen;
+}
+/* A string as a text to find positions in. */
+static inline CettaText atom_string_text(const Atom *atom) {
+    return (CettaText){atom->ground.sval, atom->ground.slen,
+                       atom->structural_facts & ATOM_STRUCTURAL_STRING_STORAGE
+                           ? cetta_text_places(atom->ground.sval, atom->ground.slen) : NULL};
 }
 /* Two strings are equal when they have the same bytes; strings order
  * bytewise, a proper prefix first, which is strcmp's order when neither holds
@@ -2355,10 +2363,86 @@ bool atom_graph_any_pruned(const Atom *root, AtomTreePredicate predicate,
 bool atom_graph_any_checked(const Atom *root, AtomTreePredicate predicate,
                             AtomTreePredicate barrier, void *context,
                             size_t allowance, bool *complete);
+/* atom_graph_any_pruned for a question asked of many terms, most of them
+ * small.  The first nodes are asked without recording which were met, so a
+ * small term needs no visited storage; a larger one is asked again as a
+ * graph.  The predicate may therefore meet a node more than once. */
+bool atom_shared_any(const Atom *root, AtomTreePredicate predicate,
+                     AtomTreePredicate barrier, void *context);
+/* The barrier of a question about variables: a term that holds none. */
+bool atom_is_closed(const Atom *atom, void *context);
+
+/* A walk over two graphs at once meets a shared pair once per path to it,
+ * exponentially often in the depth of the sharing.  Where the walk ends at
+ * its first failure and what it has established stays established, a pair it
+ * has finished needs no second visit.  Such a walk starts from {0}, asks of
+ * each expression pair whether it knows it, and says when it begins and
+ * finishes one.  It keeps a finished pair only if a second visit would cost
+ * more than ATOM_PAIR_WORTH elements, a kept pair inside counting as one.  So
+ * no later visit costs more than that, the walk is linear in the distinct
+ * pairs, and over terms that share little it keeps next to nothing.  A term
+ * is an address or a stored term's id, with the context its variables are
+ * read in, if any.  A walk that gets no storage goes on without.
+ * A walk over one graph meets each term alone, and may keep with it what it
+ * found there: the address of its image, a count. */
+typedef struct {
+    uint64_t left, left_context, right, right_context;
+} AtomPair;
+typedef struct {
+    AtomPair pair;
+    uintptr_t result;
+} AtomPairKept;
+typedef struct {
+    AtomPairKept *kept;
+    size_t capacity, used;
+    uint64_t cost;
+} AtomPairMemory;
+enum { ATOM_PAIR_WORTH = 64u };
+const AtomPairKept *atom_pair_memory_find(const AtomPairMemory *memory,
+                                          AtomPair pair);
+bool atom_pair_memory_keep(AtomPairMemory *memory, AtomPairKept finished);
+static inline AtomPair atom_pair(const Atom *left, const Atom *right) {
+    return (AtomPair){(uint64_t)(uintptr_t)left, 0u,
+                      (uint64_t)(uintptr_t)right, 0u};
+}
+/* What is kept of the pair, or NULL. */
+static inline const AtomPairKept *atom_pair_memory_recall(
+    const AtomPairMemory *memory, AtomPair pair) {
+    return memory->used != 0u ? atom_pair_memory_find(memory, pair) : NULL;
+}
+static inline bool atom_pair_memory_knows(const AtomPairMemory *memory,
+                                          AtomPair pair) {
+    return atom_pair_memory_recall(memory, pair) != NULL;
+}
+/* The pair's elements are visited next; its finish takes what this gives. */
+static inline uint64_t atom_pair_memory_begin(AtomPairMemory *memory,
+                                              CettaExprLen elements) {
+    uint64_t begun = memory->cost;
+    memory->cost += elements;
+    return begun;
+}
+static inline void atom_pair_memory_finish_with(AtomPairMemory *memory,
+                                                AtomPair pair, uint64_t begun,
+                                                uintptr_t result) {
+    if (memory->cost - begun > ATOM_PAIR_WORTH &&
+        atom_pair_memory_keep(memory, (AtomPairKept){pair, result}))
+        memory->cost = begun;
+}
+static inline void atom_pair_memory_finish(AtomPairMemory *memory,
+                                           AtomPair pair, uint64_t begun) {
+    atom_pair_memory_finish_with(memory, pair, begun, 0u);
+}
+static inline void atom_pair_memory_end(AtomPairMemory *memory) {
+    if (memory->kept)
+        free(memory->kept);
+}
 
 /* ── Comparison ─────────────────────────────────────────────────────────── */
 
 bool atom_eq(Atom *a, Atom *b);
+/* Whether the atom is equal only to itself in every dialect: a symbol, an
+ * integer, a truth value, a string, or an expression of them. */
+bool atom_equals_only_itself(const Atom *atom);
 /* Floating leaves of both stored and materialized terms use the dialect equality. */
 bool atom_float_eq(double x, double y);
 
@@ -2486,6 +2570,11 @@ const char *space_module_display_name(const void *space)
    token reaches prints by space_print_ordinal.  Weak: the evaluator
    supplies it. */
 const char *space_token_display_name(const void *space)
+    __attribute__((weak));
+/* Whether the reader in force makes ATOM, (NAME# "BODY" $x ...), from the text
+   NAME#"BODY"#, so that it is shown as this text.  SOURCE_NAMES: variables
+   print by their names.  Weak: the reader supplies it. */
+bool atom_is_named_region(const Atom *atom, bool source_names)
     __attribute__((weak));
 /* The number a space no other name reaches prints by, <space N>: given when
    it is first printed, from one counter of the run (space.c), so the text of

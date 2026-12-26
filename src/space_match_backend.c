@@ -2539,15 +2539,18 @@ static void native_query_atoms(Space *s, Arena *a, Atom *query,
     }
     /* The substitution tree indexes every atom. Until it exists, a query's
      * candidates come from the space's candidate service (cold scans, then
-     * the maintained match trie) and are named as atoms for the consumer to
-     * match; the tree is built only once the trie's candidates have cost as
-     * many matches as it would atoms: its build is paid by the queries that
-     * would use it. A cold scan is a one-shot read and charges nothing. */
+     * the maintained head index or match trie) and are named as atoms for
+     * the consumer to match; the tree is built only once those candidates
+     * have cost as many matches as it would atoms: its build is paid by the
+     * queries that would use it. A cold scan is a one-shot read and charges
+     * nothing. */
     if (!st->stree && st->stree_rent < s->native.len) {
         CettaIndex *positions = NULL;
         CettaIndex count = native_candidates(s, query, &positions);
-        if (st->match_trie)
-            st->stree_rent += count + 1u;
+        if (st->match_trie || (st->head_index && space_head_index_admits(query))) {
+            CettaCount left = s->native.len - st->stree_rent;
+            st->stree_rent = count >= left ? s->native.len : st->stree_rent + count + 1u;
+        }
         /* The trie lends its nodes' atoms one node after another: a match
          * reads them in slot order, as the tree that follows answers them. */
         count = sort_unique_cetta_index(positions, count);
@@ -12514,39 +12517,13 @@ static void overlay_subst_query(Space *s, Arena *a, Atom *query,
     }
 }
 
+static bool atom_is_he_promotable_number(const Atom *atom, void *context) {
+    (void)context;
+    return atom->kind == ATOM_GROUNDED && atom_is_number(atom);
+}
+
 static bool atom_contains_he_promotable_number(const Atom *atom) {
-    enum { INLINE_PENDING = 32u };
-    const Atom *inline_pending[INLINE_PENDING];
-    const Atom **pending = inline_pending;
-    size_t len = 0u, cap = INLINE_PENDING;
-    bool found = false;
-    if (atom)
-        pending[len++] = atom;
-    while (len && !found) {
-        const Atom *cur = pending[--len];
-        if (cur->kind == ATOM_GROUNDED) {
-            found = atom_is_number(cur);
-            continue;
-        }
-        if (cur->kind != ATOM_EXPR)
-            continue;
-        for (CettaExprIndex i = 0; i < cur->expr.len; i++) {
-            if (len == cap) {
-                if (cap > SIZE_MAX / 2u / sizeof(*pending))
-                    cetta_oom(SIZE_MAX);
-                cap *= 2u;
-                const Atom **grown = cetta_malloc(cap * sizeof(*pending));
-                memcpy(grown, pending, len * sizeof(*pending));
-                if (pending != inline_pending)
-                    free(pending);
-                pending = grown;
-            }
-            pending[len++] = cur->expr.elems[i];
-        }
-    }
-    if (pending != inline_pending)
-        free(pending);
-    return found;
+    return atom_shared_any(atom, atom_is_he_promotable_number, NULL, NULL);
 }
 
 /* The syntactic exact index identifies one AtomId.  HE numbers compare by
@@ -12676,11 +12653,12 @@ static inline __attribute__((always_inline)) void space_subst_query_member(
     }
     bool use_exact_shortcut =
         !s || s->match_backend.kind != SPACE_ENGINE_PATHMAP;
-    if (use_exact_shortcut &&
+    /* Only a closed query the exact index files can be answered by its
+     * literal occurrences alone. A call's query leaves its result open, and
+     * each imported module answers it, so its operands are not walked here. */
+    if (use_exact_shortcut && query && !atom_has_vars(query) &&
         !he_number_query_needs_promoted_candidates(query)) {
         CettaIndex *exact = NULL;
-        /* Only a ground query the exact index files can be answered by
-         * its literal occurrences alone. */
         CettaIndex nexact = space_exact_match_indices_filed64(s, query, &exact);
         bool exact_frontier = false;
         if (nexact > 0) {
@@ -14971,18 +14949,20 @@ bool space_native_flat_chain_aggregate(
     Space *space, Atom *const *patterns, size_t pattern_count,
     bool with_column, size_t column_pattern, size_t column,
     __int128 *count_out, __int128 *sum_out) {
-    space_settle_marks(space);
     /* A reader of atoms: the patterns' relations give their facts back first. */
-    space_dense_settle_for_patterns(space, patterns, (CettaExprLen)pattern_count);
+    uint32_t members = 1u + space_dependency_count(space);
+    for (uint32_t m = 0u; m < members; m++) {
+        Space *member = m ? space_dependency_at(space, m - 1u) : space;
+        space_settle_marks(member);
+        space_dense_settle_for_patterns(member, patterns, (CettaExprLen)pattern_count);
+    }
     CETTA_SCOPED_SPACE_MATCHES_EACH(shared_read, space, patterns, pattern_count);
     /* ChainAggregation extends the grouped-message law to arbitrary finite
      * paths. Machine overflow still declines to ordinary enumeration. */
     if (!space || !patterns || !count_out || !sum_out ||
         pattern_count == 0u ||
         (with_column && column_pattern >= pattern_count) ||
-        space->overlay_base || space->dep_count != 0u ||
-        (space->match_backend.kind != SPACE_ENGINE_NATIVE &&
-         space->match_backend.kind != SPACE_ENGINE_NATIVE_CANDIDATE_EXACT))
+        !space_match_scan_admits(space))
         return false;
     for (size_t index = 0u; index < pattern_count; index++) {
         if (!cetta_flat_join_pattern_ok(patterns[index]) ||
@@ -15010,11 +14990,19 @@ bool space_native_flat_chain_aggregate(
     __int128 total_sum = 0;
     bool ok = true;
     CettaFlatJoinBind binds[CETTA_FLAT_JOIN_MAX_BINDS];
-    CettaCount atom_count = space->native.len;
     for (size_t level = 0u; ok && level < pattern_count; level++) {
         bool last = level + 1u == pattern_count;
-        for (CettaIndex atom_index = 0u; ok && atom_index < atom_count; atom_index++) {
-            Atom *fact = space_get_at64(space, atom_index);
+        /* The space's own atoms, then those each linked space adds. */
+        const Space *member = space;
+        uint32_t next = 0u;
+        for (CettaIndex atom_index = 0u; ok; atom_index++) {
+            while (member && atom_index >= member->native.len) {
+                member = next < members - 1u ? space_dependency_at(space, next++) : NULL;
+                atom_index = member ? space_imported_length(member) : 0u;
+            }
+            if (!member)
+                break;
+            Atom *fact = space_get_at64(member, atom_index);
             size_t bind_len = 0u;
             int matched = cetta_flat_atom_match(fact, patterns[level], binds,
                                                &bind_len);

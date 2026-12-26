@@ -1160,9 +1160,7 @@ bool space_theory_import_protects_head(
         return false;
     if (importer == module)
         return (space_theory_head_sealed_mask(module, head) & roles) == roles;
-    CETTA_SCOPED_SPACES2(protect_guard,
-                         importer, space_observation_mode(importer),
-                         module, space_observation_mode(module));
+    CETTA_SCOPED_SPACES2_OBSERVE(protect_guard, importer, module);
     if (importer->overlay_base != NULL)
         return false;
     bool imports_module = false;
@@ -1270,9 +1268,7 @@ bool space_theory_import_protects_head_set(
         return false;
     if (importer == module)
         return true;
-    CETTA_SCOPED_SPACES2(protect_guard,
-                         importer, space_observation_mode(importer),
-                         module, space_observation_mode(module));
+    CETTA_SCOPED_SPACES2_OBSERVE(protect_guard, importer, module);
     if (importer->overlay_base != NULL)
         return false;
     bool imports_module = false;

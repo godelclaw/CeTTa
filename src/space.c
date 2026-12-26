@@ -158,6 +158,8 @@ static _Atomic uint64_t g_space_next_read_stamp = 1u;
 _Atomic uint64_t cetta_space_global_mutation_epoch = 0u;
 /* Starts at one: a decision stamped zero was made under no program. */
 _Atomic uint64_t cetta_space_global_program_epoch = 1u;
+/* Starts at one: no program says anything at zero. */
+_Atomic uint64_t cetta_space_global_theory_epoch = 1u;
 /* Starts at zero: bumped only when an `=e` alias (or opaque external write) is
  * published, so spaces without `=e` collapse every alias check to one branch. */
 _Atomic uint64_t cetta_space_global_equational_epoch = 0u;
@@ -172,6 +174,26 @@ static void space_advance_global_program_epoch(void) {
         fputs("CeTTa: exhausted global program epoch\n", stderr);
         abort();
     }
+}
+
+static void space_advance_global_theory_epoch(void) {
+    uint64_t prior = atomic_fetch_add_explicit(
+        &cetta_space_global_theory_epoch, 1u, memory_order_release);
+    if (prior == UINT64_MAX) {
+        fputs("CeTTa: exhausted global theory epoch\n", stderr);
+        abort();
+    }
+}
+
+static _Thread_local uint32_t g_space_theory_kept = 0u;
+
+void space_theory_keep_begin(void) {
+    g_space_theory_kept++;
+}
+
+void space_theory_keep_end(void) {
+    assert(g_space_theory_kept != 0u);
+    g_space_theory_kept--;
 }
 
 /* Whether a space's identity is part of some program's observations: it has
@@ -286,9 +308,19 @@ uint64_t space_prefix_epoch_clock(void) {
                                 memory_order_relaxed);
 }
 
+uint64_t space_instance_id_clock(void) {
+    return atomic_load_explicit(&g_space_next_instance_id,
+                                memory_order_relaxed);
+}
+
 static void space_advance_global_mutation_epoch(void);
 
 void space_global_mutation_epoch_advance(void) {
+    space_advance_global_theory_epoch();
+    space_global_membership_epoch_advance();
+}
+
+void space_global_membership_epoch_advance(void) {
     space_advance_global_mutation_epoch();
     space_advance_global_program_epoch();
 }
@@ -3006,13 +3038,10 @@ static SpaceJournalAtom *space_journal_atom(struct SpaceJournal *j,
     return atom;
 }
 
-/* The atom's adds less removals up to and including the write numbered
- * SERIAL. */
-static int64_t space_journal_total_at(const SpaceJournalAtom *atom,
-                                      uint64_t serial) {
-    if (atom->first.serial > serial)
-        return 0;
-    /* The last of its later steps numbered SERIAL or before. */
+/* How many of the atom's steps are numbered SERIAL or before. */
+static uint32_t space_journal_steps_until(const SpaceJournalAtom *atom, uint64_t serial) {
+    if (!atom->first.serial || atom->first.serial > serial)
+        return 0u;
     uint32_t lo = 0u, hi = atom->more_len;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -3021,7 +3050,15 @@ static int64_t space_journal_total_at(const SpaceJournalAtom *atom,
         else
             hi = mid;
     }
-    return lo == 0u ? atom->first.total : atom->more[lo - 1u].total;
+    return lo + 1u;
+}
+
+/* The atom's adds less removals up to and including the write numbered
+ * SERIAL. */
+static int64_t space_journal_total_at(const SpaceJournalAtom *atom,
+                                      uint64_t serial) {
+    uint32_t steps = space_journal_steps_until(atom, serial);
+    return steps == 0u ? 0 : steps == 1u ? atom->first.total : atom->more[steps - 2u].total;
 }
 
 static int64_t space_journal_total(const SpaceJournalAtom *atom) {
@@ -3147,6 +3184,15 @@ static bool space_journal_idle_end(Space *s) {
     return true;
 }
 
+/* The number of one more write. */
+static uint64_t space_journal_next(struct SpaceJournal *j) {
+    uint64_t serial = ++j->serial;
+    /* Past its own serials the journal can name no point of its own. */
+    if ((serial >> 32) != j->generation)
+        j->lost = UINT64_MAX;
+    return serial;
+}
+
 /* Journal a write the journal cannot itemize: no reader begun before it can
  * read the space as it stood then. */
 static void space_journal_lose_local(Space *s) {
@@ -3178,10 +3224,7 @@ static __attribute__((noinline, cold)) void space_journal_note_slow(
         return;
     }
     cetta_runtime_stats_inc(CETTA_RUNTIME_COUNTER_SPACE_ENTRY_JOURNAL_WRITE);
-    uint64_t serial = ++j->serial;
-    /* Past its own serials the journal can name no point of its own. */
-    if ((serial >> 32) != j->generation)
-        j->lost = UINT64_MAX;
+    uint64_t serial = space_journal_next(j);
     if (atom->first.serial == 0u) {
         atom->first = (SpaceJournalStep){.serial = serial, .total = delta};
     } else {
@@ -3331,13 +3374,156 @@ static void space_journal_link(Space *importer, const Space *source,
         space_journal_import(importer, source, space_get_atom_id_at64(source, i), delta);
 }
 
+/* The atoms of a space whose contents are being replaced, held until the
+ * journals of its readers have what the replacement changed. */
+typedef struct {
+    TermUniverse *universe;
+    AtomId *ids;
+    CettaCount len;
+    CettaIndex own;     /* where those begin that its importers read */
+    bool known;         /* IDS are all of them */
+} SpaceReplacedAtoms;
+
+/* An atom that a space holds GAINED times more than before. */
+typedef struct {
+    AtomId id;
+    int64_t gained;
+} SpaceAtomChange;
+
+static SpaceReplacedAtoms space_replaced_atoms_take(const Space *s, const Space *next) {
+    SpaceReplacedAtoms old = {.universe = s->native.universe,
+                              .own = space_imported_length(s)};
+    bool journalled = s->journal != NULL;
+    for (uint32_t i = 0u; i < s->importer_count && !journalled; ++i)
+        journalled = s->importers[i]->journal != NULL;
+    CettaCount len = space_length64(s);
+    if (!journalled || !old.universe || old.universe != next->native.universe ||
+        len >= SIZE_MAX / sizeof(*old.ids))
+        return old;
+    old.ids = malloc(((size_t)len + 1u) * sizeof(*old.ids));
+    old.known = old.ids != NULL;
+    for (CettaIndex i = 0u; old.known && i < len; ++i) {
+        AtomId id = space_get_atom_id_at64(s, i);
+        old.known = id != CETTA_ATOM_ID_NONE;
+        if (!old.known)
+            break;
+        term_universe_hold(old.universe, id);
+        old.ids[old.len++] = id;
+    }
+    return old;
+}
+
+/* What S from AT on holds more or less often than the LEN atoms OLD; the
+ * caller frees *CHANGES.  An atom it holds as often as before has not
+ * changed, wherever it stands now.  False when that cannot be told. */
+static bool space_atoms_compare(const AtomId *old, CettaCount len, const Space *s,
+                                CettaIndex at, SpaceAtomChange **changes,
+                                size_t *count) {
+    CettaIndex end = space_length64(s);
+    while (len && at < end && *old == space_get_atom_id_at64(s, at)) {
+        old++;
+        len--;
+        at++;
+    }
+    while (len && at < end && old[len - 1u] == space_get_atom_id_at64(s, end - 1u)) {
+        len--;
+        end--;
+    }
+    CettaCount n = len + (end > at ? end - at : 0u);
+    if (!n)
+        return true;
+    if (n > UINT32_MAX / 4u)
+        return false;
+    uint32_t slot_count = 8u;
+    while (slot_count < 2u * n)
+        slot_count *= 2u;
+    SpaceAtomChange *met = malloc((size_t)n * sizeof(*met));
+    uint32_t *slots = calloc(slot_count, sizeof(*slots));
+    bool known = met && slots;
+    uint32_t met_len = 0u;
+    for (CettaCount i = 0u; known && i < n; ++i) {
+        AtomId id = i < len ? old[i] : space_get_atom_id_at64(s, at + (i - len));
+        known = id != CETTA_ATOM_ID_NONE;
+        uint32_t slot = space_journal_hash(id) & (slot_count - 1u);
+        while (slots[slot] && met[slots[slot] - 1u].id != id)
+            slot = (slot + 1u) & (slot_count - 1u);
+        if (!slots[slot]) {
+            met[met_len] = (SpaceAtomChange){.id = id};
+            slots[slot] = ++met_len;
+        }
+        met[slots[slot] - 1u].gained += i < len ? -1 : 1;
+    }
+    free(slots);
+    if (!known) {
+        free(met);
+        return false;
+    }
+    *changes = met;
+    *count = met_len;
+    return true;
+}
+
+static void space_journal_note_changes(Space *s, const SpaceAtomChange *changes,
+                                       size_t count, bool known) {
+    const uint64_t before = s->journal->serial;
+    if (!known)
+        space_journal_tell(s, CETTA_ATOM_ID_NONE, 0);
+    for (size_t i = 0u; known && i < count; ++i)
+        if (changes[i].gained < 0 && s->journal)
+            space_journal_tell(s, changes[i].id, changes[i].gained);
+    for (size_t i = 0u; known && i < count; ++i)
+        if (changes[i].gained > 0 && s->journal)
+            space_journal_tell(s, changes[i].id, changes[i].gained);
+    /* A reader in the midst of the atoms has lost its place among them. */
+    if (s->journal && s->journal->serial == before)
+        (void)space_journal_next(s->journal);
+}
+
+/* S now holds other atoms than OLD.  Its readers and those of its importers
+ * read on: only an atom it holds more or less often has come or gone. */
+static void space_replaced_atoms_note(Space *s, SpaceReplacedAtoms *old) {
+    SpaceAtomChange *changes = NULL;
+    size_t count = 0u;
+    if (s->journal) {
+        bool known = old->known &&
+            space_atoms_compare(old->ids, old->len, s, 0u, &changes, &count);
+        space_journal_note_changes(s, changes, count, known);
+        free(changes);
+    }
+    bool compared = false, known = false;
+    changes = NULL;
+    count = 0u;
+    for (uint32_t i = 0u; i < s->importer_count; ++i) {
+        Space *importer = s->importers[i];
+        if (!importer->journal || (importer->module_own_view && importer->overlay_base != s))
+            continue;
+        if (!compared) {
+            CettaIndex own = old->own < old->len ? old->own : old->len;
+            known = old->known &&
+                space_atoms_compare(old->ids + own, old->len - own, s,
+                                    space_imported_length(s), &changes, &count);
+            compared = true;
+        }
+        SPACE_MAINTAIN(change, importer);
+        struct SpaceJournal *j = importer->journal;
+        if (j && !j->readers)
+            j->lost = space_journal_next(j);
+        else if (j)
+            space_journal_note_changes(importer, changes, count,
+                                       known && j->universe == s->native.universe);
+    }
+    free(changes);
+    for (CettaCount i = 0u; i < old->len; ++i)
+        term_universe_release(old->universe, old->ids[i]);
+    free(old->ids);
+}
+
 /* Whether anybody follows the atoms that come to S and leave it. */
 static inline bool space_journal_followed(const Space *s) {
     return __builtin_expect(s->journal != NULL || s->importer_count != 0u ||
                             s->copies != NULL, 0) || space_change_is_told(s) ||
         space_look_watched(s);
 }
-
 /* A removal reports the occurrence before letting go of its atom. */
 static inline void space_journal_note(Space *s, AtomId id, int64_t delta) {
     if (space_journal_quiet(s))
@@ -3631,6 +3817,13 @@ bool space_entry_lost(const SpaceEntry *entry) {
         j->dependency_epoch != space_entry_dependency_stamp(s);
 }
 
+uint64_t space_entry_serial(Space *s) {
+    if (!s)
+        return 0u;
+    CETTA_SCOPED_SPACE_ASKED(transition, s);
+    return s->journal ? s->journal->serial : 0u;
+}
+
 bool space_copy_follows(const Space *s) {
     return s && s->native.universe &&
         (s->kind == SPACE_KIND_ATOM || s->kind == SPACE_KIND_SET) &&
@@ -3661,123 +3854,152 @@ static uint64_t space_journal_last_serial(const SpaceJournalAtom *a) {
     return a->more_len ? a->more[a->more_len - 1u].serial : a->first.serial;
 }
 
-bool space_own_steps_hold(const SpaceOwnSteps *own, uint64_t first, uint64_t last) {
-    size_t lo = 0u, hi = own ? own->len : 0u, len = hi;
-    /* Of the runs the first that ends with LAST or after it. */
+/* Whether SERIAL is one of the steps OWN, the latest first. */
+static bool space_entry_own_step(const SpaceEntrySteps *own, size_t len, uint64_t serial) {
+    size_t lo = 0u, hi = len;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2u;
-        if (own->runs[mid][1] < last)
+        if (serial <= own[mid].after)
             lo = mid + 1u;
-        else
+        else if (serial > own[mid].last)
             hi = mid;
+        else
+            return true;
     }
-    return lo < len && own->runs[lo][0] <= first;
+    return false;
 }
 
-/* The steps of A from SINCE to BEFORE, not counting these two, of which the reader made
- * OWN, one after another, as a net count hides replacements.  *MINE of the copies were
- * its own at SINCE, and who takes one takes those first.  The first step after ENTRY with
- * which others have brought a copy, or taken more than the *RANK before the one that was
- * read, and 0 for none, when *MINE and *RANK are what is left of both. */
-static uint64_t space_journal_others_step(const SpaceJournalAtom *a, const SpaceOwnSteps *own,
-                                          uint64_t since, uint64_t before, int64_t *mine,
-                                          uint64_t entry, size_t *rank) {
-    int64_t total = 0;
-    for (uint32_t k = 0u; k <= a->more_len; ++k) {
-        const SpaceJournalStep *step = k ? &a->more[k - 1u] : &a->first;
-        int64_t delta = step->total - total;
-        total = step->total;
-        if (step->serial <= since) continue;
-        if (step->serial >= before) break;
-        bool counts = !space_own_steps_hold(own, step->serial, step->serial);
-        if (delta > 0 && !counts) *mine += delta;
-        uint64_t taken = delta < 0 ? (uint64_t)-delta : 0u;
-        uint64_t its = taken < (uint64_t)*mine ? taken : (uint64_t)*mine;
-        *mine -= (int64_t)its;
-        taken -= its;
-        if (!counts || step->serial <= entry) continue;
-        if (delta > 0 || taken > *rank) return step->serial;
-        *rank -= (size_t)taken;
-    }
-    return 0u;
+/* The journal of ENTRY's space when it itemizes every write since. */
+static const struct SpaceJournal *space_entry_itemized(const SpaceEntry *entry) {
+    const struct SpaceJournal *j = entry->space->journal;
+    return space_journal_keeps(j, entry->serial) && j->watch_all &&
+            j->dependency_epoch == space_entry_dependency_stamp(entry->space)
+        ? j : NULL;
 }
 
-int64_t space_own_copies(const Space *s, AtomId id, const SpaceOwnSteps *own,
-                         uint64_t since, int64_t then, uint64_t before) {
-    CETTA_SCOPED_SPACE_ASKED(moment, s);
-    const struct SpaceJournal *j = s->journal;
-    if (!space_journal_keeps(j, since))
-        return 0;
-    const SpaceJournalAtom *a = space_journal_find(j, id);
-    size_t rank = 0u;
-    if (a)
-        (void)space_journal_others_step(a, own, since, before, &then, UINT64_MAX, &rank);
-    return then;
+/* The serial of A's step K, and what it added. */
+static uint64_t space_journal_atom_step(const SpaceJournalAtom *a, uint32_t k, int64_t *delta) {
+    SpaceJournalStep step = k ? a->more[k - 1u] : a->first;
+    *delta = step.total - (k == 0u ? 0 : k == 1u ? a->first.total : a->more[k - 2u].total);
+    return step.serial;
 }
 
-bool space_entry_pattern_current(const SpaceEntry *entry, Atom *row, size_t *rank,
-                                 const SpaceOwnSteps *own, const SpaceEntryReader *reader,
+bool space_entry_pattern_current(const SpaceEntry *entry, Atom *pattern,
+                                 const SpaceEntrySteps *own, size_t own_len,
+                                 bool (*disjoint)(void *context, Atom *pattern, Atom *changed),
                                  void *context) {
     if (!entry || !entry->space)
         return false;
-    Space *space = entry->space;
-    CETTA_SCOPED_SPACE_MATCHES(observe, space, row);
-    const struct SpaceJournal *j = space->journal;
-    /* Where the last that the journal could not note is the reader's own, it knows of
-     * the others what it had known before that. */
-    const bool known = space_journal_keeps(j, entry->serial) ||
-        (j && own && own->generation == j->generation && own->lost[1] == j->lost &&
-         (entry->serial >> 32) == j->generation && entry->serial >= own->lost[0]);
-    if (!known || !j->watch_all || j->serial == entry->serial ||
-        j->dependency_epoch != space_entry_dependency_stamp(space))
+    /* What a private list cell meets is not known: any atom. */
+    if (pattern && atom_is_carrier(pattern))
+        pattern = NULL;
+    if (pattern) space_look_ask_matches(entry->space, pattern);
+    CETTA_LOOK_COVER_WHERE(asked, pattern != NULL);
+    CETTA_SCOPED_SPACE_OBSERVE(observe, entry->space);
+    const struct SpaceJournal *j = space_entry_itemized(entry);
+    if (!j)
         return false;
-    if (own && space_own_steps_hold(own, entry->serial + 1u, j->serial))
-        return true;
-    const bool named = row && space_journal_names_row(j, entry->serial, row);
-    const uint32_t hash = named ? atom_hash(row) : 0u;
-    const SymbolId head = named ? SYMBOL_ID_NONE : space_entry_pattern_head(row);
+    const bool named = pattern && space_journal_names_row(j, entry->serial, pattern);
+    const uint32_t hash = named ? atom_hash(pattern) : 0u;
+    const SymbolId head = pattern && !named ? space_entry_pattern_head(pattern) : SYMBOL_ID_NONE;
     uint32_t looked = 0u;
     for (uint32_t at = j->last; at;) {
         const SpaceJournalAtom *a = &j->atoms[at - 1u];
         at = a->before;
-        /* A few changes are looked through sooner than ROW is found by itself. */
+        /* A few changes are looked through sooner than PATTERN is found by itself. */
         if (named && looked++ == 16u) {
-            AtomId id = term_universe_lookup_atom_id(j->universe, row);
+            AtomId id = term_universe_lookup_atom_id(j->universe, pattern);
             a = id == CETTA_ATOM_ID_NONE ? NULL : space_journal_find(j, id);
             if (!a) break;
             at = 0u;
         }
-        /* All that is left was there before, or is the reader's own. */
-        const uint64_t last = space_journal_last_serial(a);
-        if (last <= entry->serial ||
-            (own && space_own_steps_hold(own, entry->serial + 1u, last))) break;
+        /* All that is left was there before. */
+        if (space_journal_last_serial(a) <= entry->serial)
+            break;
         /* Most are told apart by their records. */
-        if (named && tu_hash32(j->universe, a->id) != hash) continue;
+        if (named && tu_hash32(j->universe, a->id) != hash)
+            continue;
         if (head != SYMBOL_ID_NONE) {
             const SymbolId its = tu_head_sym(j->universe, a->id);
-            if (its != SYMBOL_ID_NONE && its != head) continue;
+            if (its != SYMBOL_ID_NONE && its != head)
+                continue;
         }
-        /* The journal holds it. */
-        Atom *changed = term_universe_peek_atom(j->universe, a->id);
-        if (!changed) return false;
-        const bool same = row && atom_eq(changed, row);
-        if (row && ((named && !same) || reader->misses(context, row, changed))) continue;
-        /* Only what takes the copies before it can leave the one that was read. */
-        size_t none = 0u, *left = same && space->kind == SPACE_KIND_ATOM &&
-            !space_imported_length(space) ? rank : &none;
-        uint64_t since = entry->serial;
-        int64_t mine = reader->copies(context, a->id, &since);
-        if (!space_journal_keeps(j, since)) {
-            since = entry->serial;
-            mine = 0;
+        if (pattern) {
+            /* The journal holds it. */
+            Atom *changed = term_universe_peek_atom(j->universe, a->id);
+            if (!changed)
+                return false;
+            if (named ? !atom_eq(changed, pattern) : disjoint(context, pattern, changed))
+                continue;
         }
-        const uint64_t step = space_journal_others_step(a, own, since, UINT64_MAX, &mine,
-                                                        entry->serial, left);
-        if (step && !reader->passes(context, row, changed, step))
-            return false;
+        /* Of equal copies others take first what the reader has brought. */
+        size_t brought = 0u;
+        for (uint32_t k = space_journal_steps_until(a, entry->serial); k <= a->more_len; ++k) {
+            int64_t delta;
+            uint64_t serial = space_journal_atom_step(a, k, &delta);
+            const size_t gone = delta < 0 ? (size_t)-delta : 0u;
+            if (!space_entry_own_step(own, own_len, serial)) {
+                if (gone == 0u || gone > brought)
+                    return false;
+                brought -= gone;
+            } else if (gone) {
+                brought -= gone < brought ? gone : brought;
+            } else {
+                brought += (size_t)delta;
+            }
+        }
         if (named) break;
     }
     return true;
+}
+
+bool space_entry_copies_current(const SpaceEntry *entry, AtomId id, size_t *before,
+                                size_t *needed, const SpaceEntrySteps *own, size_t own_len) {
+    if (!entry || !entry->space)
+        return false;
+    CETTA_SCOPED_SPACE_ASKED(observe, entry->space);
+    const struct SpaceJournal *j = space_entry_itemized(entry);
+    if (!j)
+        return false;
+    const SpaceJournalAtom *a = space_journal_find(j, id);
+    if (!a || !a->first.serial)
+        return true;
+    for (uint32_t k = space_journal_steps_until(a, entry->serial);
+         *needed && k <= a->more_len; ++k) {
+        int64_t delta;
+        uint64_t serial = space_journal_atom_step(a, k, &delta);
+        if (delta >= 0)
+            continue;
+        size_t gone = (size_t)-delta;
+        if (!space_entry_own_step(own, own_len, serial)) {
+            if (gone > *before)
+                return false;
+            *before -= gone;
+        } else {
+            *needed -= gone < *needed ? gone : *needed;
+        }
+    }
+    return true;
+}
+
+bool space_entry_copy_added(const SpaceEntry *entry, AtomId id,
+                            const SpaceEntrySteps *own, size_t own_len, int64_t *since) {
+    *since = 0;
+    if (!entry || !entry->space)
+        return false;
+    CETTA_SCOPED_SPACE_ASKED(observe, entry->space);
+    const struct SpaceJournal *j = space_entry_itemized(entry);
+    const SpaceJournalAtom *a = j ? space_journal_find(j, id) : NULL;
+    if (!a || !a->first.serial)
+        return false;
+    *since = space_journal_total(a) - space_journal_total_at(a, entry->serial);
+    for (uint32_t k = a->more_len + 1u; k-- > 0u;) {
+        int64_t delta;
+        uint64_t serial = space_journal_atom_step(a, k, &delta);
+        if (serial <= entry->serial)
+            return delta > 0 && space_entry_own_step(own, own_len, serial);
+    }
+    return false;
 }
 
 int64_t space_entry_added(const SpaceEntry *entry, AtomId id) {
@@ -4307,6 +4529,12 @@ bool space_replay_onto(Space *s, const SpaceReplay *replay) {
     struct SpaceJournal *own = cetta_guard_alone(&s->guard) && replay->steps
         ? s->journal : NULL;
     const Space *outer = space_replayed;
+    const bool told = own && space_change_is_told(s);
+    const uint64_t before = space_revision(s);
+    uint64_t *importers_before = told && s->importer_count
+        ? cetta_malloc(s->importer_count * sizeof(*importers_before)) : NULL;
+    for (uint32_t i = 0u; importers_before && i < s->importer_count; i++)
+        importers_before[i] = space_revision(s->importers[i]);
     if (own) {
         s->journal = NULL;
         space_replayed = s;
@@ -4356,6 +4584,13 @@ bool space_replay_onto(Space *s, const SpaceReplay *replay) {
         space_replayed = outer;
         space_replay_continue(s, replay);
     }
+    if (told && space_revision(s) != before)
+        eval_note_space_write(s, before);
+    for (uint32_t i = 0u; importers_before && i < s->importer_count; i++)
+        if (space_revision(s->importers[i]) != importers_before[i] &&
+            space_change_is_told(s->importers[i]))
+            eval_note_space_write(s->importers[i], importers_before[i]);
+    free(importers_before);
     return ok;
 }
 
@@ -5118,7 +5353,6 @@ static bool space_occurrence_composition_readable(const Space *s) {
     for (uint32_t d = 0u; d < dependencies; d++) {
         const Space *dependency = space_dependency_at(s, d);
         if (!dependency || dependency->overlay_base ||
-            dependency->native.universe != s->native.universe ||
             (dependency->match_backend.kind != SPACE_ENGINE_NATIVE &&
              dependency->match_backend.kind !=
                  SPACE_ENGINE_NATIVE_CANDIDATE_EXACT))
@@ -6267,6 +6501,22 @@ SpaceOccurrenceCursorStep space_occurrence_cursor_next(
     return step;
 }
 
+/* The item LENDER lent last, by its id in the universe every consumer of
+ * CURSOR reads ids in: a dependency may keep its atoms in another one. */
+static AtomId space_occurrence_cursor_lent_id(
+        const SpaceOccurrenceCursor *cursor,
+        const SpaceOccurrenceCursor *lender) {
+    TermUniverse *home = space_pinned_occurrences_universe(cursor->occurrences);
+    if (__builtin_expect(
+            space_pinned_occurrences_universe(lender->occurrences) == home, 1))
+        return space_pinned_occurrences_id_at_slot(lender->occurrences,
+                                                  lender->last_occurrence);
+    Atom *atom = space_pinned_occurrences_atom_at_slot(lender->occurrences,
+                                                       lender->last_occurrence);
+    return atom ? term_universe_store_atom_id(home, NULL, atom)
+                : CETTA_ATOM_ID_NONE;
+}
+
 SpaceOccurrenceCursorStep space_occurrence_cursor_next_id(
         SpaceOccurrenceCursor *cursor, CettaIndex *logical_index_out,
         AtomId *id_out) {
@@ -6284,8 +6534,7 @@ SpaceOccurrenceCursorStep space_occurrence_cursor_next_id(
     if (cursor->logical_scan)
         *id_out = space_get_atom_id_at64(cursor->space, index);
     else if (lender)
-        *id_out = space_pinned_occurrences_id_at_slot(lender->occurrences,
-                                                     lender->last_occurrence);
+        *id_out = space_occurrence_cursor_lent_id(cursor, lender);
     else
         *id_out = cursor->kept_turn
             ? space_kept_occurrences_id(cursor->kept, cursor->kept_last)
@@ -6310,8 +6559,7 @@ SpaceOccurrenceCursorStep space_occurrence_cursor_next_kept(
     const SpaceOccurrenceCursor *lender =
         space_occurrence_cursor_lender(cursor);
     if (lender) {
-        *id_out = space_pinned_occurrences_id_at_slot(lender->occurrences,
-                                                     lender->last_occurrence);
+        *id_out = space_occurrence_cursor_lent_id(cursor, lender);
         return step;
     }
     if (cursor->kept_turn && cursor->kept->skeleton)
@@ -6391,6 +6639,13 @@ Atom *space_occurrence_cursor_decorated_copy(
             if (index < m->base)
                 continue;
             CettaIndex own = index - m->base + m->begin;
+            TermUniverse *home =
+                space_pinned_occurrences_universe(cursor->occurrences);
+            TermUniverse *holder =
+                space_pinned_occurrences_universe(m->cursor.occurrences);
+            if (holder != home)
+                id = term_universe_lookup_atom_id(
+                    holder, term_universe_get_atom(home, id));
             return own < m->cursor.ceiling
                 ? space_occurrence_cursor_decorated_copy(&m->cursor, own, id, dst)
                 : NULL;
@@ -7478,7 +7733,7 @@ static void space_head_chains_free(SpaceHeadChains *chains) {
     space_head_chains_init(chains);
 }
 
-static inline const SpaceHeadChain *space_head_chains_find(
+static inline __attribute__((always_inline)) const SpaceHeadChain *space_head_chains_find(
         const SpaceHeadChains *chains, SymbolId head) {
     return space_theory_head_chain_find(chains, head);
 }
@@ -9141,6 +9396,9 @@ typedef enum {
     SPACE_MUTATION_EQUATION_PROJECTION_SUBTYPE = 1u << 3,
     /* An `(=e lhs rhs)` ground alias occurrence, advancing `equational_revision`. */
     SPACE_MUTATION_EQUATION_PROJECTION_EQUATIONAL = 1u << 4,
+    /* With any of these: such an occurrence comes or goes, so that what the
+     * space says changes.  One that only moves has its bits without it. */
+    SPACE_MUTATION_EQUATION_PROJECTION_THEORY = 1u << 5,
 } SpaceMutationEquationProjection;
 
 typedef enum {
@@ -11159,7 +11417,7 @@ static SpaceDenseForm space_dense_head_form(SpaceDenseHead *head) {
 static void space_dense_settle_head(Space *s, SpaceDenseHead *head) {
     if (head->state == SPACE_DENSE_OCCURRENCES)
         return;
-    /* Giving facts back to the occurrences is a write of the space. */
+    /* Giving facts back to the occurrences excludes every reader. */
     CETTA_SCOPED_SPACE_WRITE(occurrences, s);
     if (head->representation == SPACE_DENSE_PROOF) {
         (void)space_settle_proof_images(s);
@@ -14931,7 +15189,7 @@ void space_linearize(Space *s) {
     size_t width = 0;
     if (!s || s->native.start == 0)
         return;
-    /* Moving the occurrences is a write of the space. */
+    /* Moving the occurrences excludes every reader. */
     CETTA_SCOPED_SPACE_WRITE(occurrences, s);
     if (s->native.len > 0) {
         width = space_atom_id_width_bytes_bits(s->native.atom_id_width_bits);
@@ -15227,7 +15485,7 @@ space_theory_atom_kind_to_mutation_projection(SpaceTheoryAtomKind kind) {
 }
 
 static SpaceMutationEquationProjection
-space_atom_equation_projection(const Space *s, AtomId atom_id, const Atom *atom) {
+space_atom_equation_role(const Space *s, AtomId atom_id, const Atom *atom) {
     if (s && s->native.universe && atom_id != CETTA_ATOM_ID_NONE) {
         const CettaTermHdr *header = tu_hdr(s->native.universe, atom_id);
         if (header) {
@@ -15267,6 +15525,16 @@ space_atom_equation_projection(const Space *s, AtomId atom_id, const Atom *atom)
     return SPACE_MUTATION_EQUATION_PROJECTION_OPAQUE;
 }
 
+/* The class of a change that adds or removes the atom. */
+static SpaceMutationEquationProjection
+space_atom_equation_projection(const Space *s, AtomId atom_id, const Atom *atom) {
+    SpaceMutationEquationProjection role =
+        space_atom_equation_role(s, atom_id, atom);
+    return role == SPACE_MUTATION_EQUATION_PROJECTION_DATA_ONLY
+        ? role : (SpaceMutationEquationProjection)(
+            role | SPACE_MUTATION_EQUATION_PROJECTION_THEORY);
+}
+
 static SpaceMutationEquationProjection space_merge_equation_projection(
         SpaceMutationEquationProjection left,
         SpaceMutationEquationProjection right) {
@@ -15281,10 +15549,11 @@ space_local_removal_equation_projection(const Space *s, CettaIndex raw_idx) {
     SpaceMutationEquationProjection result =
         space_atom_equation_projection(s, removed_id, NULL);
     if (!space_occurrences_in_kind_order(s) && raw_idx + 1u < s->native.len) {
+        /* The last atom takes the place of the removed one. */
         CettaIndex tail = s->native.len - 1u;
         result = space_merge_equation_projection(
             result,
-            space_atom_equation_projection(
+            space_atom_equation_role(
                 s, space_local_get_atom_id_at64(s, tail),
                 NULL));
     }
@@ -15718,6 +15987,15 @@ static inline void ensure_ty_ann_index(Space *s) {
         ensure_ty_ann_index_rebuild(s);
 }
 
+/* Whether the index of declarations answers for the space, brought up to
+ * date first. It is built from the space's own store, which holds nothing of
+ * a space that reads its atoms from a source. */
+static inline bool ty_ann_index_answers(Space *s) {
+    ensure_ty_ann_index(s);
+    return s && !s->native.ty_idx_dirty &&
+           s->match_backend.kind != SPACE_ENGINE_SOURCE;
+}
+
 /* No row that S holds itself defines anything: none is an equation, a rule or a
  * declaration, nor has an open shape that could meet one. */
 static bool space_rows_define_nothing(Space *s) {
@@ -15739,22 +16017,25 @@ bool space_can_lie_beneath(Space *s) {
         space_rows_define_nothing(s);
 }
 
-/* Whether a declaration `s` reads, its own, an overlay base's or a
- * dependency's, holds an identity-carrying value; yes where the index
- * cannot be brought up to date. */
-static bool space_declarations_hold_identity(const Space *s, uint32_t depth) {
-    if (!s || depth > 8u)
-        return true;
+static bool space_member_declarations_hold_identity(const Space *s) {
     for (const Space *view = s; view; view = view->overlay_base) {
         Space *space = (Space *)view;
-        ensure_ty_ann_index(space);
-        if (space->native.ty_idx_dirty || space->native.ty_idx.has_identity_occurrences)
+        if (!ty_ann_index_answers(space) || space->native.ty_idx.has_identity_occurrences)
             return true;
     }
+    return false;
+}
+
+/* Whether a declaration `s` reads, its own, an overlay base's or a
+ * dependency's, holds an identity-carrying value; yes where the index
+ * cannot be brought up to date.  The list of `s` holds the modules of its
+ * modules too (space_equations_may_match_unnamed_head). */
+static bool space_declarations_hold_identity(const Space *s) {
+    if (!s || space_member_declarations_hold_identity(s))
+        return true;
     uint32_t count = space_dependency_count(s);
     for (uint32_t i = 0u; i < count; i++) {
-        if (space_declarations_hold_identity(space_dependency_at(s, i),
-                                             depth + 1u))
+        if (space_member_declarations_hold_identity(space_dependency_at(s, i)))
             return true;
     }
     return false;
@@ -15957,6 +16238,7 @@ static void space_reset_moved_from(Space *s) {
     atomic_store_explicit(&s->revision, 0u, memory_order_relaxed);
     atomic_store_explicit(&s->equation_revision, 0u, memory_order_relaxed);
     atomic_store_explicit(&s->declaration_revision, 0u, memory_order_relaxed);
+    atomic_store_explicit(&s->theory_revision, 0u, memory_order_relaxed);
     atomic_store_explicit(&s->equational_revision, 0u, memory_order_relaxed);
     s->declares_subtypes = false;
     space_end_prefix(s, space_fresh_prefix_epoch());
@@ -16015,6 +16297,7 @@ bool space_try_init_with_universe(Space *s, TermUniverse *universe) {
     atomic_init(&s->revision, 0u);
     atomic_init(&s->equation_revision, 0u);
     atomic_init(&s->declaration_revision, 0u);
+    atomic_init(&s->theory_revision, 0u);
     atomic_init(&s->equational_revision, 0u);
     s->alias_table = NULL;
     s->head_clocks = NULL;
@@ -16101,6 +16384,26 @@ static void space_handle_list_remove(Space **items, uint32_t *count,
     __atomic_store_n(count, write, __ATOMIC_RELAXED);
 }
 
+/* A change of this class was made to S, or to a module it reads through:
+ * unless the thread keeps it, S's equations and declarations say something
+ * else now.  An opaque change counts, whatever it was. */
+static void space_theory_note_change(
+        Space *s, SpaceMutationEquationProjection equation_projection) {
+    if (g_space_theory_kept != 0u ||
+        !(equation_projection &
+            (SPACE_MUTATION_EQUATION_PROJECTION_THEORY |
+             SPACE_MUTATION_EQUATION_PROJECTION_OPAQUE)))
+        return;
+    uint64_t cur = space_theory_revision(s);
+    if (cur == UINT64_MAX) {
+        fputs("CeTTa: exhausted Space theory revision counter\n", stderr);
+        abort();
+    }
+    atomic_store_explicit(&s->theory_revision, cur + 1u,
+                          memory_order_relaxed);
+    space_advance_global_theory_epoch();
+}
+
 /* A module the importer reads through changed: the importer's composed view
  * changed after its own atoms.  Advance its revisions without publishing a
  * mutation of its own atoms, so no cascade runs through further importers;
@@ -16179,9 +16482,14 @@ static void space_note_dependency_mutation(
             (SPACE_MUTATION_EQUATION_PROJECTION_DECLARATION |
              SPACE_MUTATION_EQUATION_PROJECTION_RELEVANT |
              SPACE_MUTATION_EQUATION_PROJECTION_EQUATIONAL |
-             SPACE_MUTATION_EQUATION_PROJECTION_OPAQUE))
+             SPACE_MUTATION_EQUATION_PROJECTION_OPAQUE)) {
+        space_theory_note_change(importer, equation_projection);
         space_advance_global_program_epoch();
+    }
     space_read_stamp_publish(importer);
+    /* What a replay does to its importers is told when it is done. */
+    if (!space_replayed && space_change_is_told(importer))
+        eval_note_space_write(importer, importer_rev);
 }
 
 /* A module's list of importers changes while the module is held for reading,
@@ -16918,6 +17226,23 @@ void space_guard_section_enter_spaces(CettaGuardSection *section,
         space_look_reads(spaces[i]);
 }
 
+void space_guard_section_observe_spaces(CettaGuardSection *section,
+                                        const Space *const *spaces,
+                                        size_t count) {
+    CettaGuardMode local[8] = {CETTA_GUARD_READ};
+    CettaGuardMode *modes = count <= 8u ? local
+                                        : malloc(count * sizeof(*modes));
+    if (!modes) {
+        fputs("fatal: CeTTa space guard set exhausted memory\n", stderr);
+        abort();
+    }
+    for (size_t i = 0u; i < count; i++)
+        modes[i] = spaces[i] ? space_observation_mode(spaces[i]) : CETTA_GUARD_READ;
+    space_guard_section_enter_spaces(section, spaces, modes, count);
+    if (modes != local)
+        free(modes);
+}
+
 CettaGuardAcquire space_guard_section_add(CettaGuardSection *section,
                                           const Space *s,
                                           CettaGuardMode mode) {
@@ -16952,7 +17277,8 @@ void space_maintenance_enter(CettaLeafRwSection *section, const Space *s) {
 }
 
 bool space_init_module_own_view(Space *s, Space *module) {
-    CETTA_SCOPED_SPACE_OBSERVE(transition, module);
+    /* The link is written into the module's list of importers as well. */
+    CETTA_SCOPED_SPACE_WRITE(transition, module);
     if (!s || !module || s == module || module->module_own_view)
         return false;
     space_init_overlay(s, module);
@@ -17013,15 +17339,6 @@ static void space_release_contents(Space *s, bool ends) {
     s->change_observer = NULL;
     s->change_follower = NULL;
     s->change_observer_context = NULL;
-    if (s->ledger_counted) {
-        s->ledger_counted = false;
-        cetta_runtime_stats_gauge_add(CETTA_RUNTIME_COUNTER_SPACE_LIVE,
-                                      CETTA_RUNTIME_COUNTER_SPACE_LIVE_PEAK, -1);
-        cetta_runtime_stats_gauge_add(
-            CETTA_RUNTIME_COUNTER_SPACE_STRUCT_BYTES,
-            CETTA_RUNTIME_COUNTER_SPACE_STRUCT_BYTES_PEAK,
-            -(int64_t)sizeof(Space));
-    }
     /* A read token may retain this address after the object lifetime ends.
        Retire thread-local execution-analysis entries while the identity is
        still readable; cache lookup also validates against its live query
@@ -17054,29 +17371,30 @@ static void space_release_contents(Space *s, bool ends) {
         space_head_clocks_free(s->head_clocks);
         s->head_clocks = NULL;
     }
-    s->imported_equation_revision = 0u;
-    if (ends)
-        atomic_store_explicit(&s->has_user_theory, 0u, memory_order_relaxed);
     free(s->native.atom_ids);
     s->native.atom_ids = NULL;
     s->native.atom_id_width_bits = 0;
     s->native.start = 0;
     s->native.len = 0;
     s->native.cap = 0;
-    s->native.universe = space_default_universe();
-    /* Publish cleared identity and revisions BEFORE bumping the program clock
-     * (Mettapedia/Machines/VersionedValidation/Clock.lean). */
-    if (ends)
+    if (ends) {
+        s->imported_equation_revision = 0u;
+        atomic_store_explicit(&s->has_user_theory, 0u, memory_order_relaxed);
+        s->native.universe = space_default_universe();
+        /* Publish cleared identity and revisions BEFORE bumping the program
+         * clock (Mettapedia/Machines/VersionedValidation/Clock.lean). */
         atomic_store_explicit(&s->instance_id, 0u, memory_order_relaxed);
-    atomic_store_explicit(&s->revision, 0u, memory_order_relaxed);
-    atomic_store_explicit(&s->equation_revision, 0u, memory_order_relaxed);
-    atomic_store_explicit(&s->declaration_revision, 0u, memory_order_relaxed);
-    atomic_store_explicit(&s->equational_revision, 0u, memory_order_relaxed);
-    space_end_prefix(s, 0u);
-    atomic_store_explicit(&s->module_dependency_epoch, 0u,
-                          memory_order_relaxed);
-    if (observed_by_programs)
-        space_advance_global_program_epoch();
+        atomic_store_explicit(&s->revision, 0u, memory_order_relaxed);
+        atomic_store_explicit(&s->equation_revision, 0u, memory_order_relaxed);
+        atomic_store_explicit(&s->declaration_revision, 0u, memory_order_relaxed);
+        atomic_store_explicit(&s->theory_revision, 0u, memory_order_relaxed);
+        atomic_store_explicit(&s->equational_revision, 0u, memory_order_relaxed);
+        space_end_prefix(s, 0u);
+        atomic_store_explicit(&s->module_dependency_epoch, 0u,
+                              memory_order_relaxed);
+        if (observed_by_programs)
+            space_advance_global_program_epoch();
+    }
     eq_index_free(&s->native.eq_idx);
     ty_ann_index_free(&s->native.ty_idx);
     exact_index_free(&s->native.exact_idx);
@@ -17633,7 +17951,9 @@ static bool space_admitted_rule_view(Atom *atom, unsigned admitted_forms,
         return true;
     Atom *lhs = NULL, *rhs = NULL;
     if (!include_graded || !(admitted_forms & CETTA_RULE_SYNTAX_ORDINARY) ||
-        !space_equation_view(atom, true, &lhs, &rhs, NULL))
+        !space_equation_view(atom, true, &lhs, &rhs, NULL) ||
+        ((admitted_forms & CETTA_RULE_SYNTAX_NAMED_HEAD) &&
+         !cetta_rule_head_is_named(lhs)))
         return false;
     *rule = (CettaRuleDescriptor){atom, lhs, rhs, CETTA_RULE_BIND_UNIFY};
     return true;
@@ -17849,6 +18169,21 @@ static bool space_equation_cursor_peek_directional(
         *slot = chains->next[*slot];
     }
     return false;
+}
+
+/* Whether the equation index of `s` answers by itself that no rule of `s`,
+ * in any form, can apply to a call of `head`. */
+static inline bool space_indexes_no_rule_of(Space *s, SymbolId head) {
+    if (head == SYMBOL_ID_NONE || space_has_overlay_base(s))
+        return false;
+    ensure_eq_index(s);
+    const EqIndex *index = &s->native.eq_idx;
+    return !s->native.eq_idx_dirty && !s->native.has_graded_equations &&
+        index->wildcard.len == 0u &&
+        !space_head_chains_find(&index->head_occurrences, head) &&
+        (!index->directional_present ||
+         (index->directional && index->directional->headless.count == 0u &&
+          !space_head_chains_find(index->directional, head)));
 }
 
 /* Start reading `s` as the cursor's next member: its own equations, then,
@@ -18090,11 +18425,14 @@ static inline __attribute__((always_inline)) SpaceEquationCursorStep space_equat
             return step;
         /* The space's own and imported equations are done: each module it
            imports follows with its own, in import order. */
-        Space *dependency = space_dependency_at(
-            cursor->read.space, cursor->dependency);
-        if (!dependency)
-            return SPACE_EQUATION_CURSOR_END;
-        cursor->dependency++;
+        Space *dependency;
+        do {
+            dependency = space_dependency_at(
+                cursor->read.space, cursor->dependency);
+            if (!dependency)
+                return SPACE_EQUATION_CURSOR_END;
+            cursor->dependency++;
+        } while (space_indexes_no_rule_of(dependency, cursor->head));
         if (!space_equation_cursor_enter(cursor, dependency, true))
             return SPACE_EQUATION_CURSOR_INVALIDATED;
     }
@@ -18246,8 +18584,14 @@ static _Thread_local SpaceGeneratedEffectCacheEntry
     g_space_generated_effect_cache[SPACE_GENERATED_EFFECT_CACHE_CAP];
 static _Thread_local uint64_t g_space_generated_effect_table_instance;
 
+static CettaLanguageId space_effect_language(void);
+
 static CettaGsltQueryEffect space_primitive_query_head_effect(
     SymbolId head) {
+    /* A word of another language is a name of the program here. */
+    if (symbol_id_is_builtin(head) &&
+        !symbol_id_is_builtin_for(head, space_effect_language()))
+        return CETTA_GSLT_QUERY_EFFECT_PURE;
     uint64_t instance = symbol_table_instance_id(g_symbols);
     if (g_space_generated_effect_table_instance != instance) {
         memset(g_space_generated_effect_cache, 0,
@@ -19509,9 +19853,10 @@ static __attribute__((noinline, cold)) void space_notify_importers(
             head_clocks_noted);
 }
 
-static void space_publish_mutation_noted(
+static void space_publish_mutation_from(
         Space *s, SpaceMutationEquationProjection equation_projection,
-        SpaceMutationPrefixEffect prefix_effect, bool head_clocks_noted) {
+        SpaceMutationPrefixEffect prefix_effect, bool head_clocks_noted,
+        uint64_t before) {
     if (!s)
         return;
     if (__builtin_expect(s->native.dense != NULL, 0) &&
@@ -19537,7 +19882,8 @@ static void space_publish_mutation_noted(
               SPACE_MUTATION_EQUATION_PROJECTION_OPAQUE |
               SPACE_MUTATION_EQUATION_PROJECTION_DECLARATION |
               SPACE_MUTATION_EQUATION_PROJECTION_SUBTYPE |
-              SPACE_MUTATION_EQUATION_PROJECTION_EQUATIONAL)) {
+              SPACE_MUTATION_EQUATION_PROJECTION_EQUATIONAL |
+              SPACE_MUTATION_EQUATION_PROJECTION_THEORY)) {
         abort();
     }
     if (equation_projection &
@@ -19622,14 +19968,24 @@ static void space_publish_mutation_noted(
      * revisions and importer notifications are published before advancing the
      * global program clock with release semantics. */
     if (program_changed) {
+        space_theory_note_change(s, equation_projection);
         space_advance_global_program_epoch();
         space_note_definitions_changed(s);
     }
     space_advance_global_mutation_epoch();
     cetta_runtime_stats_inc(CETTA_RUNTIME_COUNTER_SPACE_REVISION_BUMP);
+    if (space_change_is_told(s))
+        eval_note_space_write(s, before);
     /* Views that read this space under other names follow the change. */
     if (__builtin_expect(s->change_observer != NULL, 0))
         s->change_observer(s, s->change_observer_context);
+}
+
+static void space_publish_mutation_noted(
+        Space *s, SpaceMutationEquationProjection equation_projection,
+        SpaceMutationPrefixEffect prefix_effect, bool head_clocks_noted) {
+    space_publish_mutation_from(s, equation_projection, prefix_effect, head_clocks_noted,
+                                space_revision(s));
 }
 
 /* ── What the program derives from its spaces ──────────────────────────── */
@@ -21527,6 +21883,8 @@ SpaceAdditiveCopyResult space_heap_additive_copy(
 Space *space_heap_clone_shallow(Space *src) {
     CETTA_SPACE_CHANGES_UNTOLD(told);
     if (!space_prepare_proof_read(src, NULL)) return NULL;
+    /* No program reads the copy yet. */
+    CETTA_SCOPED_THEORY_KEPT(private_copy);
     Space *clone;
     CettaCount logical_len = 0;
     uint32_t narrow_len = 0;
@@ -21661,52 +22019,6 @@ SpaceContentsMovedHook space_contents_moved_hook(void) {
     return g_space_contents_moved_hook;
 }
 
-static int space_atom_id_order(const void *left, const void *right) {
-    AtomId a = *(const AtomId *)left, b = *(const AtomId *)right;
-    return a < b ? -1 : a > b;
-}
-
-/* DST is to hold what SRC holds: what only DST has leaves it, and what only SRC has
- * comes, as many copies as one has more than the other. */
-static __attribute__((noinline, cold)) void space_tell_replacement(Space *dst,
-                                                                   const Space *src) {
-    const Space *sides[2] = {dst, src};
-    CettaIndex same = 0u, len[2] = {space_length64(dst), space_length64(src)};
-    while (same < len[0] && same < len[1] &&
-           space_get_atom_id_at64(dst, same) == space_get_atom_id_at64(src, same))
-        same++;
-    AtomId *ids[2] = {0};
-    bool known = dst->native.universe == src->native.universe;
-    for (int side = 0; known && side < 2; side++) {
-        CettaIndex rest = len[side] - same;
-        known = rest < SIZE_MAX / sizeof(AtomId) &&
-            (ids[side] = malloc(((size_t)rest + 1u) * sizeof(AtomId)));
-        for (CettaIndex i = 0u; known && i < rest; i++) {
-            ids[side][i] = space_get_atom_id_at64(sides[side], same + i);
-            known = ids[side][i] != CETTA_ATOM_ID_NONE;
-        }
-        if (known)
-            qsort(ids[side], (size_t)rest, sizeof(AtomId), space_atom_id_order);
-    }
-    for (CettaIndex at[2] = {0}; known;) {
-        bool more[2] = {at[0] < len[0] - same, at[1] < len[1] - same};
-        if (!more[0] && !more[1])
-            break;
-        int order = !more[0] ? 1 : !more[1] ? -1
-            : space_atom_id_order(&ids[0][at[0]], &ids[1][at[1]]);
-        if (order) {
-            AtomId id = ids[order > 0][at[order > 0]];
-            space_journal_tell(dst, id, order);
-        }
-        at[0] += order <= 0;
-        at[1] += order >= 0;
-    }
-    free(ids[0]);
-    free(ids[1]);
-    if (!known)
-        space_journal_tell(dst, CETTA_ATOM_ID_NONE, 0);
-}
-
 static void space_commit_replacement_classified(SpaceReplacement *plan,
         SpaceMutationEquationProjection equation_projection) {
     Space *dst = plan->destination, *src = plan->source;
@@ -21722,6 +22034,7 @@ static void space_commit_replacement_classified(SpaceReplacement *plan,
     uint64_t src_declaration_revision = space_declaration_revision(src);
     uint64_t old_equational_revision = space_equational_revision(dst);
     uint64_t src_equational_revision = space_equational_revision(src);
+    bool src_declares_subtypes = src->declares_subtypes;
     /* Imported atoms travel with the contents: a source that has them passes
        them on, and a rebuild that starts with the destination's imported
        atoms, as a rebuild in logical order does, keeps them. */
@@ -21741,21 +22054,17 @@ static void space_commit_replacement_classified(SpaceReplacement *plan,
     /* The links are the space's own: dst keeps its dependencies and its
        importers, and gains the dependencies src added, so a committed
        transaction keeps the imports made inside it, while a rebuild from
-       a fresh copy loses none.  The moved-from source's links end. */
+       a fresh copy loses none.  The moved-from source's links end.  The first
+       journalled write retires an idle journal. Only carry a journal across
+       replacement while readers still hold it. */
+    if (dst->journal)
+        space_journal_idle_end(dst);
+    SpaceReplacedAtoms replaced = space_replaced_atoms_take(dst, src);
     Space **importers = dst->importers;
     uint32_t importer_count = dst->importer_count;
     uint32_t importer_cap = dst->importer_cap;
-    for (uint32_t i = 0; i < importer_count; ++i)
-        space_journal_link(importers[i], dst, space_imported_length(dst), space_length64(dst), -1);
     dst->importers = NULL;
     dst->importer_count = dst->importer_cap = 0u;
-    /* Readers of dst read on.  The first journalled write retires an idle
-     * journal. Only carry a journal across replacement while readers still
-     * hold it. */
-    if (dst->journal)
-        space_journal_idle_end(dst);
-    if (dst->journal || space_change_is_told(dst))
-        space_tell_replacement(dst, src);
     struct SpaceJournal *journal = dst->journal;
     dst->journal = NULL;
     uint32_t dst_imp_eq_rev = dst->imported_equation_revision;
@@ -21763,9 +22072,15 @@ static void space_commit_replacement_classified(SpaceReplacement *plan,
     Space *(*follower)(void *, size_t) = dst->change_follower;
     void *observer_context = dst->change_observer_context;
     /* A reader belongs to the identity that opened it. Releasing the old
-     * destination detaches its readers, but the source is reset in place. */
+     * contents detaches the destination's readers, but the source is reset in
+     * place. */
     space_pinned_occurrences_detach(src);
-    space_free_instance(dst, true, false);
+    cetta_step_forget_change(dst);
+    {
+        /* Taking contents down is no reading of them. */
+        CETTA_LOOK_COVER(taking_down);
+        space_release_contents(dst, false);
+    }
     cetta_guard_stretch();
     space_move_storage_and_backend(dst, src, plan->overlay_base);
     space_set_change_observer(dst, observer, follower, observer_context);
@@ -21774,7 +22089,7 @@ static void space_commit_replacement_classified(SpaceReplacement *plan,
     if (dst->imported_equation_revision == 0u)
         dst->imported_equation_revision = dst_imp_eq_rev;
     bool theory = space_has_user_theory(src) || plan->added_count != 0u ||
-        space_equation_revision(dst) != (uint64_t)dst->imported_equation_revision ||
+        old_equation_revision != (uint64_t)dst->imported_equation_revision ||
         dst->dep_count != 0u || dst->overlay_base != NULL;
     atomic_store_explicit(&dst->has_user_theory, theory, memory_order_relaxed);
     dst->journal = journal;
@@ -21782,8 +22097,7 @@ static void space_commit_replacement_classified(SpaceReplacement *plan,
     dst->importers = importers;
     dst->importer_count = importer_count;
     dst->importer_cap = importer_cap;
-    for (uint32_t i = 0; i < importer_count; ++i)
-        space_journal_link(importers[i], dst, space_imported_length(dst), space_length64(dst), 1);
+    space_replaced_atoms_note(dst, &replaced);
     for (uint32_t i = 0u; i < plan->added_count; ++i) {
         bool linked = space_add_dependency_link(dst, plan->added_dependencies[i]);
         assert(linked);
@@ -21824,7 +22138,14 @@ static void space_commit_replacement_classified(SpaceReplacement *plan,
             : old_equational_revision > src_equational_revision
                 ? old_equational_revision : src_equational_revision,
         memory_order_relaxed);
-    space_publish_mutation(dst, equation_projection, SPACE_MUTATION_PREFIX_REWRITTEN);
+    /* A replacement adopts a possibly higher revision from its working
+     * image. A reader of the destination observed its original revision. */
+    space_publish_mutation_from(dst, equation_projection, SPACE_MUTATION_PREFIX_REWRITTEN,
+                                false, old_revision);
+    /* Native contents know whether they declare a subtype, also where the
+     * replacement as a whole is opaque. */
+    if (dst->match_backend.kind == SPACE_ENGINE_NATIVE)
+        dst->declares_subtypes = src_declares_subtypes;
     space_reset_moved_from(src);
     if (g_space_contents_moved_hook && src_instance_id != dst_instance_id)
         g_space_contents_moved_hook(src_instance_id, dst_instance_id);
@@ -22629,9 +22950,12 @@ static const QueryVisibleVar *query_aliases_name(QueryAliases *aliases, VarId va
     return position == SIZE_MAX ? NULL : aliases->items[position].name;
 }
 
-static Atom *rewrite_query_visible_aliases_tree(Arena *a, Atom *atom,
-                                                QueryAliases *aliases) {
-    if (!atom || aliases->visible->len == 0 || !atom_has_vars(atom))
+/* Name the variables of a term of the answer as the query does, a shared part
+ * once.  NULL where memory is refused. */
+static Atom *rewrite_query_visible_aliases_in(Arena *a, Atom *atom,
+                                              QueryAliases *aliases,
+                                              AtomPairMemory *images) {
+    if (!atom || !atom_has_vars(atom))
         return atom;
     if (atom->kind == ATOM_VAR) {
         const QueryVisibleVar *alias = query_aliases_name(aliases, atom->var_id);
@@ -22642,11 +22966,16 @@ static Atom *rewrite_query_visible_aliases_tree(Arena *a, Atom *atom,
     }
     if (atom->kind != ATOM_EXPR)
         return atom;
+    const AtomPair alone = atom_pair(atom, NULL);
+    const AtomPairKept *kept = atom_pair_memory_recall(images, alone);
+    if (kept)
+        return (Atom *)kept->result;
+    uint64_t begun = atom_pair_memory_begin(images, atom->expr.len);
 
     Atom **rewritten = NULL;
     for (CettaExprIndex i = 0; i < atom->expr.len; i++) {
         Atom *child = atom->expr.elems[i];
-        Atom *next = rewrite_query_visible_aliases_tree(a, child, aliases);
+        Atom *next = rewrite_query_visible_aliases_in(a, child, aliases, images);
         if (!next)
             return NULL;
         if (!rewritten && next != child) {
@@ -22659,8 +22988,11 @@ static Atom *rewrite_query_visible_aliases_tree(Arena *a, Atom *atom,
         if (rewritten)
             rewritten[i] = next;
     }
-    return rewritten ? bindings_retain_rebuilt_role(a, atom,
+    Atom *image = rewritten ? bindings_retain_rebuilt_role(a, atom,
         atom_expr(a, rewritten, atom->expr.len)) : atom;
+    if (image)
+        atom_pair_memory_finish_with(images, alone, begun, (uintptr_t)image);
+    return image;
 }
 
 static Atom *query_alias_graph_variable(Arena *arena, Atom *variable, void *context) {
@@ -22681,7 +23013,12 @@ static Atom *rewrite_query_visible_aliases(Arena *arena, Atom *atom,
             eval_mark_interrupted(CETTA_EVAL_INCOMPLETE_CAPACITY);
         return result;
     }
-    return rewrite_query_visible_aliases_tree(arena, atom, aliases);
+    if (!atom || !aliases->visible->len || !atom_has_vars(atom))
+        return atom;
+    AtomPairMemory images = {0};
+    Atom *image = rewrite_query_visible_aliases_in(arena, atom, aliases, &images);
+    atom_pair_memory_end(&images);
+    return image;
 }
 
 static Atom *bindings_resolve_query_visible_var(Arena *a, const Bindings *full,
@@ -22810,6 +23147,7 @@ bool registry_try_init(Registry *r) {
     r->len = 0;
     r->word_len = 0;
     r->space_spelled_len = 0;
+    r->binds_values = false;
     r->cap = (uint32_t)(sizeof(r->inline_entries) /
                         sizeof(r->inline_entries[0]));
     r->name_keys = name_key_table_new(32u);
@@ -22850,6 +23188,7 @@ void registry_free(Registry *r) {
     r->len = 0;
     r->word_len = 0;
     r->space_spelled_len = 0;
+    r->binds_values = false;
     r->cap = (uint32_t)(sizeof(r->inline_entries) /
                         sizeof(r->inline_entries[0]));
     r->name_keys = NULL;
@@ -22963,6 +23302,34 @@ static bool registry_ensure_capacity(Registry *r, uint32_t min_needed) {
     return true;
 }
 
+/* Keep what is asked of all bindings at once, when the name spelled BYTES,
+ * NULL for a structural one, is bound to VALUE: ADDED, or its value replaced. */
+static void registry_note_binding(Registry *r, const uint8_t *bytes, uint32_t length,
+                                  const Atom *value, bool added) {
+    bool word = bytes && (!length || bytes[0] != '&');
+    if (!word && (!value || value->kind != ATOM_GROUNDED ||
+                  value->ground.gkind != GV_SPACE))
+        r->binds_values = true;
+    if (!added) return;
+    if (word)
+        r->word_len++;
+    else if (bytes && length >= 7u && memcmp(bytes, "&space(", 7u) == 0)
+        r->space_spelled_len++;
+}
+
+/* The name at INDEX is bound to another value now. */
+static void registry_note_rebinding(Registry *r, uint32_t index) {
+    const RegistryEntry *entry = &r->entries[index];
+    if (entry->text_key.hold.token)
+        registry_note_binding(r, entry->text_key.bytes, entry->text_key.length,
+                              entry->value, false);
+    else if (entry->key != SYMBOL_ID_NONE)
+        registry_note_binding(r, (const uint8_t *)symbol_bytes(g_symbols, entry->key),
+                              symbol_len(g_symbols, entry->key), entry->value, false);
+    else
+        registry_note_binding(r, NULL, 0u, entry->value, false);
+}
+
 static uint32_t registry_text_index(const Registry *r,
                                       const uint8_t *bytes, uint32_t length) {
     if (!r || !r->text_keys) return UINT32_MAX;
@@ -23026,6 +23393,7 @@ static bool registry_rebind(Registry *r, uint32_t index, Atom *value) {
     if (r->entries[index].value != value) {
         r->entries[index].value = value;
         r->entries[index].given = true;
+        registry_note_rebinding(r, index);
         registry_name_changed(r, r->entries[index].key);
     }
     return true;
@@ -23121,6 +23489,8 @@ bool registry_entry_given(const Registry *r, uint32_t index,
 bool registry_bind_id_checked(Registry *r, SymbolId key, Atom *value) {
     if (!r || key == SYMBOL_ID_NONE) return false;
     (void)symbol_pin(g_symbols, key);
+    const uint8_t *bytes = (const uint8_t *)symbol_bytes(g_symbols, key);
+    const uint32_t length = symbol_len(g_symbols, key);
     const Registry *table = registry_table(r);
     uint32_t existing = registry_id_index(table, key);
     if (table != r) {
@@ -23140,8 +23510,7 @@ bool registry_bind_id_checked(Registry *r, SymbolId key, Atom *value) {
                                          .value = value, .given = true};
     registry_index_insert(r, r->len);
     r->len++;
-    if (symbol_bytes(g_symbols, key)[0] != '&')
-        r->word_len++;
+    registry_note_binding(r, bytes, length, value, true);
     registry_name_changed(r, key);
     return true;
 }
@@ -23267,7 +23636,7 @@ static bool registry_bind_text(Registry *r, const uint8_t *bytes,
     r->entries[r->len] = (RegistryEntry){.text_key = borrow, .value = value,
                                          .given = true};
     registry_index_insert(r, r->len++);
-    if (!length || bytes[0] != '&') r->word_len++;
+    registry_note_binding(r, bytes, length, value, true);
     registry_name_changed(r, SYMBOL_ID_NONE);
     return true;
 }
@@ -23342,10 +23711,17 @@ bool registry_unbind_symbol(Registry *r, const Atom *name) {
     if (index == UINT32_MAX) return false;
     const RegistryEntry *entry = &r->entries[index];
     SymbolId key = entry->key;
-    bool word = entry->text_key.hold.token
-        ? (!entry->text_key.length || entry->text_key.bytes[0] != '&')
-        : symbol_bytes(g_symbols, entry->key)[0] != '&';
-    if (word) { assert(r->word_len); r->word_len--; }
+    const uint8_t *bytes = entry->text_key.hold.token ? entry->text_key.bytes
+        : (const uint8_t *)symbol_bytes(g_symbols, entry->key);
+    const uint32_t length = entry->text_key.hold.token ? entry->text_key.length
+        : symbol_len(g_symbols, entry->key);
+    if (!length || bytes[0] != '&') {
+        assert(r->word_len);
+        r->word_len--;
+    } else if (length >= 7u && memcmp(bytes, "&space(", 7u) == 0) {
+        assert(r->space_spelled_len);
+        r->space_spelled_len--;
+    }
     if (r->entries[index].text_key.hold.token &&
         !registered_symbol_borrow_end(r->text_keys, &r->entries[index].text_key)) abort();
     memmove(r->entries + index, r->entries + index + 1,
@@ -23731,6 +24107,7 @@ Atom *registry_lookup(Registry *r, const char *name) {
 static bool registry_bind_name_id(Registry *r, NameId id, Atom *value) {
     if (!r || id == NAME_ID_NONE) return false;
     uint32_t existing = registry_index_find(r, SYMBOL_ID_NONE, id, 0);
+    registry_note_binding(r, NULL, 0u, value, false);
     if (existing != UINT32_MAX)
         return registry_rebind(r, existing, value);
     if (r->len == UINT32_MAX ||
@@ -26885,12 +27262,13 @@ bool space_match_exists_ground_exact(Space *s, Atom *pattern,
 
     if (out_applicable)
         *out_applicable = false;
-    /* A source backend or an overlay base keeps rows outside this space's
+    /* A source backend or an overlay base keeps atoms outside this space's
      * own exact index, so a miss there proves nothing: decline. */
     if (!s || !pattern || atom_has_vars(pattern) ||
         !atom_is_exact_indexable(pattern) || space_has_dependencies(s) ||
         s->match_backend.kind == SPACE_ENGINE_SOURCE ||
-        space_has_overlay_base(s) || match_pattern_is_connective(pattern)) {
+        space_has_overlay_base(s) ||
+        match_pattern_is_connective(pattern)) {
         return false;
     }
     /* An identical row is a match.  A miss is an answer only where every
@@ -27692,7 +28070,10 @@ Atom *get_grounded_type(Arena *a, Atom *atom) {
         bool held = state_cell_snapshot_acquire && state_cell_snapshot_release &&
             state_cell_snapshot_acquire(cell, &snapshot);
         Atom *content_type = held ? snapshot.content_type : cell->content_type;
-        Atom *owned_type = held && content_type ? atom_deep_copy(a, content_type) : content_type;
+        /* The variables of a value's type are each reading's own. */
+        Atom *owned_type = content_type && atom_has_vars(content_type)
+            ? cetta_instantiate_frame_syntax(a, content_type)
+            : held && content_type ? atom_deep_copy(a, content_type) : content_type;
         Atom *result;
         /* HE types a state by its value's type, %Undefined% for a value
          * with none, which get-state's (StateMonad $t) then reads. */
@@ -28204,20 +28585,253 @@ static int ty_ann_type_meeting(Arena *a, Atom *annotation, Atom *atom,
     return met;
 }
 
+/* Adds the type that `annotation` declares for `atom`, if it declares one;
+ * a full budget stops the lookup.  False when allocation fails. */
+static bool space_annotated_types_read(SpaceAnnotatedTypes *list, Arena *a,
+                                       Atom *annotation, Atom *atom,
+                                       CettaTypeInferenceBudget *budget) {
+    if (!annotation || annotation->kind != ATOM_EXPR ||
+        annotation->expr.len != 3u ||
+        !atom_is_symbol_id(annotation->expr.elems[0], g_builtin_syms.colon))
+        return true;
+    Atom *type = NULL;
+    int met = ty_ann_type_meeting(a, annotation, atom,
+                                   list->match_schematic_subjects, &type);
+    if (met <= 0)
+        return met == 0;
+    if (!type_inference_can_add(budget, list->count)) {
+        list->stopped = true;
+        return true;
+    }
+    return space_annotated_types_append(list, type);
+}
+
+/* The declarations of a space that reads its atoms from a source: the
+ * source lends those whose subject the atom may meet.  False when allocation
+ * fails or the source cannot be read to its end. */
+static __attribute__((noinline)) bool space_source_annotated_types(
+        Space *s, Arena *a, Atom *atom, SpaceAnnotatedTypes *list,
+        CettaTypeInferenceBudget *budget) {
+    SpaceOccurrenceCursor cursor;
+    if (!space_occurrence_cursor_init(
+            s, atom_expr3(a, atom_symbol_id(a, g_builtin_syms.colon), atom,
+                          atom_var(a, "type")), &cursor))
+        return false;
+    SpaceOccurrenceCursorStep step = SPACE_OCCURRENCE_CURSOR_PROGRESS;
+    bool ok = true;
+    while (ok && !list->stopped &&
+           (step == SPACE_OCCURRENCE_CURSOR_ITEM ||
+            step == SPACE_OCCURRENCE_CURSOR_PROGRESS)) {
+        CettaIndex index = 0u;
+        step = space_occurrence_cursor_next(&cursor, &index, NULL);
+        if (step != SPACE_OCCURRENCE_CURSOR_ITEM)
+            continue;
+        if (!type_inference_step(budget, 1)) {
+            list->stopped = true;
+            continue;
+        }
+        Atom *annotation =
+            space_occurrence_cursor_receive_atom(&cursor, index, a);
+        ok = annotation && space_annotated_types_read(list, a, annotation, atom,
+                                                      budget);
+    }
+    space_occurrence_cursor_release(&cursor);
+    return ok && (list->stopped || step == SPACE_OCCURRENCE_CURSOR_END);
+}
+
+/* Whether such a space declares a type for `head`, or, where `arity` is
+ * given, an arrow of that arity; a named result restricts its range. */
+static __attribute__((noinline)) bool space_source_declares_type(
+        Space *s, SymbolId head, const CettaExprLen *arity, SymbolId result) {
+    Arena scratch;
+    arena_init_detached(&scratch);
+    SpaceAnnotatedTypes list = {0};
+    (void)space_source_annotated_types(
+        s, &scratch, atom_symbol_id(&scratch, head), &list, NULL);
+    bool found = list.count != 0u && !arity;
+    for (uint32_t i = 0u; arity && !found && i < list.count; i++) {
+        const Atom *type = list.types[i];
+        found = type->kind == ATOM_EXPR && type->expr.len >= 2u &&
+            type->expr.len - 2u == *arity &&
+            atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow) &&
+            (result == SYMBOL_ID_NONE ||
+             atom_is_symbol_id(type->expr.elems[type->expr.len - 1u], result));
+    }
+    free(list.types);
+    arena_free(&scratch);
+    return found;
+}
+
+/* One view through which a stored declaration is read.  A position keeps the
+ * numbering of the space that stores the occurrence until every view above
+ * has checked its ceiling and its removals: filtering candidates first would
+ * turn a removed position into the rank of a different declaration. */
+typedef struct SpaceDeclarationView {
+    const Space *overlay;
+    const struct SpaceDeclarationView *outer;
+} SpaceDeclarationView;
+
+/* Whether the views show the occurrence at POSITION of the space below them
+ * at a position from FIRST on and before END. */
+static bool space_declaration_visible(const SpaceDeclarationView *view,
+        CettaIndex position, CettaIndex first, CettaIndex end) {
+    for (; view; view = view->outer) {
+        const Space *overlay = view->overlay;
+        if (overlay->module_own_view) {
+            CettaIndex imported = space_imported_length(overlay->overlay_base);
+            if (position < imported)
+                return false;
+            position -= imported;
+        } else {
+            if (position >= overlay->overlay_base_visible_len)
+                return false;
+            CettaIndex removed =
+                space_overlay_removed_lower_bound(overlay, position);
+            if (removed < overlay->overlay_removed_base_len &&
+                overlay->overlay_removed_base_indices[removed] == position)
+                return false;
+            position -= removed;
+        }
+    }
+    return first <= position && position < end;
+}
+
+/* Whether the indexes of the declarations `s` presents, its own and those of
+ * the spaces below its overlays, answer for it. */
+static bool space_declarations_indexed(Space *s) {
+    for (const Space *view = s; view; view = view->overlay_base)
+        if (!ty_ann_index_answers((Space *)view))
+            return false;
+    return true;
+}
+
+typedef enum {
+    SPACE_DECLARATION_NEXT,
+    SPACE_DECLARATION_STOP,
+    SPACE_DECLARATION_FAILED,
+} SpaceDeclarationVisit;
+
+/* Reads one declaration of HOLDER, the space that stores it. */
+typedef SpaceDeclarationVisit (*SpaceDeclarationVisitor)(
+    Space *holder, AtomId annotation_id, void *context);
+
+/* Visits in order the declarations under HEAD at the positions of `s` from
+ * FIRST on and before END.  Indexes, atom ids and universes stay with the
+ * space that stores a declaration; only positions pass through the views
+ * above it.  All those indexes answer (space_declarations_indexed). */
+static SpaceDeclarationVisit space_visit_declarations(
+        Space *s, SymbolId head, const SpaceDeclarationView *outer,
+        CettaIndex first, CettaIndex end, SpaceDeclarationVisitor visit,
+        void *context) {
+    if (first >= end)
+        return SPACE_DECLARATION_NEXT;
+    CettaCount offset = 0u;
+    if (space_has_overlay_base(s)) {
+        SpaceDeclarationView inherited = {.overlay = s, .outer = outer};
+        SpaceDeclarationVisit visited = space_visit_declarations(
+            (Space *)s->overlay_base, head, &inherited, first, end, visit,
+            context);
+        if (visited != SPACE_DECLARATION_NEXT)
+            return visited;
+        offset = space_overlay_visible_base_count(s);
+    }
+    const SpaceHeadChains *index = &s->native.ty_idx.chains;
+    const SpaceHeadChain *chain = space_head_chains_find(index, head);
+    if (!chain || chain->count == 0u)
+        return SPACE_DECLARATION_NEXT;
+    bool marked = space_has_marks(s);
+    for (uint32_t i = chain->first; i != SPACE_HEAD_CHAIN_END;
+         i = index->next[i]) {
+        CettaIndex position = marked
+            ? space_occurrence_logical(s, index->atom_indices[i])
+            : index->atom_indices[i];
+        if (!space_declaration_visible(outer, offset + position, first, end))
+            continue;
+        SpaceDeclarationVisit visited = visit(s,
+            space_indexed_occurrence_atom_id(s, index->atom_indices,
+                                             index->atom_ids, i),
+            context);
+        if (visited != SPACE_DECLARATION_NEXT)
+            return visited;
+    }
+    return SPACE_DECLARATION_NEXT;
+}
+
+typedef struct {
+    Arena *arena;
+    Atom *subject;
+    SpaceAnnotatedTypes *list;
+    CettaTypeInferenceBudget *budget;
+    SpaceDeclaredTypeLookupCost *cost;
+} SpaceDeclaredTypeRead;
+
+/* Adds the type the declaration gives the subject.  An equal subject is
+ * recognized by its id, and its type copied from there. */
+static SpaceDeclarationVisit space_read_declared_type(
+        Space *holder, AtomId annotation_id, void *context) {
+    SpaceDeclaredTypeRead *read = context;
+    SpaceAnnotatedTypes *list = read->list;
+    TermUniverse *universe = holder->native.universe;
+    if (read->cost)
+        read->cost->indexed_occurrences_examined++;
+    cetta_runtime_stats_inc(
+        CETTA_RUNTIME_COUNTER_DECLARED_TYPE_INDEXED_OCCURRENCE);
+    if (!type_inference_step(read->budget, 1)) {
+        list->stopped = true;
+        return SPACE_DECLARATION_STOP;
+    }
+    AtomId subject_id = CETTA_ATOM_ID_NONE;
+    AtomId type_id = CETTA_ATOM_ID_NONE;
+    if (!space_type_annotation_child_ids_at_id(holder, annotation_id,
+                                               &subject_id, &type_id) ||
+        !term_universe_atom_id_eq(universe, subject_id, read->subject)) {
+        if (!space_annotated_types_read(
+                list, read->arena,
+                term_universe_get_atom(universe, annotation_id),
+                read->subject, read->budget))
+            return SPACE_DECLARATION_FAILED;
+        return list->stopped ? SPACE_DECLARATION_STOP : SPACE_DECLARATION_NEXT;
+    }
+    CETTA_FRAME_IDENTITY_SCOPE(frame_identity_scope);
+    CettaFrameIdentity identity = CETTA_FRAME_IDENTITY_NONE;
+    if (tu_has_vars(universe, type_id) &&
+        !cetta_frame_identity_scope_try(&frame_identity_scope, &identity))
+        return SPACE_DECLARATION_FAILED;
+    Atom *type = !cetta_frame_identity_is_none(identity)
+        ? term_universe_copy_atom_epoch(universe, read->arena, type_id, identity)
+        : term_universe_copy_atom(universe, read->arena, type_id);
+    if (!type)
+        return SPACE_DECLARATION_FAILED;
+    if (!type_inference_can_add(read->budget, list->count)) {
+        list->stopped = true;
+        return SPACE_DECLARATION_STOP;
+    }
+    return space_annotated_types_append(list, type)
+        ? SPACE_DECLARATION_NEXT : SPACE_DECLARATION_FAILED;
+}
+
 /* One member of a type lookup: the space's own declarations, then, unless
- * `own_only`, the ones it holds as imported atoms.  False when allocation
- * fails. */
+ * `own_only`, the ones it holds as imported atoms.  An overlay is read
+ * through the indexes of its bases.  A caller that counts steps is charged
+ * for every occurrence an overlay presents, those an index leaves out
+ * included, so what a judgment costs does not depend on the indexes.  False
+ * when allocation fails. */
 static inline __attribute__((always_inline)) bool
 space_member_annotated_types(
         Space *s, Arena *a, Atom *atom, SpaceAnnotatedTypes *list,
         CettaTypeInferenceBudget *budget,
         SpaceDeclaredTypeLookupCost *cost, bool own_only) {
-    if (space_has_overlay_base(s) || !declared_type_index_enabled()) {
-        CettaCount logical_len = space_length64(s);
-        CettaIndex imported = space_imported_length(s);
-        if (imported > logical_len)
-            imported = 0u;
-        int passes = own_only || imported == 0u ? 1 : 2;
+    if (__builtin_expect(s->match_backend.kind == SPACE_ENGINE_SOURCE, 0))
+        return space_source_annotated_types(s, a, atom, list, budget);
+    CettaCount logical_len = space_length64(s);
+    CettaIndex imported = space_imported_length(s);
+    if (imported > logical_len)
+        imported = 0u;
+    /* The space's own declarations precede imported ones. */
+    int passes = own_only || imported == 0u ? 1 : 2;
+    if (!declared_type_index_enabled() ||
+        (space_has_overlay_base(s) && budget && budget->steps_limited) ||
+        !space_declarations_indexed(s)) {
         for (int pass = 0; pass < passes && !list->stopped; pass++)
         for (CettaIndex i = pass == 0 ? imported : 0u;
              i < (pass == 0 ? logical_len : imported); i++) {
@@ -28229,107 +28843,33 @@ space_member_annotated_types(
                 list->stopped = true;
                 break;
             }
-            Atom *annotation = space_get_at64(s, i);
-            if (!annotation || annotation->kind != ATOM_EXPR ||
-                annotation->expr.len != 3)
-                continue;
-            if (!atom_is_symbol_id(annotation->expr.elems[0], g_builtin_syms.colon))
-                continue;
-            Atom *copy = NULL;
-            int met = ty_ann_type_meeting(a, annotation, atom,
-                                           list->match_schematic_subjects, &copy);
-            if (met < 0)
+            if (!space_annotated_types_read(list, a, space_get_at64(s, i), atom,
+                                            budget))
                 return false;
-            if (met == 0)
-                continue;
-            if (!type_inference_can_add(budget, list->count)) {
-                list->stopped = true;
+            if (list->stopped)
                 break;
-            }
-            if (!space_annotated_types_append(list, copy))
-                return false;
         }
         return true;
     }
-    /* Use type annotation index for O(bucket_size) instead of O(N) */
-    ensure_ty_ann_index(s);
+    /* One lookup per member, however many overlays it is read through. */
     if (cost)
         cost->indexed_lookups++;
     cetta_runtime_stats_inc(
         CETTA_RUNTIME_COUNTER_DECLARED_TYPE_INDEXED_LOOKUP);
-    const SpaceHeadChains *index = &s->native.ty_idx.chains;
+    SpaceDeclaredTypeRead read = {.arena = a, .subject = atom, .list = list,
+                                  .budget = budget, .cost = cost};
     /* Declarations under the atom's head, then those whose subject has no
      * head, a variable subject among them, which may meet any atom. */
     SymbolId heads[2] = {ty_ann_subject_head(atom), SYMBOL_ID_NONE};
     int chains = list->match_schematic_subjects && heads[0] != SYMBOL_ID_NONE
         ? 2 : 1;
-    CettaIndex imported = s->imported_len;
-    int passes = own_only || imported == 0u ? 1 : 2;
-    /* The space's own declarations precede imported ones. */
     for (int pass = 0; pass < passes && !list->stopped; pass++)
     for (int c = 0; c < chains && !list->stopped; c++) {
-    const SpaceHeadChain *chain = space_head_chains_find(index, heads[c]);
-    if (!chain || chain->count == 0u)
-        continue;
-    for (uint32_t i = chain->first; i != SPACE_HEAD_CHAIN_END; i = index->next[i]) {
-        if (imported != 0u &&
-            (index->atom_indices[i] < imported) != (pass == 1))
-            continue;
-        CETTA_FRAME_IDENTITY_SCOPE(frame_identity_scope);
-        if (cost)
-            cost->indexed_occurrences_examined++;
-        cetta_runtime_stats_inc(
-            CETTA_RUNTIME_COUNTER_DECLARED_TYPE_INDEXED_OCCURRENCE);
-        if (!type_inference_step(budget, 1)) {
-            list->stopped = true;
-            break;
-        }
-        AtomId annotation_id = space_indexed_occurrence_atom_id(
-            s, index->atom_indices, index->atom_ids, i);
-        AtomId subject_id = CETTA_ATOM_ID_NONE;
-        AtomId type_id = CETTA_ATOM_ID_NONE;
-        if (space_type_annotation_child_ids_at_id(s, annotation_id,
-                                                  &subject_id, &type_id)) {
-            if (term_universe_atom_id_eq(s->native.universe, subject_id, atom)) {
-                CETTA_FRAME_IDENTITY_SCOPE(frame_identity_scope);
-                CettaFrameIdentity identity = CETTA_FRAME_IDENTITY_NONE;
-                if (tu_has_vars(s->native.universe, type_id) &&
-                    !cetta_frame_identity_scope_try(&frame_identity_scope, &identity))
-                    return false;
-                Atom *type_copy = !cetta_frame_identity_is_none(identity)
-                    ? term_universe_copy_atom_epoch(s->native.universe, a, type_id, identity)
-                    : term_universe_copy_atom(s->native.universe, a, type_id);
-                if (!type_copy)
-                    return false;
-                if (!type_inference_can_add(budget, list->count)) {
-                    list->stopped = true;
-                    break;
-                }
-                if (!space_annotated_types_append(list, type_copy))
-                    return false;
-                continue;
-            }
-        }
-        Atom *annotation = space_indexed_occurrence_atom(
-            s, index->atom_indices, index->atom_ids, i);
-        if (!annotation || annotation->kind != ATOM_EXPR || annotation->expr.len != 3)
-            continue;
-        if (!atom_is_symbol_id(annotation->expr.elems[0], g_builtin_syms.colon))
-            continue;
-        Atom *copy = NULL;
-        int met = ty_ann_type_meeting(a, annotation, atom,
-                                       list->match_schematic_subjects, &copy);
-        if (met < 0)
+        if (space_visit_declarations(
+                s, heads[c], NULL, pass == 0 ? imported : 0u,
+                pass == 0 ? logical_len : imported,
+                space_read_declared_type, &read) == SPACE_DECLARATION_FAILED)
             return false;
-        if (met == 0)
-            continue;
-        if (!type_inference_can_add(budget, list->count)) {
-            list->stopped = true;
-            break;
-        }
-        if (!space_annotated_types_append(list, copy))
-            return false;
-    }
     }
     return true;
 }
@@ -28487,10 +29027,10 @@ static bool tuple_type_part_keep(Atom *type, bool is_head) {
 /* What one inference learned of the ground expressions it met.  A value
  * shares subterms, and inference reads each argument's types, so a shared
  * argument is inferred once per inference rather than once per path to it.
- * Only ground answers are kept: a polymorphic type is instantiated afresh
- * where it is read.  Nothing inference reads changes while it runs, and its
- * answers live in the arena it was given until it returns.  A budgeted
- * inference counts its steps, so it is never answered from here. */
+ * A type with variables is kept as a scheme: every later reading takes an
+ * instance with variables of its own.  Nothing inference reads changes while
+ * it runs, and its answers live in the arena it was given until it returns.
+ * A budgeted inference counts its steps, so it is never answered from here. */
 typedef struct HeTypingsMemoValue HeTypingsMemoValue;
 
 /* What a memo entry answers: the types of `get_atom_types`, with or without
@@ -28514,6 +29054,9 @@ typedef struct {
     size_t cap;
     size_t len;
     uint32_t depth;
+    /* Whether a pass types a node's descendants from the leaves up
+     * (type_stamps_type_children). */
+    bool bottom_up;
     Space *space;
     Arena *arena;
 } TypeInferenceMemo;
@@ -28636,6 +29179,26 @@ static Atom **type_inference_types_copy(Atom *const *types, uint32_t count) {
     if (copy)
         memcpy(copy, types, sizeof(*copy) * count);
     return copy;
+}
+
+/* Kept typings as a reader takes them: those with variables as an instance,
+ * in `a`, whose variables are the reader's own. */
+static Atom **type_inference_types_read(Arena *a, Atom *const *types,
+                                        uint32_t count) {
+    Atom **read = type_inference_types_copy(types, count);
+    if (read && !type_inference_types_ground(read, count) &&
+        !cetta_instantiate_frame_terms(a, read, count)) {
+        free(read);
+        return NULL;
+    }
+    return read;
+}
+
+static bool type_inference_types_stored(Atom *const *types, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++)
+        if (!types[i])
+            return false;
+    return true;
 }
 
 static uint32_t get_tuple_value_part_types(Space *s, Arena *a, Atom *atom,
@@ -28923,16 +29486,20 @@ static uint32_t get_atom_types_mode_inferred(Space *s, Arena *a, Atom *atom,
  * operator's declared occurrences, the declarations whose subject it is, and each
  * child's kind and types; none of these changes while the program's
  * declarations stand.  So a term-stable ground expression typed once keeps
- * its ground answers, keyed by its address and checked against the identity
+ * its answers, keyed by its address and checked against the identity
  * and current reset epoch of its arena, which together name one incarnation
  * of the address.  Answers are interned as states, and a node whose head no
  * declaration has as an expression subject is typed by its shape: the state
  * its head, arity and children's kinds and states give, once any node of
- * that shape was typed.  A typing whose arena the evaluator cannot vouch for
- * is not kept, and nothing is kept for a budgeted inference, whose answers
- * depend on the budget left. */
+ * that shape was typed.  Answers with variables are kept as the scheme they
+ * form: `(Cons a Nil)` has the type (List $t) where `a` has none, and each
+ * reader takes an instance of it.  A typing whose arena the evaluator cannot
+ * vouch for is not kept, and nothing is kept for a budgeted inference, whose
+ * answers depend on the budget left. */
 typedef struct {
     uint32_t count;
+    /* Whether the types have variables, numbered by their first occurrence. */
+    bool scheme;
     Atom **types;
     uint64_t hash;
 } TypeStampState;
@@ -29136,7 +29703,7 @@ static bool type_stamps_bind_scope(Space *s) {
         return true;
     /* A declaration holding a state cell is observed afresh by every
      * inference: its typings are kept for no node. */
-    if (space_declarations_hold_identity(s, 0u)) {
+    if (space_declarations_hold_identity(s)) {
         if (store->len || store->state_len || store->symbol_len)
             type_stamps_clear();
         store->space = NULL;
@@ -29172,15 +29739,30 @@ static bool type_stamps_types_ready(void) {
     return true;
 }
 
-/* The state id (index + 1) of a ground typing list, interned; 0 where the
- * list has a variable or the store cannot grow. */
-static uint32_t type_stamps_intern(Atom *const *types, uint32_t count) {
+/* A scheme's variable is named by its place among the scheme's variables and
+ * by its spelling, so that equal schemes also read alike. */
+static Atom *type_stamps_scheme_variable(Arena *dst, Atom *source,
+                                         uint32_t ordinal, void *context) {
+    (void)context;
+    return source->name_key
+        ? NULL
+        : atom_var_like(dst, source,
+              var_id_from_base(((uint64_t)atom_symbol_current_id(source) << 32u) | ordinal));
+}
+
+static Atom *type_stamps_scheme_rewrite(Arena *dst, Atom *source,
+                                        void *context) {
+    return cetta_var_map_get_or_add(context, dst, source,
+                                    type_stamps_scheme_variable, NULL);
+}
+
+/* The state of a typing list whose variables, if it has any, are a scheme's
+ * (type_stamps_intern). */
+static uint32_t type_stamps_intern_types(Atom *const *types, uint32_t count,
+                                         bool scheme) {
     uint64_t hash = type_stamps_mix(UINT64_C(0xcbf29ce484222325), count);
-    for (uint32_t i = 0u; i < count; i++) {
-        if (!types[i] || atom_has_vars(types[i]))
-            return 0u;
+    for (uint32_t i = 0u; i < count; i++)
         hash = type_stamps_mix(hash, atom_hash(types[i]));
-    }
     TypeStampStore *store = &g_type_stamps;
     if (store->state_index_cap) {
         size_t mask = store->state_index_cap - 1u;
@@ -29237,8 +29819,8 @@ static uint32_t type_stamps_intern(Atom *const *types, uint32_t count) {
             }
         }
     }
-    store->states[store->state_len] =
-        (TypeStampState){.count = count, .types = kept, .hash = hash};
+    store->states[store->state_len] = (TypeStampState){
+        .count = count, .scheme = scheme, .types = kept, .hash = hash};
     uint32_t id = ++store->state_len;
     size_t mask = store->state_index_cap - 1u;
     size_t slot = (size_t)hash & mask;
@@ -29248,12 +29830,63 @@ static uint32_t type_stamps_intern(Atom *const *types, uint32_t count) {
     return id;
 }
 
+/* The state id (index + 1) of a typing list, interned; 0 where the store
+ * cannot grow.  A list with variables is interned as the scheme it forms. */
+static uint32_t type_stamps_intern(Atom *const *types, uint32_t count) {
+    bool scheme = false;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (!types[i])
+            return 0u;
+        scheme = scheme || atom_has_vars(types[i]);
+    }
+    if (!scheme)
+        return type_stamps_intern_types(types, count, false);
+    Atom **numbered = type_inference_types_copy(types, count);
+    if (!numbered)
+        return 0u;
+    Arena scratch;
+    arena_init(&scratch);
+    arena_set_runtime_kind(&scratch, CETTA_ARENA_RUNTIME_KIND_SCRATCH);
+    arena_set_hashcons(&scratch, NULL);
+    CettaVarMap variables;
+    cetta_var_map_init(&variables);
+    bool ok = true;
+    for (uint32_t i = 0u; ok && i < count; i++) {
+        numbered[i] = cetta_atom_rewrite_vars(
+            &scratch, types[i], type_stamps_scheme_rewrite, &variables, false);
+        ok = numbered[i] != NULL;
+    }
+    cetta_var_map_free(&variables);
+    uint32_t id = ok ? type_stamps_intern_types(numbered, count, true) : 0u;
+    arena_free(&scratch);
+    free(numbered);
+    return id;
+}
+
+/* The types of `state` as a reader takes them: the store's own, or, of a
+ * scheme, an instance in `a` whose variables are the reader's; NULL where
+ * there is no room for one. */
+static Atom *const *type_stamps_read(Arena *a, const TypeStampState *state) {
+    if (!state->scheme)
+        return state->types;
+    Atom **types = arena_alloc(a, sizeof(*types) * state->count);
+    if (!types)
+        return NULL;
+    memcpy(types, state->types, sizeof(*types) * state->count);
+    return cetta_instantiate_frame_terms(a, types, state->count)
+        ? types : NULL;
+}
+
 /* State `id`'s types, copied into `a`. */
 static bool type_stamps_materialize(Arena *a, uint32_t id, Atom ***out_types,
                                     uint32_t *out_count) {
     const TypeStampState *state = &g_type_stamps.states[id - 1u];
     Atom **types = NULL;
-    if (state->count) {
+    if (state->scheme) {
+        types = type_inference_types_read(a, state->types, state->count);
+        if (!types)
+            return false;
+    } else if (state->count) {
         types = malloc(sizeof(*types) * state->count);
         if (!types)
             return false;
@@ -29374,8 +30007,7 @@ bool space_type_atoms_only_declare(Space *s, SymbolId head) {
     if (!s || head == SYMBOL_ID_NONE)
         return false;
     CETTA_SCOPED_SPACE_DEFINITIONS(declarations, s);
-    ensure_ty_ann_index(s);
-    bool ok = !s->native.ty_idx_dirty && !s->native.ty_idx.has_open_occurrences &&
+    bool ok = ty_ann_index_answers(s) && !s->native.ty_idx.has_open_occurrences &&
         s->native.ty_idx.chains.headless.count == 0u;
     const SpaceHeadChains *chains = &s->native.ty_idx.chains;
     const SpaceHeadChain *chain = ok ? space_head_chains_find(chains, head) : NULL;
@@ -29385,14 +30017,11 @@ bool space_type_atoms_only_declare(Space *s, SymbolId head) {
     return ok && chain != NULL;
 }
 
-bool space_type_atoms_type_no_expression_of(Space *s, SymbolId head) {
-    if (!s || head == SYMBOL_ID_NONE)
-        return false;
+/* Whether no type atom that `s` itself holds types an expression headed by
+ * `head`, or, for SYMBOL_ID_NONE, a closed expression that no symbol heads. */
+static bool space_member_types_no_expression_of(Space *s, SymbolId head) {
     CETTA_SCOPED_SPACE_DEFINITIONS(declarations, s);
-    if (space_has_dependencies(s))
-        return false;
-    ensure_ty_ann_index(s);
-    if (s->native.ty_idx_dirty || s->native.ty_idx.has_open_occurrences ||
+    if (!ty_ann_index_answers(s) || s->native.ty_idx.has_open_occurrences ||
         s->native.ty_idx.chains.headless.count != 0u)
         return false;
     const SpaceHeadChains *chains = &s->native.ty_idx.chains;
@@ -29401,6 +30030,27 @@ bool space_type_atoms_type_no_expression_of(Space *s, SymbolId head) {
          i != SPACE_HEAD_CHAIN_END; i = chains->next[i])
         if (!space_type_chain_declared(s, chains, chain, i))
             return false;
+    return true;
+}
+
+bool space_type_atoms_type_no_expression_of(Space *s, SymbolId head) {
+    return head != SYMBOL_ID_NONE && !space_has_dependencies(s) &&
+        space_member_types_no_expression_of(s, head);
+}
+
+/* Whether no type atom a read of `s` composes, its own or an imported
+ * module's, types a closed expression with this head. */
+static bool space_view_types_no_closed_expression_of(Space *s, SymbolId head) {
+    if (space_has_overlay_base(s) ||
+        !space_member_types_no_expression_of(s, head))
+        return false;
+    uint32_t dependencies = space_dependency_count(s);
+    for (uint32_t d = 0u; d < dependencies; d++) {
+        Space *dependency = space_dependency_at(s, d);
+        if (space_has_overlay_base(dependency) ||
+            !space_member_types_no_expression_of(dependency, head))
+            return false;
+    }
     return true;
 }
 
@@ -29515,8 +30165,7 @@ static bool type_stamps_head_reads_shapes(Space *s, SymbolId head) {
         return false;
     if (known->shapes != TYPE_STAMP_SHAPES_UNKNOWN)
         return known->shapes == TYPE_STAMP_SHAPES_READ;
-    ensure_ty_ann_index(s);
-    bool ok = !s->native.ty_idx_dirty && !s->native.ty_idx.has_open_occurrences &&
+    bool ok = ty_ann_index_answers(s) && !s->native.ty_idx.has_open_occurrences &&
         s->native.ty_idx.chains.headless.count == 0u;
     const SpaceHeadChains *chains = &s->native.ty_idx.chains;
     const SpaceHeadChain *chain = ok ? space_head_chains_find(chains, head) : NULL;
@@ -29537,21 +30186,25 @@ static uint32_t get_atom_types_mode(Space *s, Arena *a, Atom *atom,
                                     bool include_direct_annotations,
                                     CettaTypeInferenceBudget *budget);
 
-/* Whether no type atom of `s` or of a space it depends on can name a
- * literal: every occurrence is chained by its subject's head symbol (a symbol, or
- * an expression headed by one), none headless (a variable or a grounded
- * subject) and none open. */
-static bool type_stamps_atoms_name_no_literal(Space *s, uint32_t depth) {
-    if (!s || depth > 32u || space_has_overlay_base(s) ||
+static bool type_stamps_member_names_no_literal(Space *s) {
+    if (!s || space_has_overlay_base(s) ||
         s->match_backend.kind != SPACE_ENGINE_NATIVE)
         return false;
     ensure_ty_ann_index(s);
-    if (s->native.ty_idx_dirty || s->native.ty_idx.has_open_occurrences ||
-        s->native.ty_idx.chains.headless.count != 0u)
+    return !s->native.ty_idx_dirty && !s->native.ty_idx.has_open_occurrences &&
+        s->native.ty_idx.chains.headless.count == 0u;
+}
+
+/* Whether no type atom of `s` or of a space it depends on can name a
+ * literal: every occurrence is chained by its subject's head symbol (a symbol, or
+ * an expression headed by one), none headless (a variable or a grounded
+ * subject) and none open.  The list of `s` holds the modules of its modules
+ * too (space_equations_may_match_unnamed_head). */
+static bool type_stamps_atoms_name_no_literal(Space *s) {
+    if (!type_stamps_member_names_no_literal(s))
         return false;
     for (uint32_t d = 0u; d < space_dependency_count(s); d++)
-        if (!type_stamps_atoms_name_no_literal(space_dependency_at(s, d),
-                                              depth + 1u))
+        if (!type_stamps_member_names_no_literal(space_dependency_at(s, d)))
             return false;
     return true;
 }
@@ -29568,7 +30221,7 @@ static uint32_t type_stamps_literal_state(Space *s, Arena *a, Atom *child) {
     uint32_t *kept = &store->literal_states[kind];
     if (*kept == 0u) {
         uint32_t id = 0u;
-        if (type_stamps_atoms_name_no_literal(s, 0u)) {
+        if (type_stamps_atoms_name_no_literal(s)) {
             Atom **types = NULL;
             uint32_t count = get_atom_types_mode(s, a, child, &types, true, NULL);
             id = type_stamps_intern(types, count);
@@ -29794,8 +30447,8 @@ int space_type_stamps_types(Space *s, Arena *a, Atom *atom,
     if (!state || !types)
         return -1;
     const TypeStampState *held = &g_type_stamps.states[state - 1u];
-    *types = held->types;
-    return (int)held->count;
+    *types = type_stamps_read(a, held);
+    return *types || held->count == 0u ? (int)held->count : -1;
 }
 
 /* A kept answer: for UNIFY, whether state `state`'s typings unify with
@@ -29813,11 +30466,43 @@ typedef struct TypeStampQuery {
 
 enum { TYPE_STAMP_QUERY_UNIFY = 1u, TYPE_STAMP_QUERY_INSTANCE = 2u };
 
+/* A hash of the first nodes of `type` that the names of its variables do not
+ * change. */
+static uint64_t type_stamps_variant_hash(const Atom *type) {
+    if (!atom_has_vars(type))
+        return atom_hash((Atom *)type);
+    enum { NODES = 32u };
+    const Atom *nodes[NODES] = {type};
+    uint32_t len = 1u;
+    uint64_t hash = 0u;
+    for (uint32_t i = 0u; i < len; i++) {
+        const Atom *node = nodes[i];
+        if (node->kind != ATOM_EXPR || !atom_has_vars(node)) {
+            hash = type_stamps_mix(
+                hash, node->kind == ATOM_VAR ? 0u : atom_hash((Atom *)node));
+            continue;
+        }
+        hash = type_stamps_mix(hash, node->expr.len);
+        for (CettaExprIndex k = 0u; k < node->expr.len && len < NODES; k++)
+            nodes[len++] = node->expr.elems[k];
+    }
+    return hash;
+}
+
 static uint64_t type_stamps_query_hash(uint8_t kind, uint32_t state,
                                        const Atom *formal, const Atom *range) {
     uint64_t hash = type_stamps_mix(type_stamps_mix(kind, state),
-                                    atom_hash((Atom *)formal));
+                                    type_stamps_variant_hash(formal));
     return range ? type_stamps_mix(hash, atom_hash((Atom *)range)) : hash;
+}
+
+/* Whether two types are asked about alike: without a range, whose variables
+ * are the signature's, the names of a type's variables say nothing. */
+static bool type_stamps_query_same_type(const Atom *left, const Atom *right,
+                                        bool ranged) {
+    return ranged || !atom_has_vars(right)
+        ? atom_eq((Atom *)left, (Atom *)right)
+        : atom_alpha_eq((Atom *)left, (Atom *)right);
 }
 
 static TypeStampQuery *type_stamps_query_find(uint8_t kind, uint32_t state,
@@ -29833,7 +30518,7 @@ static TypeStampQuery *type_stamps_query_find(uint8_t kind, uint32_t state,
         TypeStampQuery *query = &store->queries[slot];
         if (query->hash == hash && query->kind == kind &&
             query->state == state &&
-            atom_eq((Atom *)query->formal, (Atom *)formal) &&
+            type_stamps_query_same_type(query->formal, formal, range != NULL) &&
             (range ? query->range &&
                          atom_eq((Atom *)query->range, (Atom *)range)
                    : !query->range))
@@ -29896,11 +30581,14 @@ int space_type_stamps_unifies(Space *s, Arena *a, Atom *atom, Atom *type) {
     if (kept)
         return kept->answer;
     const TypeStampState *held = &g_type_stamps.states[state - 1u];
+    Atom *const *types = type_stamps_read(a, held);
+    if (!types && held->count)
+        return -1;
     int answer = 0;
     for (uint32_t i = 0u; !answer && i < held->count; i++) {
         Bindings bindings;
         bindings_init(&bindings);
-        if (match_types(held->types[i], type, &bindings, a))
+        if (match_types(types[i], type, &bindings, a))
             answer = 1;
         bindings_free(&bindings);
     }
@@ -29927,12 +30615,16 @@ int space_type_stamps_instance(Space *s, Arena *a, Atom *atom, Atom *formal,
         return kept->answer;
     }
     const TypeStampState *held = &g_type_stamps.states[state - 1u];
+    /* The kept instance has variables of its own, as this reading does. */
+    Atom *const *types = type_stamps_read(a, held);
+    if (!types && held->count)
+        return -1;
     uint32_t fits = 0u;
     Atom *found = NULL;
     for (uint32_t i = 0u; fits < 2u && i < held->count; i++) {
         Bindings bindings;
         bindings_init(&bindings);
-        if (match_types(held->types[i], formal, &bindings, a) && ++fits == 1u)
+        if (match_types(types[i], formal, &bindings, a) && ++fits == 1u)
             found = bindings_apply_if_vars(&bindings, a, range);
         bindings_free(&bindings);
     }
@@ -30029,7 +30721,9 @@ void space_type_stamps_record_type(Space *s, Arena *a, Atom *atom,
     (void)a;
     uint32_t arena = 0u;
     uint64_t epoch = 0u;
-    if (!type || !type_stamps_admit(s, atom, NULL, &arena, &epoch) ||
+    /* A type with variables is the inference's to keep. */
+    if (!type || atom_has_vars(type) ||
+        !type_stamps_admit(s, atom, NULL, &arena, &epoch) ||
         (!type_stamps_children_kept(s, atom) &&
          !space_type_atoms_free_below(s, atom)))
         return;
@@ -30071,8 +30765,13 @@ static bool type_stamps_untyped_node(Space *s, const Atom *node) {
 /* Type each expression descendant of `atom` that the store admits and keeps
  * no typing for yet, from the leaves up (get_atom_types_mode records each);
  * false where none needed it.  A node whose shape the store has seen takes
- * that state without inference. */
+ * that state without inference.  One pass types them all: the store keeps no
+ * typing for some, and a pass for each of those would type everything below
+ * it again. */
 static bool type_stamps_type_children(Space *s, Arena *a, Atom *atom) {
+    if (g_type_inference_memo.bottom_up)
+        return false;
+    g_type_inference_memo.bottom_up = true;
     const Space *outer = space_type_stamps_run_enter(s);
     size_t cap = atom->expr.len > 64u ? atom->expr.len : 64u;
     size_t len = 0u, order_len = 0u, order_cap = 0u;
@@ -30149,6 +30848,7 @@ static bool type_stamps_type_children(Space *s, Arena *a, Atom *atom) {
     free(order);
     free(stack);
     space_type_stamps_run_leave(outer);
+    g_type_inference_memo.bottom_up = false;
     return order_len > 0u;
 }
 
@@ -30174,50 +30874,61 @@ static uint32_t get_atom_types_mode(Space *s, Arena *a, Atom *atom,
     uint64_t stamp_epoch = 0u;
     bool stamped = type_stamps_admit(s, atom, budget, &stamp_arena,
                                      &stamp_epoch);
-    TypeStampTransition shape;
-    bool shaped = false;
-    if (stamped) {
-        uint32_t state = type_stamps_node_state(atom, (uint32_t)question,
-                                                stamp_arena, stamp_epoch);
-        if (!state) {
-            shaped = type_stamps_shape(s, a, atom, (uint32_t)question, &shape);
-            /* A child no typing is kept for yet is typed first, bottom up,
-             * so it keeps its state: a node then reads its shape, and a
-             * spine of one shape is inferred at its first cells only. */
-            if (!shaped && atom->expr.len - 1u <= TYPE_STAMP_TRANSITION_ARITY &&
-                type_stamps_head_reads_shapes(s, atom_symbol_current_id(atom->expr.elems[0])) &&
-                type_stamps_type_children(s, a, atom))
-                shaped = type_stamps_shape(s, a, atom, (uint32_t)question,
-                                           &shape);
-            state = shaped ? type_stamps_transition_find(&shape) : 0u;
-            if (state)
-                type_stamps_record(atom, (uint32_t)question, stamp_arena,
-                                   stamp_epoch, state);
-        }
-        uint32_t stamped_count = 0u;
-        if (state && type_stamps_materialize(a, state, out_types,
-                                             &stamped_count)) {
-            cetta_runtime_stats_inc(CETTA_RUNTIME_COUNTER_TYPE_STAMP_HIT);
-            return stamped_count;
-        }
-    }
+    uint32_t state = stamped
+        ? type_stamps_node_state(atom, (uint32_t)question, stamp_arena,
+                                 stamp_epoch)
+        : 0u;
+    /* What the open inference learned of the atom comes before its shape,
+     * which the store may not know for all below it. */
     bool keyed = type_inference_memo_applies(s, a, atom, budget);
-    if (keyed) {
+    if (keyed && !state) {
         TypeInferenceMemoEntry *known = type_inference_memo_find(atom, question);
         if (known) {
-            Atom **types = type_inference_types_copy(known->types, known->count);
+            Atom **types = type_inference_types_read(a, known->types,
+                                                     known->count);
             if (types || !known->count) {
                 *out_types = types;
                 return known->count;
             }
         }
     }
-    bool entered = type_inference_memo_enter(s, a, budget);
+    bool entered = false;
+    TypeStampTransition shape;
+    bool shaped = false;
+    if (stamped && !state) {
+        shaped = type_stamps_shape(s, a, atom, (uint32_t)question, &shape);
+        /* A child no typing is kept for yet is typed first, bottom up,
+         * so it keeps its state: a node then reads its shape, and a
+         * spine of one shape is inferred at its first cells only.  The
+         * inference is entered before, to keep what it learns of those
+         * the store keeps nothing for. */
+        if (!shaped && atom->expr.len - 1u <= TYPE_STAMP_TRANSITION_ARITY &&
+            type_stamps_head_reads_shapes(s, atom_symbol_current_id(atom->expr.elems[0]))) {
+            entered = type_inference_memo_enter(s, a, budget);
+            if (type_stamps_type_children(s, a, atom))
+                shaped = type_stamps_shape(s, a, atom, (uint32_t)question,
+                                           &shape);
+        }
+        state = shaped ? type_stamps_transition_find(&shape) : 0u;
+        if (state)
+            type_stamps_record(atom, (uint32_t)question, stamp_arena,
+                               stamp_epoch, state);
+    }
+    uint32_t stamped_count = 0u;
+    if (state && type_stamps_materialize(a, state, out_types,
+                                         &stamped_count)) {
+        cetta_runtime_stats_inc(CETTA_RUNTIME_COUNTER_TYPE_STAMP_HIT);
+        if (entered)
+            type_inference_memo_leave();
+        return stamped_count;
+    }
+    if (!entered)
+        entered = type_inference_memo_enter(s, a, budget);
     uint32_t count = get_atom_types_mode_inferred(
         s, a, atom, out_types, include_direct_annotations, budget);
     if (keyed && !(cetta_native_memory_failed && cetta_native_memory_failed()) &&
         !g_cetta_typing_stack_fault &&
-        type_inference_types_ground(*out_types, count) &&
+        type_inference_types_stored(*out_types, count) &&
         !type_inference_memo_find(atom, question)) {
         Atom **kept = type_inference_types_copy(*out_types, count);
         TypeInferenceMemoEntry *entry = (kept || !count)
@@ -30233,7 +30944,7 @@ static uint32_t get_atom_types_mode(Space *s, Arena *a, Atom *atom,
         !(cetta_native_memory_failed && cetta_native_memory_failed()) &&
         !g_cetta_typing_stack_fault &&
         (shaped || type_stamps_children_kept(s, atom))) {
-        uint32_t state = type_stamps_intern(*out_types, count);
+        state = type_stamps_intern(*out_types, count);
         if (state) {
             type_stamps_record(atom, (uint32_t)question, stamp_arena,
                                stamp_epoch, state);
@@ -30605,11 +31316,28 @@ static bool he_typings_copy(HeTypings *dst, const HeTypings *src) {
     return true;
 }
 
-static bool he_typings_ground(const HeTypings *list) {
-    for (uint32_t i = 0u; i < list->len; i++)
-        if (!list->items[i].type || atom_has_vars(list->items[i].type))
-            return false;
-    return true;
+/* `dst` (empty) becomes `src` as a reader takes it: typings with variables
+ * as one instance, in `a`, whose variables are the reader's own. */
+static bool he_typings_read(Arena *a, HeTypings *dst, const HeTypings *src) {
+    if (!he_typings_copy(dst, src))
+        return false;
+    bool open = false;
+    for (uint32_t i = 0u; !open && i < dst->len; i++)
+        open = atom_has_vars(dst->items[i].type);
+    if (!open)
+        return true;
+    Atom **types = malloc(sizeof(*types) * dst->len);
+    if (types)
+        for (uint32_t i = 0u; i < dst->len; i++)
+            types[i] = dst->items[i].type;
+    bool ok = types && cetta_instantiate_frame_terms(a, types, dst->len);
+    if (ok)
+        for (uint32_t i = 0u; i < dst->len; i++)
+            dst->items[i].type = types[i];
+    else
+        he_typings_free(dst);
+    free(types);
+    return ok;
 }
 
 static bool he_type_is_function(const Atom *type) {
@@ -30659,24 +31387,26 @@ uint32_t space_direct_supertypes(Space *s, Arena *a, Atom *type, Atom ***out) {
     return he_direct_supertypes(s, a, type, NULL, 0, out, NULL, NULL);
 }
 
-/* Whether the program `s` presents declares a subtype: its own occurrences, the
- * spaces its overlays read through, and its imports. */
+/* Whether `s` declares a subtype, in its own occurrences or in those of the
+ * spaces its overlays read through. The atoms of a source pass no write of
+ * the space, so a space that reads from one may declare some. */
+static inline bool space_member_declares_subtypes(const Space *s) {
+    for (; s; s = s->overlay_base)
+        if (s->declares_subtypes ||
+            s->match_backend.kind == SPACE_ENGINE_SOURCE)
+            return true;
+    return false;
+}
+
+/* Whether the program `s` presents declares a subtype, in `s` or in a module
+ * it imports. */
 bool space_declares_subtypes(const Space *s) {
-    if (!s)
-        return false;
-    if (s->declares_subtypes)
+    if (space_member_declares_subtypes(s))
         return true;
-    if (!s->overlay_base && s->dep_count == 0u)
-        return false;
-    for (const Space *at = s->overlay_base; at; at = at->overlay_base)
-        if (at->declares_subtypes)
-            return true;
     uint32_t dependencies = space_dependency_count(s);
-    for (uint32_t d = 0u; d < dependencies; d++) {
-        const Space *dependency = space_dependency_at(s, d);
-        if (dependency && dependency->declares_subtypes)
+    for (uint32_t d = 0u; d < dependencies; d++)
+        if (space_member_declares_subtypes(space_dependency_at(s, d)))
             return true;
-    }
     return false;
 }
 
@@ -30758,8 +31488,14 @@ static void he_declared_typings(Space *s, Arena *a, Atom *atom, HeTypings *out,
     /* HE's query for a closed expression can instantiate variables
      * in a declaration, including those shared with its result type.
      * Keep the exact declaration service for other languages and for
-     * symbols (in particular the signatures owned by grounded heads). */
-    if (atom->kind == ATOM_EXPR && !atom_has_vars(atom) &&
+     * symbols (in particular the signatures owned by grounded heads).
+     * An expression that no declaration of the program or of its modules
+     * can meet asks none of them; a budget counts the questions. */
+    bool closed = atom->kind == ATOM_EXPR && !atom_has_vars(atom);
+    if (closed && !budget &&
+        space_view_types_no_closed_expression_of(s, atom_head_symbol_id(atom)))
+        return;
+    if (closed &&
         !space_type_atoms_type_no_expression_of(s, atom_head_symbol_id(atom))) {
         Atom *type = atom_var(a, "%he-declared-type");
         Atom *query = atom_expr3(a, atom_symbol_id(a, g_builtin_syms.colon), atom, type);
@@ -31505,12 +32241,12 @@ static void he_atom_typings(Space *s, Arena *a, Atom *atom, HeTypings *out,
         TypeInferenceMemoEntry *known =
             type_inference_memo_find(atom, TYPE_INFERENCE_MEMO_HE_TYPINGS);
         if (known && known->typings &&
-            he_typings_copy(out, &known->typings->typings))
+            he_typings_read(a, out, &known->typings->typings))
             return;
     }
     bool entered = type_inference_memo_enter(s, a, budget);
     he_atom_typings_derived(s, a, atom, out, budget, NULL);
-    if (keyed && !out->exhausted && he_typings_ground(out) &&
+    if (keyed && !out->exhausted &&
         !type_inference_memo_find(atom, TYPE_INFERENCE_MEMO_HE_TYPINGS)) {
         HeTypingsMemoValue *value = calloc(1u, sizeof(*value));
         TypeInferenceMemoEntry *entry =
@@ -31543,9 +32279,7 @@ static void he_atom_typings_derived(Space *s, Arena *a, Atom *atom,
     case ATOM_GROUNDED: {
         Atom *type = get_grounded_type(a, atom);
         if (!atom_is_symbol_id(type, g_builtin_syms.undefined_type))
-            he_typings_push(out, atom_has_vars(type)
-                ? cetta_instantiate_frame_syntax(a, type) : type,
-                false, HE_TYPING_NO_PARENT, budget);
+            he_typings_push(out, type, false, HE_TYPING_NO_PARENT, budget);
         return;
     }
     case ATOM_SYMBOL: {
@@ -32565,9 +33299,7 @@ static bool pattern_vars_unique_rec(const Atom *a, VarId *seen, uint32_t *n,
  * by the eligibility predicate and the revision-keyed view cache.  Cheap: one
  * hashed bucket read + a tiny linearity walk; the cache calls it once per
  * (head, revision), not per reduction. */
-static inline __attribute__((always_inline))
-bool space_dependencies_may_match_known_head(const Space *s,
-                                                    SymbolId head);
+static bool space_dependencies_may_match_known_head(Space *s, SymbolId head);
 
 static Atom *space_single_linear_equation_at(Space *s, SymbolId head,
                                              CettaIndex *logical_index) {
@@ -32863,6 +33595,63 @@ static bool prepared_register_compile_guarded_step(
     return true;
 }
 
+typedef struct {
+    SymbolId head;
+    CettaExprLen arity;
+    SymbolId result;
+    bool found;
+} SpaceArrowSignatureRead;
+
+static bool space_annotation_declares(const Atom *annotation, SymbolId head) {
+    return annotation && annotation->kind == ATOM_EXPR &&
+        annotation->expr.len == 3u &&
+        atom_is_symbol_id(annotation->expr.elems[0], g_builtin_syms.colon) &&
+        atom_is_symbol_id(annotation->expr.elems[1], head);
+}
+
+static bool space_annotation_declares_arrow(
+        const Atom *annotation, const SpaceArrowSignatureRead *read) {
+    if (!space_annotation_declares(annotation, read->head))
+        return false;
+    const Atom *type = annotation->expr.elems[2];
+    return type && type->kind == ATOM_EXPR &&
+        type->expr.len >= 2u && type->expr.len - 2u == read->arity &&
+        atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow) &&
+        (read->result == SYMBOL_ID_NONE ||
+         atom_is_symbol_id(type->expr.elems[type->expr.len - 1u],
+                           read->result));
+}
+
+static SpaceDeclarationVisit space_read_arrow_signature(
+        Space *holder, AtomId annotation_id, void *context) {
+    SpaceArrowSignatureRead *read = context;
+    const TermUniverse *universe = holder->native.universe;
+    AtomId subject_id = CETTA_ATOM_ID_NONE;
+    AtomId type_id = CETTA_ATOM_ID_NONE;
+    if (space_type_annotation_child_ids_at_id(
+            holder, annotation_id, &subject_id, &type_id) &&
+        tu_hdr(universe, subject_id) &&
+        tu_kind(universe, subject_id) == ATOM_SYMBOL &&
+        tu_sym(universe, subject_id) == read->head &&
+        tu_hdr(universe, type_id) &&
+        tu_kind(universe, type_id) == ATOM_EXPR &&
+        tu_arity(universe, type_id) >= 2u &&
+        tu_arity(universe, type_id) - 2u == read->arity &&
+        tu_head_sym(universe, type_id) == g_builtin_syms.arrow) {
+        read->found = read->result == SYMBOL_ID_NONE;
+        if (!read->found) {
+            AtomId range = tu_child(universe, type_id, read->arity + 1u);
+            read->found = tu_hdr(universe, range) &&
+                tu_kind(universe, range) == ATOM_SYMBOL &&
+                tu_sym(universe, range) == read->result;
+        }
+    } else {
+        read->found = space_annotation_declares_arrow(
+            term_universe_get_atom(universe, annotation_id), read);
+    }
+    return read->found ? SPACE_DECLARATION_STOP : SPACE_DECLARATION_NEXT;
+}
+
 /* Whether one member of a composed read declares `head` with an arrow type
  * of the call arity: the space's declarations, or with `own_only` those that
  * are not imported atoms. A named result restricts the range. */
@@ -32870,81 +33659,20 @@ static bool space_member_has_arrow_signature(Space *s, SymbolId head,
                                              CettaExprLen arity,
                                              bool own_only,
                                              SymbolId result) {
-    if (space_has_overlay_base(s)) {
-        CettaCount logical_len = space_length64(s);
-        for (CettaIndex i = own_only ? space_imported_length(s) : 0u;
-             i < logical_len; i++) {
-            Atom *annotation = space_get_at64(s, i);
-            if (!annotation || annotation->kind != ATOM_EXPR ||
-                annotation->expr.len != 3u ||
-                !atom_is_symbol_id(annotation->expr.elems[0],
-                                   g_builtin_syms.colon) ||
-                !atom_is_symbol_id(annotation->expr.elems[1], head)) {
-                continue;
-            }
-            Atom *type = annotation->expr.elems[2];
-            if (type && type->kind == ATOM_EXPR &&
-                type->expr.len >= 2u && type->expr.len - 2u == arity &&
-                atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow) &&
-                (result == SYMBOL_ID_NONE ||
-                 atom_is_symbol_id(type->expr.elems[type->expr.len - 1u],
-                                   result))) {
-                return true;
-            }
-        }
-    } else {
-        ensure_ty_ann_index(s);
-        const SpaceHeadChains *index = &s->native.ty_idx.chains;
-        const SpaceHeadChain *chain = space_head_chains_find(index, head);
-        for (uint32_t i = chain ? chain->first : SPACE_HEAD_CHAIN_END;
-             i != SPACE_HEAD_CHAIN_END; i = index->next[i]) {
-            if (own_only && index->atom_indices[i] < s->imported_len)
-                continue;
-            AtomId annotation_id = space_indexed_occurrence_atom_id(
-                s, index->atom_indices, index->atom_ids, i);
-            AtomId subject_id = CETTA_ATOM_ID_NONE;
-            AtomId type_id = CETTA_ATOM_ID_NONE;
-            if (space_type_annotation_child_ids_at_id(
-                    s, annotation_id, &subject_id, &type_id) &&
-                tu_hdr(s->native.universe, subject_id) &&
-                tu_kind(s->native.universe, subject_id) == ATOM_SYMBOL &&
-                tu_sym(s->native.universe, subject_id) == head &&
-                tu_hdr(s->native.universe, type_id) &&
-                tu_kind(s->native.universe, type_id) == ATOM_EXPR &&
-                tu_arity(s->native.universe, type_id) >= 2u &&
-                tu_arity(s->native.universe, type_id) - 2u == arity &&
-                tu_head_sym(s->native.universe, type_id) ==
-                    g_builtin_syms.arrow) {
-                if (result == SYMBOL_ID_NONE)
-                    return true;
-                AtomId range = tu_child(s->native.universe, type_id, arity + 1u);
-                if (tu_hdr(s->native.universe, range) &&
-                    tu_kind(s->native.universe, range) == ATOM_SYMBOL &&
-                    tu_sym(s->native.universe, range) == result)
-                    return true;
-                continue;
-            }
-
-            Atom *annotation = space_indexed_occurrence_atom(
-                s, index->atom_indices, index->atom_ids, i);
-            if (!annotation || annotation->kind != ATOM_EXPR ||
-                annotation->expr.len != 3u ||
-                !atom_is_symbol_id(annotation->expr.elems[0],
-                                   g_builtin_syms.colon) ||
-                !atom_is_symbol_id(annotation->expr.elems[1], head)) {
-                continue;
-            }
-            Atom *type = annotation->expr.elems[2];
-            if (type && type->kind == ATOM_EXPR &&
-                type->expr.len >= 2u && type->expr.len - 2u == arity &&
-                atom_is_symbol_id(type->expr.elems[0], g_builtin_syms.arrow) &&
-                (result == SYMBOL_ID_NONE ||
-                 atom_is_symbol_id(type->expr.elems[type->expr.len - 1u],
-                                   result))) {
-                return true;
-            }
-        }
+    if (s->match_backend.kind == SPACE_ENGINE_SOURCE)
+        return space_source_declares_type(s, head, &arity, result);
+    SpaceArrowSignatureRead read = {
+        .head = head, .arity = arity, .result = result};
+    CettaIndex first = own_only ? space_imported_length(s) : 0u;
+    CettaIndex end = space_length64(s);
+    if (space_declarations_indexed(s)) {
+        (void)space_visit_declarations(s, head, NULL, first, end,
+                                       space_read_arrow_signature, &read);
+        return read.found;
     }
+    for (CettaIndex i = first; i < end; i++)
+        if (space_annotation_declares_arrow(space_get_at64(s, i), &read))
+            return true;
     return false;
 }
 
@@ -33036,60 +33764,90 @@ bool space_head_has_arrow_signature(Space *s, SymbolId head,
         : space_memoized_declared_arrow(s, head, arity, SYMBOL_ID_NONE);
 }
 
+typedef struct {
+    SymbolId head;
+    bool found;
+} SpaceDeclaredHeadRead;
+
+static SpaceDeclarationVisit space_read_declared_head(
+        Space *holder, AtomId annotation_id, void *context) {
+    SpaceDeclaredHeadRead *read = context;
+    const TermUniverse *universe = holder->native.universe;
+    AtomId subject_id = CETTA_ATOM_ID_NONE;
+    AtomId type_id = CETTA_ATOM_ID_NONE;
+    read->found =
+        (space_type_annotation_child_ids_at_id(
+             holder, annotation_id, &subject_id, &type_id) &&
+         tu_hdr(universe, subject_id) &&
+         tu_kind(universe, subject_id) == ATOM_SYMBOL &&
+         tu_sym(universe, subject_id) == read->head) ||
+        space_annotation_declares(
+            term_universe_get_atom(universe, annotation_id), read->head);
+    return read->found ? SPACE_DECLARATION_STOP : SPACE_DECLARATION_NEXT;
+}
+
 /* Whether one member of a composed read declares a type for `head`. */
 static bool space_member_declares_type(Space *s, SymbolId head,
                                        bool own_only) {
-    if (space_has_overlay_base(s)) {
-        CettaCount logical_len = space_length64(s);
-        for (CettaIndex i = own_only ? space_imported_length(s) : 0u;
-             i < logical_len; i++) {
-            Atom *annotation = space_get_at64(s, i);
-            if (annotation && annotation->kind == ATOM_EXPR &&
-                annotation->expr.len == 3u &&
-                atom_is_symbol_id(annotation->expr.elems[0],
-                                  g_builtin_syms.colon) &&
-                atom_is_symbol_id(annotation->expr.elems[1], head))
-                return true;
-        }
-        return false;
+    if (s->match_backend.kind == SPACE_ENGINE_SOURCE)
+        return space_source_declares_type(s, head, NULL, SYMBOL_ID_NONE);
+    CettaIndex first = own_only ? space_imported_length(s) : 0u;
+    CettaIndex end = space_length64(s);
+    if (space_declarations_indexed(s)) {
+        SpaceDeclaredHeadRead read = {.head = head};
+        (void)space_visit_declarations(s, head, NULL, first, end,
+                                       space_read_declared_head, &read);
+        return read.found;
     }
-    ensure_ty_ann_index(s);
-    const SpaceHeadChains *index = &s->native.ty_idx.chains;
-    const SpaceHeadChain *chain = space_head_chains_find(index, head);
-    for (uint32_t i = chain ? chain->first : SPACE_HEAD_CHAIN_END;
-         i != SPACE_HEAD_CHAIN_END; i = index->next[i]) {
-        if (own_only && index->atom_indices[i] < s->imported_len)
-            continue;
-        AtomId annotation_id = space_indexed_occurrence_atom_id(
-            s, index->atom_indices, index->atom_ids, i);
-        AtomId subject_id = CETTA_ATOM_ID_NONE;
-        AtomId type_id = CETTA_ATOM_ID_NONE;
-        if (space_type_annotation_child_ids_at_id(
-                s, annotation_id, &subject_id, &type_id) &&
-            tu_hdr(s->native.universe, subject_id) &&
-            tu_kind(s->native.universe, subject_id) == ATOM_SYMBOL &&
-            tu_sym(s->native.universe, subject_id) == head)
+    for (CettaIndex i = first; i < end; i++)
+        if (space_annotation_declares(space_get_at64(s, i), head))
             return true;
-        Atom *annotation = space_indexed_occurrence_atom(
-            s, index->atom_indices, index->atom_ids, i);
-        if (annotation && annotation->kind == ATOM_EXPR &&
-            annotation->expr.len == 3u &&
-            atom_is_symbol_id(annotation->expr.elems[0],
-                              g_builtin_syms.colon) &&
-            atom_is_symbol_id(annotation->expr.elems[1], head))
-            return true;
-    }
     return false;
 }
 
+/* A call asks its head's equations and types of every module the program
+ * imports.  An answer stands while the importer's equations and declarations
+ * do: a change in a module advances the importer's revisions as well.  An
+ * answer read while memory was refused may rest on an incomplete index and is
+ * not kept. */
+typedef struct {
+    SpaceTheoryToken theory;
+    SymbolId head;
+    bool found;
+} SpaceHeadAnswer;
+
+enum { SPACE_HEAD_ANSWER_SLOTS = 256u };
+
+typedef bool (*SpaceMemberQuestion)(Space *member, SymbolId head);
+
+static bool space_dependencies_answer(Space *s, SymbolId head,
+                                      SpaceHeadAnswer *answers, uint32_t slots,
+                                      SpaceMemberQuestion question) {
+    uint32_t dependencies = space_dependency_count(s);
+    if (dependencies == 0u)
+        return false;
+    SpaceHeadAnswer *known = &answers[symbol_id_mix(head) & (slots - 1u)];
+    if (known->head == head && space_theory_token_matches_live_space(known->theory, s))
+        return known->found;
+    SpaceTheoryToken theory = space_theory_token(s);
+    bool found = false;
+    for (uint32_t d = 0u; d < dependencies && !found; d++)
+        found = question(space_dependency_at(s, d), head);
+    if (space_theory_token_cacheable(theory) &&
+        !(cetta_native_memory_failed && cetta_native_memory_failed()))
+        *known = (SpaceHeadAnswer){.theory = theory, .head = head, .found = found};
+    return found;
+}
+
+static bool space_module_declares_type(Space *module, SymbolId head) {
+    return space_member_declares_type(module, head, true);
+}
+
 static bool space_head_declares_stored_type_unlocked(Space *s, SymbolId head) {
-    if (space_member_declares_type(s, head, false))
-        return true;
-    for (uint32_t d = 0u; d < space_dependency_count(s); d++) {
-        if (space_member_declares_type(space_dependency_at(s, d), head, true))
-            return true;
-    }
-    return false;
+    static _Thread_local SpaceHeadAnswer answers[SPACE_HEAD_ANSWER_SLOTS];
+    return space_member_declares_type(s, head, false) ||
+        space_dependencies_answer(s, head, answers, SPACE_HEAD_ANSWER_SLOTS,
+                                  space_module_declares_type);
 }
 
 bool space_head_declares_stored_type(Space *s, SymbolId head) {
@@ -34525,14 +35283,17 @@ static bool space_member_has_graded_equations(Space *space) {
     return false;
 }
 
+static bool space_module_has_graded_equations(Space *module, SymbolId head) {
+    (void)head;
+    return space_member_has_graded_equations(module);
+}
+
 bool space_has_graded_equations(Space *space) {
     CETTA_SCOPED_SPACE_DEFINITIONS(observation, space);
-    if (space_member_has_graded_equations(space)) return true;
-    uint32_t dependencies = space_dependency_count(space);
-    for (uint32_t d = 0u; d < dependencies; d++)
-        if (space_member_has_graded_equations(space_dependency_at(space, d)))
-            return true;
-    return false;
+    static _Thread_local SpaceHeadAnswer answer[1];
+    return space_member_has_graded_equations(space) ||
+        space_dependencies_answer(space, SYMBOL_ID_NONE, answer, 1u,
+                                  space_module_has_graded_equations);
 }
 
 static bool space_member_equations_may_match_known_head(Space *s,
@@ -34564,21 +35325,6 @@ bool space_directional_rules_may_match_general(Space *s, SymbolId head) {
     for (uint32_t i = 0u; i < space_dependency_count(s); ++i)
         if (space_member_directional_rules_may_match(space_dependency_at(s, i), head))
             return true;
-    return false;
-}
-
-/* Whether a module that `s` imports may define `head`.  A dependency's
- * imported atoms belong to the modules `s` reads anyway, so its whole space
- * is consulted. */
-static inline __attribute__((always_inline))
-bool space_dependencies_may_match_known_head(const Space *s,
-                                                    SymbolId head) {
-    uint32_t dependencies = space_dependency_count(s);
-    for (uint32_t d = 0u; d < dependencies; d++) {
-        if (space_member_equations_may_match_known_head(
-                space_dependency_at(s, d), head))
-            return true;
-    }
     return false;
 }
 
@@ -34624,14 +35370,30 @@ bool space_equations_may_match_unnamed_head(Space *s) {
     return false;
 }
 
-bool space_equations_may_match_known_head_view(Space *space, SymbolId head) {
+/* Whether a module that `s` imports may define `head`.  A dependency's
+ * imported atoms belong to the modules `s` reads anyway, so its whole space
+ * is consulted. */
+static bool space_dependencies_may_match_known_head(Space *s, SymbolId head) {
+    static _Thread_local SpaceHeadAnswer answers[SPACE_HEAD_ANSWER_SLOTS];
+    return space_dependencies_answer(
+        s, head, answers, SPACE_HEAD_ANSWER_SLOTS,
+        space_member_equations_may_match_known_head);
+}
+
+bool space_rules_may_match_known_head_view(Space *space, SymbolId head,
+                                           unsigned admitted_forms) {
     CETTA_SCOPED_SPACE_DEFINITIONS(observation, space);
-    if (space_equations_may_match_known_head(space, head)) return true;
+    if (space_rules_may_match_known_head(space, head, admitted_forms)) return true;
     if (!space_has_graded_equations(space)) return false;
     SpaceEquationCursor cursor;
     SpaceEquationOccurrenceId occurrence;
-    if (!space_equation_cursor_init_view(space, head, true, &cursor)) return true;
+    if (!space_rule_cursor_init_view(space, head, admitted_forms, true, &cursor)) return true;
     return space_equation_cursor_next(&cursor, &occurrence) != SPACE_EQUATION_CURSOR_END;
+}
+
+bool space_equations_may_match_known_head_view(Space *space, SymbolId head) {
+    return space_rules_may_match_known_head_view(space, head,
+                                                 CETTA_RULE_SYNTAX_ORDINARY);
 }
 
 bool space_equations_may_match_known_head(Space *s, SymbolId head) {

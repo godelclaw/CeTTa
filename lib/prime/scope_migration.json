@@ -84,9 +84,9 @@
     {
       "source": "fs.metta",
       "output": "fs.metta",
-      "source_sha256": "34d2bd265cb01447e510241e3851b33f81a263a7ec49abf523b99ecdd07f0bf0",
-      "output_sha256": "496e620ef1ba4f699ca49059ad5f11bcf6890a8c09a9abc8918f9e895a4aaee7",
-      "edits": 92,
+      "source_sha256": "95993607889c60f189ac9b8ec12cf27a26da2cb84928ee35eae4335f58ec6388",
+      "output_sha256": "0b0ec77c2b083c3370c1ead07c4eec30a7c95a176e909e382493878833c0b85b",
+      "edits": 95,
       "code_diagnostics": 0
     },
     {
@@ -99,8 +99,8 @@
     {
       "source": "gslt_execution_contracts.metta",
       "output": "gslt_execution_contracts.metta",
-      "source_sha256": "969c688cf96b5c71b6c8e2369cabfccc531419e4c7d09c756e0d5b69a46bffc3",
-      "output_sha256": "b0985ff480e2d812d3dcfac41b8a4b2319cbc908ad166a3285736be359bee044",
+      "source_sha256": "6d54a0745bc7d7bc75237cafd8724b513b3390580650b954ccf6205c39ecb1a6",
+      "output_sha256": "67b989cefba8645c056e344533db9a93192e31e3eae3a15af66701dcc529e41c",
       "edits": 4,
       "code_diagnostics": 0
     },
@@ -209,15 +209,15 @@
     {
       "source": "lang.metta",
       "output": "lang.metta",
-      "source_sha256": "6cb0b9fc952f1b4beb748b5e1b1dd89dc1c9e91ca7d416c308b7f30c00137c4e",
+      "source_sha256": "c6d765d5cde7bcfd82fb7a7aa79745b738bb8b9640291cdd2541bc7d98e76800",
       "output_sha256": "c95cc94f088a4cbafd1eb2fd922e44300461eedebd9ca52b81cdf74316613bc6",
       "authored": true
     },
     {
       "source": "langdef.metta",
       "output": "langdef.metta",
-      "source_sha256": "4d768f2ad5a8ae177108901a63db97c3ff5dd540f7effeb14713b33f84271484",
-      "output_sha256": "03f12ece94c12fa5e97cf24e83faee56ff0b5b3e9c528d0b84ac09a19a365788",
+      "source_sha256": "cbd797590a1928628244a0c604667cf2a981ae626f9da161b4e23dab7dfbf2c3",
+      "output_sha256": "127d8d3b150b1003e1c70e29b118f699a5421fdab4edde236379bcf104e8be5c",
       "authored": true
     },
     {
@@ -364,7 +364,7 @@
     {
       "source": "list.metta",
       "output": "list.metta",
-      "source_sha256": "ececa3d0a244f93833c0020826d9a812c6077bc5ae36b0c6a0ffd9d4f9d00cf6",
+      "source_sha256": "a7a23201f13b16273f368e3d246951adf20364148abc3397ee8b012d54509a7b",
       "output_sha256": "8cbfb71d44871def9d1af8b406d0fc45666b4b64f8fc285c5cde2183921814af",
       "authored": true
     },
@@ -623,9 +623,9 @@
     {
       "source": "system.metta",
       "output": "system.metta",
-      "source_sha256": "9c615ad40b9a620faa82fc0c0069c6c4ad594c57d7c1eeec893b111b91019010",
-      "output_sha256": "632cc28475425e2ef9009122c9dcd4d77cd517b712714f9669a362ed46c758ee",
-      "edits": 38,
+      "source_sha256": "0d2eed814620cc8bedc574da5ffe98a9be8fc9896fda463890f01561fd43906c",
+      "output_sha256": "df3ed63de1d6705e3c5c4d8541ca68e396d98d1785a43c6dd862dba81a5bfe0b",
+      "edits": 40,
       "code_diagnostics": 0
     },
     {
@@ -817,7 +817,7 @@
     {
       "source": "syntax.metta",
       "generator": "library_spelling.py",
-      "output_sha256": "c20b01c7aa358072a38a3c028dfa65db6ba039a2ea11848e5cb622c0c6372540"
+      "output_sha256": "eaa374c278ca694f918cc8069cb608701dec6dc7248d81aaa2c11ec29fd5c62c"
     },
     {
       "source": "tar.metta",
@@ -827,7 +827,7 @@
     {
       "source": "tcalc.metta",
       "generator": "library_spelling.py",
-      "output_sha256": "eb0a748a9370622a15de96a45d1b9b590942410f308f38116984f8451a339b39"
+      "output_sha256": "dffe3c86bc0509eefa7241fd3f9128de404567928e4e82d9ebe2fa15384ff852"
     },
     {
       "source": "toml.metta",

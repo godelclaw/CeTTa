@@ -160,7 +160,7 @@ def check_guard_visits(head):
             "(= (change-op) (let $_ (add-atom &self (= (> 8 7) False)) True))",
             "!(g (collapse (transform &s (, (let True (> 8 7)) (let True (change-op))) old)))",
             "!(g (collapse (> 8 7)))",
-        ], ["(g ())", "(g (true false))"], (0, 2)),
+        ], ["(g (old))", "(g (true false))"], (0, 2)),
     ]:
         trace = []
         code, actual, _ = run(head + probe, False, trace)

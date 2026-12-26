@@ -87,10 +87,10 @@ def main():
     expression = "!(+ 1 2)"
     ordinary = run(["--translate", "--lang", "he", "--lang", "petta"], expression)
     versioned = run(["--translate", "--lang", "he@0.2.10", "--lang", "petta@stable-fixed"], expression)
-    # Translation is between two rhocalc or two tcalc endpoints. HE/PeTTa
-    # endpoint selection must still reach that same boundary; versioning does
-    # not add a translator.
-    assert ordinary[0] == 2 and b"requires two rhocalc endpoints or two tcalc endpoints" in ordinary[2]
+    # --translate knows rhocalc and tcalc. A selection of HE and PeTTa must
+    # still reach that same boundary; versioning does not add a translator.
+    assert ordinary[0] == 2 and \
+        b"requires two rhocalc endpoints or two tcalc endpoints" in ordinary[2], ordinary
     assert versioned == ordinary, (ordinary, versioned)
     checks += 1
     refused = run(["--translate", "--lang", "he@0.2.10", "--lang", "petta@9"], expression)

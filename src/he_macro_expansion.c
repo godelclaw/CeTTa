@@ -18,6 +18,10 @@ bool he_macro_signature(Space *space, Atom *call, HeMacroArgument *arguments,
         !eval_current_language_id ||
         eval_current_language_id() != CETTA_LANGUAGE_HE)
         return false;
+    /* A value HE has evaluated is no call, though its head may have become
+     * a definition since. */
+    if (atom_is_he_evaluated(call))
+        return false;
     CettaExprLen arity = call->expr.len - 1u;
     SymbolId head = atom_symbol_current_id(call->expr.elems[0]);
     /* The index answers first whether the head declares any type. */
@@ -113,6 +117,8 @@ static bool he_minimal_fold_has_var_id(
     const Atom *atom, VarId id, uint32_t depth) {
     if (atom->kind == ATOM_VAR)
         return var_id_eq(atom->var_id, id);
+    if (!atom_has_vars(atom))
+        return false;
     if (atom->kind != ATOM_EXPR || depth > HE_MINIMAL_FOLD_MAX_DEPTH)
         return atom->kind == ATOM_EXPR;
     for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {

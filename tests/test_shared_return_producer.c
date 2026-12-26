@@ -2831,7 +2831,8 @@ static void test_prepared_native_continuation(void) {
         "(+ $sum (__cetta_lib_json_parse_v1 $n))) $sum))")));
     /* HE casts a native's answer at the operation's formal, which a
      * refusal after the native ran could not hand over: such a program is
-     * not prepared, and the evaluator runs it. */
+     * not prepared, and the evaluator runs it.  HE's equality is typed, so
+     * the program is compiled without total structural equality. */
     {
         CettaLibraryContext *he = calloc(1u, sizeof(*he));
         assert(he);

@@ -24,8 +24,8 @@
                               meanwhile)))
 (= (acts names $n) (add-atom (atom_concat "&new" $n) $n))
 (= (acts requests $n) (let (io:pending $id) (io:submit (timer:after 600000)) (io:cancel $id)))
-!(println! (names (collapse (hyperpose ((over names (reads)) (goes-on names 40000))))))
-!(println! (requests (collapse (hyperpose ((over requests (asks)) (goes-on requests 40000))))))
+!(println! (names (collapse (hyperpose ((over names (reads)) (goes-on names 400000))))))
+!(println! (requests (collapse (hyperpose ((over requests (asks)) (goes-on requests 400000))))))
 
 ; Another transaction cancels one of them and says so in a space: it sees both or neither.
 !(bind! &left (new-space))

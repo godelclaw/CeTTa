@@ -1,5 +1,8 @@
 #include "petta_semantics.h"
+#include "binding/frame_identity_census.h"
+#include "eval.h"
 #include "petta_numeric.h"
+#include "petta_prelude.h"
 #include "tensor_dense_v1.h"
 
 int cetta_dense_tensor_v1_compare(const CettaDenseTensorV1 *, const CettaDenseTensorV1 *) __attribute__((weak));
@@ -146,6 +149,7 @@ typedef struct {
     SymbolId forall;
     SymbolId maplist;
     SymbolId foldl;
+    SymbolId transform;
     SymbolId id;
     SymbolId append;
     SymbolId cons;
@@ -495,6 +499,7 @@ static const PeTTaSymbolIds *petta_symbol_ids_refresh(void) {
         ids.forall = symbol_intern_cstr(g_symbols, "forall");
         ids.maplist = symbol_intern_cstr(g_symbols, "maplist");
         ids.foldl = symbol_intern_cstr(g_symbols, "foldl");
+        ids.transform = symbol_intern_cstr(g_symbols, "transform");
         ids.id = symbol_intern_cstr(g_symbols, "id");
         ids.append = symbol_intern_cstr(g_symbols, "append");
         ids.cons = symbol_intern_cstr(g_symbols, "cons");
@@ -630,8 +635,104 @@ bool petta_semantics_cons_shape_facts_current(
                symbol_table_instance_id(g_symbols);
 }
 
-PeTTaForm petta_semantics_form(SymbolId head) {
+PeTTaForm petta_semantics_table_form(SymbolId head) {
     return petta_form_lookup_ids(petta_symbol_ids(), head);
+}
+
+static PeTTaForm petta_form_in_language(PeTTaForm form, SymbolId head) {
+    if (form == PETTA_FORM_NONE || !eval_current_language_id ||
+        eval_current_language_id() != CETTA_LANGUAGE_HE ||
+        symbol_id_is_builtin_for(head, CETTA_LANGUAGE_HE))
+        return form;
+    switch (form) {
+    /* HE's library defines functions of these names. */
+    case PETTA_FORM_STREAM_UNIQUE:
+    case PETTA_FORM_STREAM_UNION:
+    case PETTA_FORM_STREAM_INTERSECTION:
+    case PETTA_FORM_STREAM_SUBTRACTION:
+        return form;
+    default:
+        return PETTA_FORM_NONE;
+    }
+}
+
+PeTTaForm petta_semantics_form(SymbolId head) {
+    return petta_form_in_language(petta_semantics_table_form(head), head);
+}
+
+CettaExprIndex petta_semantics_own_body(const Atom *form) {
+    if (!form || form->kind != ATOM_EXPR || form->expr.len < 2u ||
+        form->expr.elems[0]->kind != ATOM_SYMBOL)
+        return 0u;
+    const CettaExprLen nargs = form->expr.len - 1u;
+    const SymbolId head = atom_symbol_current_id(form->expr.elems[0]);
+    switch (petta_semantics_form(head)) {
+    case PETTA_FORM_CATCH:
+    case PETTA_FORM_EVAL:
+    case PETTA_FORM_FORALL:
+        return 1u;
+    case PETTA_FORM_LAMBDA:
+        return nargs == 2u ? 2u : 0u;
+    case PETTA_FORM_MAP_ATOM:
+        return nargs == 3u ? 3u : 0u;
+    case PETTA_FORM_FOLDALL: {
+        /* The arguments of another call are evaluated before the fold. */
+        const Atom *generator = nargs >= 2u ? form->expr.elems[2] : NULL;
+        if (!generator || generator->kind != ATOM_EXPR ||
+            generator->expr.len == 0u ||
+            generator->expr.elems[0]->kind != ATOM_SYMBOL)
+            return 0u;
+        const SymbolId called =
+            atom_symbol_current_id(generator->expr.elems[0]);
+        return called == g_builtin_syms.match ||
+                       called == g_builtin_syms.let ||
+                       called == g_builtin_syms.let_star
+            ? 2u : 0u;
+    }
+    default:
+        break;
+    }
+    if (head == g_builtin_syms.once || head == g_builtin_syms.collapse ||
+        head == g_builtin_syms.hyperpose || head == g_builtin_syms.evalc ||
+        head == g_builtin_syms.petta_transaction)
+        return 1u;
+    if (head == g_builtin_syms.petta_with_mutex)
+        return nargs == 2u ? 2u : 0u;
+    if (head == petta_symbol_ids()->transform)
+        return nargs == 3u || nargs == 4u ? 2u : 0u;
+    if (head == g_builtin_syms.filter_atom)
+        return nargs == 3u ? 3u : 0u;
+    if (head == g_builtin_syms.foldl_atom)
+        return nargs == 5u ? 5u : 0u;
+    return 0u;
+}
+
+bool petta_semantics_may_cut(const Atom *code, uint32_t limit) {
+    const Atom *work[64];
+    size_t len = 0u;
+    if (code && code->kind == ATOM_EXPR)
+        work[len++] = code;
+    while (len > 0u) {
+        const Atom *at = work[--len];
+        if (limit-- == 0u)
+            return true;
+        if (at->expr.len == 0u)
+            continue;
+        const Atom *head = at->expr.elems[0];
+        if (head->kind == ATOM_SYMBOL &&
+            petta_semantics_form(atom_symbol_current_id(head)) ==
+                PETTA_FORM_CUT)
+            return true;
+        const CettaExprIndex own = petta_semantics_own_body(at);
+        for (CettaExprIndex i = 0u; i < at->expr.len; i++) {
+            if (at->expr.elems[i]->kind != ATOM_EXPR || (own && i == own))
+                continue;
+            if (len == sizeof(work) / sizeof(*work))
+                return true;
+            work[len++] = at->expr.elems[i];
+        }
+    }
+    return false;
 }
 
 bool petta_semantics_special_form_reads(SymbolId head, CettaExprLen nargs) {
@@ -685,7 +786,7 @@ PeTTaForm petta_semantics_form_and_native_library(
     if (native_library_out)
         *native_library_out = petta_runtime_head_is_library(
             petta_runtime_head_raw(ids, head), head);
-    return petta_form_lookup_ids(ids, head);
+    return petta_form_in_language(petta_form_lookup_ids(ids, head), head);
 }
 
 PeTTaNamedArity petta_semantics_named_arity(
@@ -1078,7 +1179,8 @@ Atom *petta_semantics_list_error(Arena *arena, SymbolId operation,
         context = petta_semantics_predicate_context(arena, "system", "msort", 2);
     else if (operation == g_builtin_syms.petta_sort)
         context = petta_semantics_predicate_context(arena, "system", "sort", 2);
-    else if (form == PETTA_FORM_LIST_TO_SET || form == PETTA_FORM_APPEND)
+    else if (form == PETTA_FORM_LIST_TO_SET || form == PETTA_FORM_APPEND ||
+             operation == g_builtin_syms.unique_atom)
         context = petta_error_unbound_context(arena);
     else
         return NULL;
@@ -1327,18 +1429,6 @@ Atom *petta_semantics_space_read_error(Arena *arena, Atom *location,
     return petta_semantics_space_atom_error(arena, location, pattern);
 }
 
-/* The elements of the list `value` spells, in order, whatever its form: a
- * list value, an expression, cons cells, or a list pattern with a rest, each
- * ending in the next.  `end` is where the walk stopped when the list is not
- * proper: a variable (a partial list) or another atom (an improper one). */
-typedef enum {
-    PETTA_LIST_WALK_PROPER = 0,
-    PETTA_LIST_WALK_PARTIAL,
-    PETTA_LIST_WALK_IMPROPER,
-    PETTA_LIST_WALK_NONE,
-    PETTA_LIST_WALK_CAPACITY,
-} PeTTaListWalk;
-
 static bool petta_list_walk_push(Arena *arena, Atom ***items, size_t *count,
                                  size_t *capacity, Atom *item) {
     if (*count == *capacity) {
@@ -1357,9 +1447,9 @@ static bool petta_list_walk_push(Arena *arena, Atom ***items, size_t *count,
     return true;
 }
 
-static PeTTaListWalk petta_list_walk(Arena *arena, Atom *value,
-                                     Atom ***items, size_t *count,
-                                     Atom **end) {
+PeTTaListWalk petta_semantics_list_walk(Arena *arena, Atom *value,
+                                        Atom ***items, size_t *count,
+                                        Atom **end) {
     size_t capacity = 0u;
     bool cells = false;
     *items = NULL;
@@ -1416,7 +1506,7 @@ PeTTaPredicateTerm petta_semantics_predicate_term(
     size_t count = 0u;
     Atom *end = NULL;
     Atom *formal = NULL;
-    switch (petta_list_walk(arena, value, &items, &count, &end)) {
+    switch (petta_semantics_list_walk(arena, value, &items, &count, &end)) {
     case PETTA_LIST_WALK_CAPACITY:
         return PETTA_PREDICATE_TERM_CAPACITY;
     case PETTA_LIST_WALK_NONE:
@@ -1742,6 +1832,27 @@ bool petta_semantics_error_message(Arena *arena, Atom *error, char *out,
         return true;
     }
     return false;
+}
+
+Atom *petta_semantics_list_fold_error(Arena *arena, const char *fold,
+                                      Atom *end, Atom *accumulator) {
+    if (!arena || !fold || !end)
+        return NULL;
+    Atom *rule[] = {
+        atom_symbol(arena, fold), end,
+        accumulator ? accumulator : petta_error_unbound_context(arena),
+        accumulator ? petta_error_unbound_context(arena) : NULL,
+    };
+    Atom *call = atom_expr(arena, rule, accumulator ? 4u : 3u);
+    Atom *formal = atom_expr3(
+        arena, atom_symbol(arena, "existence_error"),
+        atom_symbol(arena, "matching_rule"),
+        atom_expr3(arena, atom_symbol(arena, ":"),
+                   atom_symbol(arena, "lists"), call));
+    return petta_error_term(
+        arena, formal,
+        petta_semantics_predicate_context(arena, "lists", fold,
+                                          accumulator ? 3 : 2));
 }
 
 Atom *petta_semantics_syntax_error(Arena *arena, const char *text) {
@@ -2163,532 +2274,42 @@ bool petta_semantics_is_native_stdlib_call(SymbolId head, CettaExprLen arity) {
             petta_semantics_is_term_hash(head));
 }
 
-static bool petta_atomic_text_span(Arena *arena, const Atom *value,
-                                   const char **bytes_out, size_t *len_out) {
-    if (!arena || !value || !bytes_out || !len_out)
-        return false;
-    if (value->kind == ATOM_SYMBOL) {
-        *bytes_out = atom_symbol_bytes(value);
-        *len_out = atom_symbol_length(value);
-        return true;
-    }
-    if (value->kind != ATOM_GROUNDED)
-        return false;
-    switch (value->ground.gkind) {
-    case GV_STRING:
-        *bytes_out = value->ground.sval ? value->ground.sval : "";
-        *len_out = value->ground.slen;
-        return true;
-    case GV_BOOL:
-        *bytes_out = value->ground.bval ? "true" : "false";
-        *len_out = value->ground.bval ? 4u : 5u;
-        return true;
-    case GV_INT:
-    case GV_FLOAT:
-    case GV_BIGINT:
-    case GV_RATIONAL: {
-        char *rendered = cetta_petta_number_to_string(arena, value);
-        if (!rendered)
-            return false;
-        *bytes_out = rendered;
-        *len_out = strlen(rendered);
-        return true;
-    }
-    default:
-        return false;
-    }
-}
-
-static size_t petta_utf8_codepoint_len(const char *bytes, size_t pos,
-                                       size_t len) {
-    unsigned char lead = (unsigned char)bytes[pos];
-    if ((lead & 0x80u) == 0u)
-        return 1u;
-    if ((lead & 0xE0u) == 0xC0u && pos + 2u <= len &&
-        ((unsigned char)bytes[pos + 1u] & 0xC0u) == 0x80u)
-        return 2u;
-    if ((lead & 0xF0u) == 0xE0u && pos + 3u <= len &&
-        ((unsigned char)bytes[pos + 1u] & 0xC0u) == 0x80u &&
-        ((unsigned char)bytes[pos + 2u] & 0xC0u) == 0x80u)
-        return 3u;
-    if ((lead & 0xF8u) == 0xF0u && pos + 4u <= len &&
-        ((unsigned char)bytes[pos + 1u] & 0xC0u) == 0x80u &&
-        ((unsigned char)bytes[pos + 2u] & 0xC0u) == 0x80u &&
-        ((unsigned char)bytes[pos + 3u] & 0xC0u) == 0x80u)
-        return 4u;
-    return 1u;
+/* One of the functions of petta_prelude.h on evaluated arguments: its value,
+ * or NULL, with *error_out set when it raises. */
+static Atom *petta_semantics_prelude_call(Arena *arena, SymbolId head,
+                                          Atom **args, uint32_t nargs,
+                                          Atom **error_out) {
+    bool raised = false;
+    Atom *value = petta_prelude_apply(arena, head, args, nargs, &raised);
+    if (error_out)
+        *error_out = raised ? value : NULL;
+    return raised ? NULL : value;
 }
 
 Atom *petta_semantics_atom_concat(Arena *arena, Atom *left, Atom *right,
                                   Atom **error_out) {
-    if (error_out)
-        *error_out = NULL;
-    if (!arena || !left || !right)
-        return NULL;
-    Atom *args[2] = {left, right};
-    const char *spans[2] = {NULL, NULL};
-    size_t lens[2] = {0u, 0u};
-    for (int i = 0; i < 2; i++) {
-        if (args[i]->kind == ATOM_VAR) {
-            if (error_out) {
-                *error_out = petta_error_term(
-                    arena, atom_symbol(arena, "instantiation_error"),
-                    petta_semantics_predicate_context(arena, "system",
-                                                  "atom_concat", 3));
-            }
-            return NULL;
-        }
-        if (!petta_atomic_text_span(arena, args[i], &spans[i], &lens[i])) {
-            if (error_out) {
-                const char *expected =
-                    (args[i]->kind == ATOM_EXPR && args[i]->expr.len == 0u)
-                        ? "atom" : "atomic";
-                Atom *formal = atom_expr3(arena, atom_symbol(arena, "type_error"),
-                                          atom_symbol(arena, expected), args[i]);
-                *error_out = petta_error_term(
-                    arena, formal,
-                    petta_semantics_predicate_context(arena, "system",
-                                                  "atom_concat", 3));
-            }
-            return NULL;
-        }
-    }
-    if (lens[0] > (size_t)UINT32_MAX - lens[1])
-        return NULL;
-    size_t total = lens[0] + lens[1];
-    if (total == 0u) {
-        SymbolId empty = symbol_intern_bytes(g_symbols, (const uint8_t *)"", 0u);
-        return empty != SYMBOL_ID_NONE ? atom_symbol_id(arena, empty) : NULL;
-    }
-    char stack_buf[256];
-    char *joined = total <= sizeof(stack_buf)
-        ? stack_buf
-        : (char *)arena_alloc(arena, total);
-    if (!joined)
-        return NULL;
-    if (lens[0] > 0u)
-        memcpy(joined, spans[0], lens[0]);
-    if (lens[1] > 0u)
-        memcpy(joined + lens[0], spans[1], lens[1]);
-    SymbolId id = symbol_intern_bytes(g_symbols, (const uint8_t *)joined,
-                                      (uint32_t)total);
-    return id != SYMBOL_ID_NONE ? atom_symbol_id(arena, id) : NULL;
+    return petta_semantics_prelude_call(
+        arena, g_builtin_syms.petta_atom_concat, (Atom *[]){left, right}, 2u,
+        error_out);
 }
 
 Atom *petta_semantics_atom_chars(Arena *arena, Atom *value, Atom **error_out) {
-    if (error_out)
-        *error_out = NULL;
-    if (!arena || !value)
-        return NULL;
-    if (value->kind == ATOM_VAR) {
-        if (error_out) {
-            *error_out = petta_error_term(
-                arena, atom_symbol(arena, "instantiation_error"),
-                petta_semantics_predicate_context(arena, "system",
-                                              "atom_chars", 2));
-        }
-        return NULL;
-    }
-    const char *bytes = NULL;
-    size_t len = 0u;
-    if (!petta_atomic_text_span(arena, value, &bytes, &len)) {
-        if (error_out) {
-            Atom *formal = atom_expr3(arena, atom_symbol(arena, "type_error"),
-                                      atom_symbol(arena, "atom"), value);
-            *error_out = petta_error_term(
-                arena, formal,
-                petta_semantics_predicate_context(arena, NULL, "atom_chars", 2));
-        }
-        return NULL;
-    }
-    if (len == 0u)
-        return atom_unit(arena);
-    size_t count = 0u;
-    for (size_t pos = 0u; pos < len;) {
-        pos += petta_utf8_codepoint_len(bytes, pos, len);
-        count++;
-    }
-    if (!cetta_expr_len_fits_size((CettaExprLen)count) ||
-        count > (size_t)(SIZE_MAX / sizeof(Atom *)))
-        return NULL;
-    Atom **elems = arena_alloc(arena, sizeof(*elems) * count);
-    if (!elems)
-        return NULL;
-    size_t index = 0u;
-    for (size_t pos = 0u; pos < len;) {
-        size_t step = petta_utf8_codepoint_len(bytes, pos, len);
-        SymbolId id = symbol_intern_bytes(
-            g_symbols, (const uint8_t *)(bytes + pos), (uint32_t)step);
-        if (id == SYMBOL_ID_NONE)
-            return NULL;
-        Atom *ch = atom_symbol_id(arena, id);
-        if (!ch)
-            return NULL;
-        elems[index++] = ch;
-        pos += step;
-    }
-    return atom_expr(arena, elems, (CettaExprLen)count);
+    return petta_semantics_prelude_call(
+        arena, g_builtin_syms.petta_atom_chars, &value, 1u, error_out);
 }
 
 Atom *petta_semantics_copy_term(Arena *arena, Atom *value) {
-    if (!arena || !value)
-        return NULL;
-    if (!atom_has_vars(value))
-        return value;
-    Atom *unit = atom_unit(arena);
-    return unit ? rename_vars_except(arena, value, unit) : NULL;
-}
-
-static inline uint64_t petta_th_mix_u8(uint64_t state, uint8_t byte) {
-    state ^= (uint64_t)byte;
-    state *= UINT64_C(1099511628211);
-    return state;
-}
-
-static inline uint64_t petta_th_mix_bytes(uint64_t state, const void *data,
-                                          size_t len) {
-    const uint8_t *bytes = (const uint8_t *)data;
-    for (size_t i = 0u; i < len; i++)
-        state = petta_th_mix_u8(state, bytes[i]);
-    return state;
-}
-
-static inline uint64_t petta_th_mix_u64(uint64_t state, uint64_t value) {
-    uint8_t buf[8];
-    for (int i = 0; i < 8; i++)
-        buf[i] = (uint8_t)((value >> (i * 8)) & UINT64_C(0xFF));
-    return petta_th_mix_bytes(state, buf, sizeof(buf));
-}
-
-static inline uint64_t petta_th_finalize(uint64_t state) {
-    state ^= state >> 30;
-    state *= UINT64_C(0xbf58476d1ce4e5b9);
-    state ^= state >> 27;
-    state *= UINT64_C(0x94d049bb133111eb);
-    state ^= state >> 31;
-    return state;
-}
-
-typedef struct {
-    const Atom *atom;
-    int64_t depth;
-} PeTTaTermHashFrame;
-
-static Atom *petta_term_hash_error(Arena *arena, Atom *formal) {
-    return petta_error_term(
-        arena, formal,
-        petta_semantics_predicate_context(arena, "system", "term_hash", 4));
+    return petta_semantics_prelude_call(
+        arena, g_builtin_syms.petta_copy_term, &value, 1u, NULL);
 }
 
 Atom *petta_semantics_term_hash(Arena *arena, Atom *term, Atom *depth_atom,
                                 Atom *range_atom, Atom **error_out) {
-    if (error_out)
-        *error_out = NULL;
-    if (!arena || !term)
-        return NULL;
-
-    int64_t max_depth = -1;
-    bool has_range = (depth_atom != NULL || range_atom != NULL);
-    uint64_t range = UINT64_C(4294967296); /* 2^32 for term_hash/1 */
-
-    if (has_range) {
-        if (!depth_atom || !range_atom)
-            return NULL;
-        if (depth_atom->kind == ATOM_VAR) {
-            if (error_out)
-                *error_out = petta_term_hash_error(
-                    arena, atom_symbol(arena, "instantiation_error"));
-            return NULL;
-        }
-        if (depth_atom->kind == ATOM_GROUNDED &&
-            depth_atom->ground.gkind == GV_INT) {
-            if (depth_atom->ground.ival < -1) {
-                if (error_out) {
-                    Atom *formal = atom_expr3(
-                        arena, atom_symbol(arena, "domain_error"),
-                        atom_symbol(arena, "not_less_than_zero"), depth_atom);
-                    *error_out = petta_term_hash_error(arena, formal);
-                }
-                return NULL;
-            }
-            max_depth = depth_atom->ground.ival;
-        } else if (depth_atom->kind == ATOM_GROUNDED &&
-                   depth_atom->ground.gkind == GV_BIGINT) {
-            const char *digits = atom_bigint_cstr(depth_atom);
-            if (!digits)
-                return NULL;
-            if (digits[0] == '-') {
-                if (error_out) {
-                    Atom *formal = atom_expr3(
-                        arena, atom_symbol(arena, "domain_error"),
-                        atom_symbol(arena, "not_less_than_zero"), depth_atom);
-                    *error_out = petta_term_hash_error(arena, formal);
-                }
-                return NULL;
-            }
-            max_depth = -1;
-        } else {
-            if (error_out) {
-                Atom *formal = atom_expr3(
-                    arena, atom_symbol(arena, "type_error"),
-                    atom_symbol(arena, "integer"), depth_atom);
-                *error_out = petta_term_hash_error(arena, formal);
-            }
-            return NULL;
-        }
-
-        if (range_atom->kind == ATOM_VAR) {
-            if (error_out)
-                *error_out = petta_term_hash_error(
-                    arena, atom_symbol(arena, "instantiation_error"));
-            return NULL;
-        }
-        if (range_atom->kind == ATOM_GROUNDED &&
-            range_atom->ground.gkind == GV_INT) {
-            if (range_atom->ground.ival < (int64_t)INT32_MIN ||
-                range_atom->ground.ival > (int64_t)INT32_MAX) {
-                if (error_out) {
-                    Atom *formal = atom_expr2(
-                        arena, atom_symbol(arena, "representation_error"),
-                        atom_symbol(arena, "int"));
-                    *error_out = petta_term_hash_error(arena, formal);
-                }
-                return NULL;
-            }
-            if (range_atom->ground.ival < 1) {
-                if (error_out) {
-                    Atom *formal = atom_expr3(
-                        arena, atom_symbol(arena, "domain_error"),
-                        atom_symbol(arena, "not_less_than_one"), range_atom);
-                    *error_out = petta_term_hash_error(arena, formal);
-                }
-                return NULL;
-            }
-            range = (uint64_t)range_atom->ground.ival;
-        } else if (range_atom->kind == ATOM_GROUNDED &&
-                   range_atom->ground.gkind == GV_BIGINT) {
-            if (error_out) {
-                Atom *formal = atom_expr2(
-                    arena, atom_symbol(arena, "representation_error"),
-                    atom_symbol(arena, "int"));
-                *error_out = petta_term_hash_error(arena, formal);
-            }
-            return NULL;
-        } else {
-            if (error_out) {
-                Atom *formal = atom_expr3(
-                    arena, atom_symbol(arena, "type_error"),
-                    atom_symbol(arena, "integer"), range_atom);
-                *error_out = petta_term_hash_error(arena, formal);
-            }
-            return NULL;
-        }
-    }
-
-    uint64_t state = UINT64_C(14695981039346656037);
-    PeTTaTermHashFrame inline_stack[64];
-    PeTTaTermHashFrame *stack = inline_stack;
-    size_t sp = 0u;
-    size_t cap = sizeof(inline_stack) / sizeof(inline_stack[0]);
-    stack[sp++] = (PeTTaTermHashFrame){.atom = term, .depth = max_depth};
-
-    bool nonground = false;
-    bool oom = false;
-
-#define PETTA_TH_PUSH(child_atom, child_depth) do {                            \
-    if (sp == cap) {                                                           \
-        if (cap > SIZE_MAX / 2u || cap * 2u > SIZE_MAX / sizeof(*stack)) {     \
-            oom = true;                                                        \
-            goto th_done;                                                      \
-        }                                                                      \
-        size_t next_cap = cap * 2u;                                            \
-        PeTTaTermHashFrame *grown = stack == inline_stack                      \
-            ? (PeTTaTermHashFrame *)malloc(sizeof(*stack) * next_cap)          \
-            : (PeTTaTermHashFrame *)realloc(stack, sizeof(*stack) * next_cap); \
-        if (!grown) {                                                          \
-            oom = true;                                                        \
-            goto th_done;                                                      \
-        }                                                                      \
-        if (stack == inline_stack)                                             \
-            memcpy(grown, inline_stack, sizeof(*stack) * sp);                  \
-        stack = grown;                                                         \
-        cap = next_cap;                                                        \
-    }                                                                          \
-    stack[sp++] = (PeTTaTermHashFrame){                                        \
-        .atom = (child_atom), .depth = (child_depth)};                         \
-} while (0)
-
-    while (sp > 0u) {
-        PeTTaTermHashFrame frame = stack[--sp];
-        const Atom *node = frame.atom;
-        int64_t depth = frame.depth;
-        if (!node) {
-            oom = true;
-            goto th_done;
-        }
-        if (depth == 0) {
-            state = petta_th_mix_u8(state, 0x00u);
-            continue;
-        }
-        switch (node->kind) {
-        case ATOM_VAR:
-            nonground = true;
-            goto th_done;
-        case ATOM_SYMBOL: {
-            const char *bytes = atom_symbol_bytes(node);
-            size_t len = atom_symbol_length(node);
-            state = petta_th_mix_u8(state, 0x01u);
-            state = petta_th_mix_u64(state, (uint64_t)len);
-            if (len > 0u && bytes)
-                state = petta_th_mix_bytes(state, bytes, len);
-            break;
-        }
-        case ATOM_GROUNDED:
-            switch (node->ground.gkind) {
-            case GV_BOOL: {
-                const char *text = node->ground.bval ? "true" : "false";
-                size_t len = node->ground.bval ? 4u : 5u;
-                state = petta_th_mix_u8(state, 0x01u);
-                state = petta_th_mix_u64(state, (uint64_t)len);
-                state = petta_th_mix_bytes(state, text, len);
-                break;
-            }
-            case GV_STRING: {
-                size_t len = node->ground.slen;
-                state = petta_th_mix_u8(state, 0x02u);
-                state = petta_th_mix_u64(state, (uint64_t)len);
-                if (len > 0u && node->ground.sval)
-                    state = petta_th_mix_bytes(state, node->ground.sval, len);
-                break;
-            }
-            case GV_INT: {
-                char buf[32];
-                int n = snprintf(buf, sizeof(buf), "%" PRId64,
-                                 node->ground.ival);
-                if (n < 0 || (size_t)n >= sizeof(buf)) {
-                    oom = true;
-                    goto th_done;
-                }
-                state = petta_th_mix_u8(state, 0x03u);
-                state = petta_th_mix_u64(state, (uint64_t)n);
-                state = petta_th_mix_bytes(state, buf, (size_t)n);
-                break;
-            }
-            case GV_BIGINT: {
-                const char *digits = atom_bigint_cstr(node);
-                if (!digits) {
-                    oom = true;
-                    goto th_done;
-                }
-                size_t len = strlen(digits);
-                state = petta_th_mix_u8(state, 0x03u);
-                state = petta_th_mix_u64(state, (uint64_t)len);
-                state = petta_th_mix_bytes(state, digits, len);
-                break;
-            }
-            case GV_FLOAT: {
-                double f = node->ground.fval;
-                uint64_t bits = 0u;
-                if (isnan(f))
-                    bits = UINT64_C(0x7FF8000000000000);
-                else
-                    memcpy(&bits, &f, sizeof(bits));
-                state = petta_th_mix_u8(state, 0x04u);
-                state = petta_th_mix_u64(state, bits);
-                break;
-            }
-            case GV_RATIONAL: {
-                const char *digits = atom_rational_cstr(node);
-                if (!digits) {
-                    oom = true;
-                    goto th_done;
-                }
-                size_t len = strlen(digits);
-                state = petta_th_mix_u8(state, 0x05u);
-                state = petta_th_mix_u64(state, (uint64_t)len);
-                state = petta_th_mix_bytes(state, digits, len);
-                break;
-            }
-            case GV_SEAL:
-                state = petta_th_mix_u8(state, 0x06u);
-                state = petta_th_mix_u64(state, atom_seal_identity(node));
-                break;
-            case GV_INTERNAL_TAG:
-                state = petta_th_mix_u8(state, 0x07u);
-                state = petta_th_mix_u64(state, (uint64_t)node->ground.ival);
-                break;
-            case GV_TERM_GRAPH:
-                if (atom_has_vars(node)) {
-                    nonground = true;
-                    goto th_done;
-                }
-                state = petta_th_mix_u8(state, 0x08u);
-                state = petta_th_mix_u64(state, (uint64_t)node->ground.gkind);
-                break;
-            default:
-                state = petta_th_mix_u8(state, 0x08u);
-                state = petta_th_mix_u64(state, (uint64_t)node->ground.gkind);
-                break;
-            }
-            break;
-        case ATOM_EXPR: {
-            if (petta_semantics_is_open_cons_value(node) ||
-                atom_is_list_rest(node)) {
-                Atom *closed = petta_semantics_closed_list(
-                    arena, (Atom *)node);
-                if (closed) {
-                    node = closed;
-                } else {
-                    state = petta_th_mix_u8(state, 0x0Bu);
-                    if (depth != 1) {
-                        int64_t next_depth = depth < 0 ? -1 : depth - 1;
-                        if (petta_semantics_is_open_cons_value(node)) {
-                            PETTA_TH_PUSH(node->expr.elems[2], next_depth);
-                            PETTA_TH_PUSH(node->expr.elems[1], next_depth);
-                        } else {
-                            for (CettaExprLen i = node->expr.len; i > 1u; i--)
-                                PETTA_TH_PUSH(node->expr.elems[i - 1u],
-                                              next_depth);
-                        }
-                    }
-                    break;
-                }
-            }
-            Atom *const *elems = NULL;
-            CettaExprLen len = 0u;
-            if (!petta_semantics_sequence_view(node, &elems, &len)) {
-                elems = node->expr.elems;
-                len = node->expr.len;
-            }
-            if (len == 0u) {
-                state = petta_th_mix_u8(state, 0x09u);
-            } else {
-                state = petta_th_mix_u8(state, 0x0Au);
-                state = petta_th_mix_u64(state, (uint64_t)len);
-                if (depth != 1) {
-                    int64_t next_depth = depth < 0 ? -1 : depth - 1;
-                    for (CettaExprLen i = len; i > 0u; i--)
-                        PETTA_TH_PUSH(elems[i - 1u], next_depth);
-                }
-            }
-            break;
-        }
-        }
-    }
-
-th_done:
-#undef PETTA_TH_PUSH
-    if (stack != inline_stack)
-        free(stack);
-    if (oom)
-        return NULL;
-    if (nonground)
-        return atom_var_with_id(arena, "_", fresh_var_id());
-
-    uint64_t digest = petta_th_finalize(state);
-    if (!has_range)
-        return atom_int(arena, (int64_t)(digest & UINT64_C(0xFFFFFFFF)));
-    return atom_int(arena, (int64_t)(digest % range));
+    bool bounded = depth_atom || range_atom;
+    return petta_semantics_prelude_call(
+        arena, g_builtin_syms.petta_term_hash,
+        (Atom *[]){term, depth_atom, range_atom}, bounded ? 3u : 1u,
+        error_out);
 }
 
 /* A Prolog compound Name(A) or Name(A, B, C): SWI's terms are compounds
@@ -3617,6 +3238,11 @@ static bool petta_materialize_node_view(Arena *arena, Atom *source,
         ? petta_semantics_materialize_spine_view(arena, source, &materialize->spines) : source;
     if (!*view)
         return false;
+    if (materialize->source_outlives_image &&
+        !atom_structural_may_have_list_carrier(*view)) {
+        *complete = true;
+        return true;
+    }
     if (petta_materialize_opaque_value(*view)) {
         if (materialize->source_outlives_image) {
             *complete = true;
@@ -3659,6 +3285,10 @@ Atom *petta_semantics_materialize_value(Arena *arena, Atom *value) {
     return arena && value ? petta_materialize_value_as(arena, value, false) : NULL;
 }
 
+Atom *petta_semantics_materialize_shared(Arena *arena, Atom *value) {
+    return arena && value ? petta_materialize_value_as(arena, value, true) : NULL;
+}
+
 /* An argument without list cells is passed as it stands, so the call already
  * relies on its arguments' own storage; the parts of the others do too. */
 Atom *const *petta_semantics_materialize_arguments(
@@ -3686,159 +3316,6 @@ Atom *const *petta_semantics_materialize_arguments(
     return observed ? observed : arguments;
 }
 
-/* ── Observed equality ─────────────────────────────────────────────────────
- *
- * Whether two values are equal as observed: whether their materialized
- * values (petta_semantics_materialize_value) are atom_value_eq, decided without
- * building either.  A closed chain of cons cells reads as the list it
- * spells; quotes and closures keep what they hold, as written; every other
- * node keeps its shape.  An improper or open chain, a chain whose spelled
- * expression would be a quote or a closure, a rational term, a resource with
- * identity, or a value whose structural facts are unknown leaves the answer
- * UNDECIDED, and the caller materializes. */
-
-typedef struct {
-    Atom *left;
-    Atom *right;
-    bool left_raw;
-    bool right_raw;
-} PeTTaObservedPair;
-
-typedef struct {
-    PeTTaObservedPair *items;
-    size_t length;
-    size_t capacity;
-} PeTTaObservedStack;
-
-static bool petta_observed_push(PeTTaObservedStack *stack,
-                                PeTTaObservedPair pair) {
-    if (stack->length == stack->capacity) {
-        size_t capacity = stack->capacity ? stack->capacity * 2u : 32u;
-        if (capacity > SIZE_MAX / sizeof(*stack->items))
-            return false;
-        PeTTaObservedPair *items = cetta_fallible_realloc(
-            stack->items, capacity * sizeof(*items));
-        if (!items)
-            return false;
-        stack->items = items;
-        stack->capacity = capacity;
-    }
-    stack->items[stack->length++] = pair;
-    return true;
-}
-
-/* A node's materialized shape: whether it is a list value (its tag first),
- * the elements after that tag, and whether its children are copied as
- * written.  `items` owns a closed chain's elements. */
-typedef struct {
-    Atom *const *elems;
-    CettaExprLen len;
-    bool list;
-    bool raw_children;
-    PeTTaListItems items;
-} PeTTaObservedView;
-
-static bool petta_observed_view(Atom *node, bool raw, PeTTaObservedView *view) {
-    *view = (PeTTaObservedView){0};
-    if (!raw && petta_semantics_is_open_cons_value(node)) {
-        Atom *end = petta_logical_list_collect(node, &view->items);
-        Atom *const *tail = NULL;
-        CettaExprLen tail_len = 0u;
-        if (!end || end->kind != ATOM_EXPR ||
-            !petta_semantics_sequence_view(end, &tail, &tail_len) ||
-            (uint64_t)tail_len > (uint64_t)SIZE_MAX ||
-            !petta_list_items_append(&view->items, tail, (size_t)tail_len) ||
-            !cetta_expr_len_fits_size((CettaExprLen)view->items.length))
-            return false;
-        view->elems = view->items.items;
-        view->len = (CettaExprLen)view->items.length;
-        view->list = atom_is_list(end);
-        if (!view->list) {
-            /* The expression the chain spells, read in place. */
-            Atom spelled;
-            atom_init_expr_view(&spelled, view->items.items, view->len);
-            if (petta_materialize_opaque_value(&spelled))
-                return false;
-        }
-        return true;
-    }
-    view->list = atom_is_list(node);
-    view->elems = node->expr.elems + (view->list ? 1u : 0u);
-    view->len = node->expr.len - (view->list ? 1u : 0u);
-    view->raw_children = raw || petta_materialize_opaque_value(node);
-    return true;
-}
-
-static inline bool petta_observed_root_admitted(const Atom *value) {
-    return (value->structural_facts & ATOM_STRUCTURAL_FACTS_VALID) != 0u &&
-           !atom_structural_has_rational(value) &&
-           !atom_is_rational_node(value) &&
-           !(value->flags & (ATOM_FLAG_HAS_IDENTITY_GROUNDED |
-                             ATOM_FLAG_HAS_THREAD_LOCAL_RESOURCE));
-}
-
-/* Within a side copied as written, or a subtree with no private tag, the
- * materialized value is the value itself. */
-static inline bool petta_observed_as_written(const Atom *value, bool raw) {
-    return raw || !atom_structural_may_have_internal_tag(value);
-}
-
-PeTTaObservedEquality petta_semantics_observed_equal(Atom *left,
-                                                     Atom *right) {
-    if (!left || !right || !petta_observed_root_admitted(left) ||
-        !petta_observed_root_admitted(right))
-        return PETTA_OBSERVED_UNDECIDED;
-    PeTTaObservedStack stack = {0};
-    PeTTaObservedEquality result = PETTA_OBSERVED_EQUAL;
-    if (!petta_observed_push(&stack, (PeTTaObservedPair){left, right, false, false}))
-        return PETTA_OBSERVED_UNDECIDED;
-    while (stack.length && result == PETTA_OBSERVED_EQUAL) {
-        PeTTaObservedPair pair = stack.items[--stack.length];
-        if (petta_observed_as_written(pair.left, pair.left_raw) &&
-            petta_observed_as_written(pair.right, pair.right_raw)) {
-            if (!atom_value_eq(pair.left, pair.right))
-                result = PETTA_OBSERVED_DIFFERENT;
-            continue;
-        }
-        if (pair.left->kind != ATOM_EXPR || pair.right->kind != ATOM_EXPR) {
-            /* A leaf is copied as itself, and an expression stays one. */
-            if (pair.left->kind == ATOM_EXPR || pair.right->kind == ATOM_EXPR ||
-                !atom_value_eq(pair.left, pair.right))
-                result = PETTA_OBSERVED_DIFFERENT;
-            continue;
-        }
-        PeTTaObservedView left_view;
-        PeTTaObservedView right_view;
-        bool left_known = petta_observed_view(pair.left, pair.left_raw, &left_view);
-        bool right_known = left_known &&
-            petta_observed_view(pair.right, pair.right_raw, &right_view);
-        if (!left_known || !right_known) {
-            free(left_view.items.items);
-            if (left_known)
-                free(right_view.items.items);
-            result = PETTA_OBSERVED_UNDECIDED;
-            break;
-        }
-        if (left_view.list != right_view.list ||
-            left_view.len != right_view.len) {
-            result = PETTA_OBSERVED_DIFFERENT;
-        } else {
-            for (CettaExprLen index = left_view.len; index > 0u; index--) {
-                if (!petta_observed_push(&stack, (PeTTaObservedPair){
-                        left_view.elems[index - 1u],
-                        right_view.elems[index - 1u],
-                        left_view.raw_children, right_view.raw_children})) {
-                    result = PETTA_OBSERVED_UNDECIDED;
-                    break;
-                }
-            }
-        }
-        free(left_view.items.items);
-        free(right_view.items.items);
-    }
-    free(stack.items);
-    return result;
-}
 
 typedef struct {
     BindingValue left;
@@ -5779,12 +5256,41 @@ static Atom *petta_second_from_pair_lower(
     return atom_expr(arena, let_elems, 4u);
 }
 
+/* PeTTa evaluates the arguments of a forall generator before it runs, so
+ * superpose ranges over what a call returns.  The generator itself is
+ * dispatched at run time (reduce): an error it raises ends its answers, one
+ * its arguments raise is forall's.  A form that is syntax where it is
+ * written runs as written.  A generator that is no application is applied
+ * to nothing. */
+Atom *petta_semantics_forall_generator(Arena *a, Atom *generator) {
+    if (generator->kind != ATOM_EXPR || generator->expr.len == 0u)
+        return atom_expr(a, &generator, 1u);
+    Atom *head = generator->expr.elems[0];
+    if (head->kind == ATOM_VAR ||
+        (head->kind == ATOM_SYMBOL &&
+         petta_semantics_runtime_head(atom_symbol_current_id(head)) ==
+             PETTA_RUNTIME_HEAD_ORDINARY))
+        return atom_expr2(a, atom_symbol_id(a, g_builtin_syms.reduce),
+                          generator);
+    if (generator->expr.len != 2u ||
+        !atom_is_symbol_id(generator->expr.elems[0], g_builtin_syms.superpose) ||
+        generator->expr.elems[1]->kind != ATOM_EXPR ||
+        generator->expr.elems[1]->expr.len == 0u)
+        return generator;
+    Atom *value = atom_var_with_id(a, "$__generator", fresh_var_id());
+    Atom *elements[4] = {
+        atom_symbol_id(a, g_builtin_syms.let), value, generator->expr.elems[1],
+        atom_expr2(a, generator->expr.elems[0], value),
+    };
+    return atom_expr(a, elements, 4u);
+}
+
 /* (forall G T) as SWI-PeTTa's translator states it.  T is evaluated once,
  * to the function F.  Then no answer V of the generator may fail the test,
  * where V passes when some answer of F applied to V is true (an application
- * with no answer, or with none that is true, fails).  The generator is G as
- * written, a G that is no application being the application of G to
- * nothing.  The search stops at the first V that fails, and binds nothing:
+ * with no answer, or with none that is true, fails).  G is the generator
+ * petta_semantics_forall_generator makes of it.  The search stops at the
+ * first V that fails, and binds nothing:
  *   (let F T
  *     (== () (collapse (once
  *       (let V G
@@ -5793,9 +5299,7 @@ static Atom *petta_second_from_pair_lower(
 static Atom *petta_forall_lower(Arena *arena, Atom *form) {
     if (form->expr.len != 3u)
         return NULL;
-    Atom *generator = form->expr.elems[1];
-    if (generator->kind != ATOM_EXPR || generator->expr.len == 0u)
-        generator = atom_expr(arena, &generator, 1u);
+    Atom *generator = petta_semantics_forall_generator(arena, form->expr.elems[1]);
     Atom *function = atom_var_with_id(arena, "forall-test", fresh_var_id());
     Atom *value = atom_var_with_id(arena, "forall-value", fresh_var_id());
     Atom *truth = atom_var_with_id(arena, "forall-truth", fresh_var_id());
@@ -6351,7 +5855,7 @@ static bool petta_term_compare_leaf(
 
     switch (left_class) {
     case PETTA_TERM_VARIABLE:
-        *ordering = var_id_cmp(left->var_id, right->var_id);
+        *ordering = petta_variable_order(left->var_id, right->var_id);
         return true;
     case PETTA_TERM_NUMBER:
         return petta_compare_numbers(left, right, ordering);
@@ -6716,6 +6220,16 @@ static inline bool petta_order_holds_no_tag(const Atom *atom) {
            ATOM_STRUCTURAL_FACTS_VALID;
 }
 
+int petta_variable_order(VarId left, VarId right) {
+    if (left.epoch.word != right.epoch.word) {
+        uint64_t a = cetta_frame_identity_age(left.epoch);
+        uint64_t b = cetta_frame_identity_age(right.epoch);
+        if (a != b)
+            return a < b ? -1 : 1;
+    }
+    return var_id_cmp(left, right);
+}
+
 /* The standard order of two terms.  WRITTEN: both are known to hold no
  * internal tag, so each is read as written. */
 static inline bool petta_term_compare_in(
@@ -6735,7 +6249,7 @@ static inline bool petta_term_compare_in(
             return true;
         }
         if (left->kind == ATOM_VAR) {
-            *ordering = var_id_cmp(left->var_id, right->var_id);
+            *ordering = petta_variable_order(left->var_id, right->var_id);
             return true;
         }
         if (left->kind == ATOM_GROUNDED &&
@@ -6762,6 +6276,191 @@ static inline bool petta_term_compare_in(
 bool petta_semantics_term_compare(
     const Atom *left, const Atom *right, int *ordering) {
     return petta_term_compare_in(left, right, ordering, false, false);
+}
+
+/* ── Observed equality ─────────────────────────────────────────────────────
+ *
+ * Whether two values are equal as observed, decided without building the
+ * materialized value of either.  A chain of cons cells reads as the list
+ * it spells, wherever it stands; every other node keeps its shape.  The two
+ * are read side by side, so a comparison reads of two lists what they have
+ * in common: (== $list ()) reads one cell of a list of any length.  A list
+ * pattern, a rational term, a resource with identity, or a value whose
+ * structural facts are unknown leaves the answer UNDECIDED, and the caller
+ * materializes. */
+
+/* Two expressions that agree up to where their sides stand. */
+typedef struct {
+    PeTTaOrderSide left;
+    PeTTaOrderSide right;
+} PeTTaObservedPair;
+
+typedef struct {
+    PeTTaObservedPair inline_items[4];
+    PeTTaObservedPair *items;
+    size_t length;
+    size_t capacity;
+    /* The pairs begun, remembered from the 65th on: values that share their
+     * parts have far more paths than parts. */
+    size_t begun;
+    PeTTaOrderMemo *memo;
+} PeTTaObservedStack;
+
+static PeTTaObservedPair *petta_observed_push(PeTTaObservedStack *stack) {
+    if (stack->length == stack->capacity) {
+        bool in_place = stack->items == stack->inline_items;
+        size_t capacity = stack->capacity * 2u;
+        if (capacity > SIZE_MAX / sizeof(*stack->items))
+            return NULL;
+        PeTTaObservedPair *items = cetta_fallible_realloc(
+            in_place ? NULL : stack->items, capacity * sizeof(*items));
+        if (!items)
+            return NULL;
+        if (in_place)
+            memcpy(items, stack->inline_items, sizeof(stack->inline_items));
+        stack->items = items;
+        stack->capacity = capacity;
+    }
+    return &stack->items[stack->length++];
+}
+
+/* A chain and a list value are read by their elements, every other
+ * expression as written. */
+static PeTTaOrderSide petta_observed_side(const Atom *node) {
+    PeTTaOrderSide side = {.atom = node};
+    if (petta_semantics_is_open_cons_value(node) || atom_is_list(node))
+        petta_semantics_order_side_init(&side, node);
+    return side;
+}
+
+/* Whether two expressions were met before: the comparison ends at the first
+ * difference, so they are equal.  MEMO is the caller's, used when needed. */
+static bool petta_observed_met(PeTTaObservedStack *stack, PeTTaOrderMemo *memo,
+                               const Atom *left, const Atom *right) {
+    if (stack->begun++ < 64u)
+        return false;
+    if (!stack->memo) {
+        memset(memo, 0, sizeof(*memo));
+        memo->capacity = 64u;
+        memo->slots = memo->local;
+        stack->memo = memo;
+    }
+    PeTTaOrderPair *pair = petta_order_pair_find(memo, left, right);
+    if (pair->left)
+        return true;
+    if (memo->used >= memo->capacity / 2u) {
+        if (!petta_order_memo_grow(memo))
+            return false;
+        pair = petta_order_pair_find(memo, left, right);
+    }
+    *pair = (PeTTaOrderPair){left, right, true};
+    memo->used++;
+    return false;
+}
+
+/* Begin to read two expressions side by side; false where only their
+ * materialized values decide. */
+static bool petta_observed_begin(PeTTaObservedStack *stack,
+                                 const Atom *left, const Atom *right) {
+    if (atom_is_list_rest(left) || atom_is_list_rest(right))
+        return false;
+    PeTTaObservedPair *pair = petta_observed_push(stack);
+    if (!pair)
+        return false;
+    *pair = (PeTTaObservedPair){
+        .left = petta_observed_side(left),
+        .right = petta_observed_side(right),
+    };
+    return true;
+}
+
+static inline bool petta_observed_root_admitted(const Atom *value) {
+    return (value->structural_facts & ATOM_STRUCTURAL_FACTS_VALID) != 0u &&
+           !atom_structural_has_rational(value) &&
+           !atom_is_rational_node(value) &&
+           !(value->flags & (ATOM_FLAG_HAS_IDENTITY_GROUNDED |
+                             ATOM_FLAG_HAS_THREAD_LOCAL_RESOURCE));
+}
+
+PeTTaObservedEquality petta_semantics_observed_equal(const Atom *left,
+                                                     const Atom *right) {
+    if (!left || !right || !petta_observed_root_admitted(left) ||
+        !petta_observed_root_admitted(right))
+        return PETTA_OBSERVED_UNDECIDED;
+    PeTTaOrderMemo memo;
+    PeTTaObservedStack stack;
+    stack.items = stack.inline_items;
+    stack.length = 0u;
+    stack.capacity = 4u;
+    stack.begun = 0u;
+    stack.memo = NULL;
+    PeTTaObservedEquality result = PETTA_OBSERVED_DIFFERENT;
+    for (;;) {
+        /* LEFT and RIGHT are the two values at one place.  Without a private
+         * tag in either, there is no chain in them. */
+        bool same = left == right && !atom_structural_may_have_nan(left);
+        if (!same && (left->kind != ATOM_EXPR || right->kind != ATOM_EXPR ||
+                      (!atom_structural_may_have_internal_tag(left) &&
+                       !atom_structural_may_have_internal_tag(right)))) {
+            if (!atom_value_eq((Atom *)left, (Atom *)right))
+                break;
+        } else if (!same && !petta_observed_met(&stack, &memo, left, right) &&
+                   !petta_observed_begin(&stack, left, right)) {
+            result = PETTA_OBSERVED_UNDECIDED;
+            break;
+        }
+        PeTTaObservedPair *pair = NULL;
+        PeTTaOrderStep left_step = PETTA_ORDER_END;
+        PeTTaOrderStep right_step = PETTA_ORDER_END;
+        while (stack.length > 0u) {
+            pair = &stack.items[stack.length - 1u];
+            left_step = petta_semantics_order_side_next(&pair->left, &left);
+            right_step = petta_semantics_order_side_next(&pair->right, &right);
+            if (left_step != right_step || left_step == PETTA_ORDER_ITEM ||
+                left_step == PETTA_ORDER_END_TERM ||
+                left_step == PETTA_ORDER_UNREAD)
+                break;
+            /* Both end, as lists of one kind. */
+            stack.length--;
+        }
+        if (stack.length == 0u) {
+            result = PETTA_OBSERVED_EQUAL;
+            break;
+        }
+        if (left_step == PETTA_ORDER_UNREAD || right_step == PETTA_ORDER_UNREAD) {
+            result = PETTA_OBSERVED_UNDECIDED;
+            break;
+        }
+        if (left_step != right_step)
+            break;
+        /* Two chains that do not close are equal where their ends are. */
+        if (left_step == PETTA_ORDER_END_TERM)
+            stack.length--;
+    }
+    if (stack.items != stack.inline_items)
+        free(stack.items);
+    if (stack.memo && memo.slots != memo.local)
+        free(memo.slots);
+    return result;
+}
+
+bool petta_semantics_values_equal(Arena *arena, Atom *left, Atom *right,
+                                  bool *equal) {
+    if (atom_structural_may_have_list_carrier(left) ||
+        atom_structural_may_have_list_carrier(right)) {
+        PeTTaObservedEquality observed =
+            petta_semantics_observed_equal(left, right);
+        if (observed != PETTA_OBSERVED_UNDECIDED) {
+            *equal = observed == PETTA_OBSERVED_EQUAL;
+            return true;
+        }
+        left = petta_semantics_materialize_shared(arena, left);
+        right = petta_semantics_materialize_shared(arena, right);
+        if (!left || !right)
+            return false;
+    }
+    *equal = atom_value_eq(left, right);
+    return true;
 }
 
 static Atom *sort_terms(Arena *arena, Atom *list, bool structural) {
@@ -7200,6 +6899,7 @@ bool petta_semantics_is_nonlist_carrier(const Atom *value) {
 bool petta_semantics_sequence_view(
     const Atom *value, Atom *const **elements, CettaExprLen *length) {
     return !petta_semantics_is_nonlist_carrier(value) &&
+           !petta_semantics_is_open_cons_value(value) &&
            atom_sequence_view(value, elements, length);
 }
 

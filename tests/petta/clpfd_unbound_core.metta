@@ -1,7 +1,7 @@
-; An integer constraint on an unbound argument is posted, with and without
-; Prolog: the call answers at once, and the constraint holds as soon as the
-; other arguments have values.  A bound non-integer is a domain error, and a
-; zero divisor has no answer, whatever is divided.
+; A CLP(FD) call with an argument still open posts its constraint, with
+; Prolog and without: a function answers a value still open, a relation
+; answers true. A non-integer is a domain error, and a zero divisor has no
+; answer whatever the other argument is.
 (= (row $q $v) ($q $v))
 
 !(row "(#+ $x 2)" (catch (#+ $x 2)))

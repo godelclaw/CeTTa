@@ -435,7 +435,7 @@ static bool he_native_state_write_admitted(Space *space, Arena *arena,
         (value->kind == ATOM_SYMBOL &&
          (eval_space_has_equations(space, atom_symbol_current_id(value)) ||
           is_grounded_op(atom_symbol_current_id(value)) ||
-          (symbol_id_is_builtin(atom_symbol_current_id(value)) &&
+          (symbol_id_is_builtin_for(atom_symbol_current_id(value), eval_current_language_id()) &&
            !he_execution_type_name(value, "True") &&
            !he_execution_type_name(value, "False")))))
         return false;
@@ -1243,7 +1243,7 @@ static bool he_read_head_types(Space *space, Arena *arena, SymbolId head,
 static Atom *he_dispatch_signature(Space *space, SymbolId head,
                                    CettaExprLen arity) {
     if (!space || head == SYMBOL_ID_NONE || is_grounded_op(head) ||
-        symbol_id_is_builtin(head) || arity == 0u ||
+        symbol_id_is_builtin_for(head, eval_current_language_id()) || arity == 0u ||
         !space_head_declares_type(space, head) ||
         !eval_space_has_equations(space, head))
         return NULL;
@@ -1421,7 +1421,7 @@ static PettaMachineHostMode he_dispatch_host_mode(Space *space,
             continue;
         SymbolId head = atom_head_symbol_id(argument);
         if (head != SYMBOL_ID_NONE && !is_grounded_op(head) &&
-            !symbol_id_is_builtin(head) &&
+            !symbol_id_is_builtin_for(head, eval_current_language_id()) &&
             cetta_call_untyped(
                 space, CETTA_LANGUAGE_HE, head, argument->expr.len - 1u)) {
             HeExpectedCast cast = he_expected_cast(space, argument, formal);
@@ -2060,7 +2060,8 @@ static bool he_execution_source_admitted(HeExecutionAdmission *admission,
             !library_stream &&
             (petta_semantics_form(head) != PETTA_FORM_NONE ||
              (petta_program_head_is_intrinsic(head) &&
-              !is_grounded_op(head) && !symbol_id_is_builtin(head))))
+              !is_grounded_op(head) &&
+              !symbol_id_is_builtin_for(head, eval_current_language_id()))))
             return false;
         if ((head == g_builtin_syms.if_text ||
              head == g_builtin_syms.empty_form) &&
@@ -2312,6 +2313,9 @@ typedef struct HeReturnAssumption {
     SymbolId head;
     CettaExprLen arity;
     const HeReturnProvenance *arguments;
+    /* The functions the call names (cetta_prepared_pure_function_arguments),
+     * NULL for none. */
+    const PpnSymbols *functions;
     HeReturnProvenance expected;
     /* Whether a call the reading met took its answers from this one. */
     bool consulted;
@@ -2330,12 +2334,13 @@ typedef struct {
      * machine's), so a call HE answers as itself is STUCK, not unknown. */
     bool marks_roots;
     /* The consumer is the prepared machine, which expands a macro call,
-     * runs HE's minimal instructions where it compiles them, and builds an
-     * application whose head a run binds as data where that head's value is
-     * data: such forms are read as it compiles them (he_return_macro).
-     * `syntax` holds expansions and folds; `metavariables` are the
-     * variables of the expansions in scope, which a fold may bind until a
-     * value binds them. */
+     * runs HE's minimal instructions where it compiles them, puts the
+     * functions a call or a let names in the place of their variables, and
+     * builds an application whose head a run binds as data where that
+     * head's value is data: such forms are read as it compiles them
+     * (he_return_macro).  `syntax` holds expansions and folds;
+     * `metavariables` are the variables of the expansions in scope, which a
+     * fold may bind until a value binds them. */
     bool prepared;
     bool projects_inputs;
     bool syntax_ready;
@@ -2370,6 +2375,13 @@ static HeReturnProvenance he_return_variable(const HeReturnEnvironment *env,
     return HE_RETURN_VARIABLE;
 }
 
+typedef struct {
+    HeReturnEnvironment *env;
+    HeReturnProvenance value;
+} HeReturnPart;
+
+static bool he_return_part_refused(const Atom *atom, void *part);
+
 static bool he_return_bind(HeReturnEnvironment *env, const Atom *pattern,
                             HeReturnProvenance value) {
     if (!pattern) return false;
@@ -2397,16 +2409,32 @@ static bool he_return_bind(HeReturnEnvironment *env, const Atom *pattern,
         env->items[env->length++] = (HeReturnVariable){
             .variable = pattern->var_id, .value = value, .structure = structure};
     } else if (pattern->kind == ATOM_EXPR) {
-        /* A field of a value, or an item of a collected tuple, is a value. */
-        HeReturnProvenance part =
+        /* A field of a value, or an item of a collected tuple, is a value,
+         * and so are its fields: every variable below has the same marks. */
+        HeReturnPart part = {env,
             (value & (HE_RETURN_COMPLETED | HE_RETURN_COLLECTED)) &&
             !(value & (HE_RETURN_RAW | HE_RETURN_VARIABLE | HE_RETURN_UNKNOWN))
-            ? HE_RETURN_VALUE : HE_RETURN_UNKNOWN;
-        for (CettaExprIndex i = 0u; i < pattern->expr.len; i++)
-            if (!he_return_bind(env, pattern->expr.elems[i], part))
-                return false;
+            ? HE_RETURN_VALUE : HE_RETURN_UNKNOWN};
+        return !atom_shared_any(pattern, he_return_part_refused,
+                                atom_is_closed, &part);
     }
     return true;
+}
+
+static bool he_return_part_refused(const Atom *atom, void *context) {
+    const HeReturnPart *part = context;
+    return atom->kind == ATOM_VAR &&
+        !he_return_bind(part->env, atom, part->value);
+}
+
+/* Whether an equation's PARAMETER matches no argument of these marks: a
+ * symbol or a grounded value has no fields, so an expression with fields
+ * meets it nowhere.  Under he-dtt a space, a grounded value, is matched by
+ * its atoms (match_space_custom). */
+static bool he_return_never_matches(const Atom *parameter,
+                                    HeReturnProvenance value) {
+    return value == HE_RETURN_SCALAR && parameter->kind == ATOM_EXPR &&
+        parameter->expr.len != 0u && !eval_he_dtt_active();
 }
 
 /* Every variable of a match pattern names part of an atom the match reads.
@@ -2414,15 +2442,7 @@ static bool he_return_bind(HeReturnEnvironment *env, const Atom *pattern,
  * value_reducible readers), so a part they bind is inert: evaluated, it is
  * itself, a value. */
 static bool he_return_bind_atom(HeReturnEnvironment *env, const Atom *pattern) {
-    if (!pattern)
-        return false;
-    if (pattern->kind == ATOM_VAR)
-        return he_return_bind(env, pattern, HE_RETURN_VALUE);
-    if (pattern->kind == ATOM_EXPR)
-        for (CettaExprIndex i = 0u; i < pattern->expr.len; i++)
-            if (!he_return_bind_atom(env, pattern->expr.elems[i]))
-                return false;
-    return true;
+    return he_return_bind(env, pattern, HE_RETURN_VALUE);
 }
 
 /* numeric-eq is a test where the dialect defines it (he, not he-compat or
@@ -2896,7 +2916,7 @@ static Atom *he_complete_literal_entry(Space *space, Arena *arena, Atom *call) {
 static bool he_projection_refused(const Atom *a, void *context) {
     Space *space = context;
     if (a->kind == ATOM_SYMBOL)
-        return symbol_id_is_builtin(atom_symbol_current_id(a)) ||
+        return symbol_id_is_builtin_for(atom_symbol_current_id(a), eval_current_language_id()) ||
             is_grounded_op(atom_symbol_current_id(a)) || space_head_declares_type(space, atom_symbol_current_id(a)) ||
             !space_type_atoms_type_no_expression_of(space, atom_symbol_current_id(a)) ||
             eval_space_has_equations(space, atom_symbol_current_id(a));
@@ -3169,7 +3189,7 @@ static HeReturnProvenance he_return_function(HeReturnAnalysis *analysis,
             } else if (he_return_grounded_step(analysis, call, env)) {
                 grounded = true;
             } else if (call_head == SYMBOL_ID_NONE ||
-                       symbol_id_is_builtin(call_head) ||
+                       symbol_id_is_builtin_for(call_head, eval_current_language_id()) ||
                        is_grounded_op(call_head) ||
                        he_return_fold_step(analysis, env, call, arena,
                                            &step) != HE_MINIMAL_FOLD_STATIC) {
@@ -3447,7 +3467,7 @@ static bool he_return_consumer(HeReturnAnalysis *analysis, const Atom *call,
     return true;
 }
 
-/* An application whose head a run binds
+/* An application whose head a run binds, no call naming the function
  * (prepared_pure_bound_head_builds_data): the machine builds it as data
  * where the head's value is data (a number or a string, or a symbol that
  * nothing defines or types) and leaves any other to the canonical
@@ -3472,11 +3492,19 @@ static HeReturnProvenance he_return_bound_head(HeReturnAnalysis *analysis,
     return HE_RETURN_COMPLETED;
 }
 
+static bool he_return_same_functions(const PpnSymbols *left,
+                                     const PpnSymbols *right) {
+    return left && right ? ppn_symbols_agree(left, right) : left == right;
+}
+
 /* Check a finite-return invariant for a recursive call family. Recursive
  * uses assume one candidate, while every equation must preserve it. No
- * assumption authorizes a mixed raw/completed return. */
+ * assumption authorizes a mixed raw/completed return.  FUNCTIONS are those
+ * the call names, NULL for none: each equation is then read as the prepared
+ * machine compiles it for them (cetta_prepared_pure_equation_instance). */
 static HeReturnProvenance he_return_call(HeReturnAnalysis *analysis, SymbolId head,
-    const HeReturnProvenance *arguments, CettaExprLen arity, uint32_t depth) {
+    const HeReturnProvenance *arguments, const PpnSymbols *functions,
+    CettaExprLen arity, uint32_t depth) {
     if (analysis->reads) {
         space_theory_reads_note(analysis->reads, head);
         /* A dependent range can consult other declarations and metatypes. */
@@ -3514,7 +3542,7 @@ static HeReturnProvenance he_return_call(HeReturnAnalysis *analysis, SymbolId he
     }
     for (HeReturnAssumption *at = analysis->assumptions; at; at = at->parent) {
         if (at->head != head || at->arity != arity) continue;
-        bool same = true;
+        bool same = he_return_same_functions(at->functions, functions);
         for (CettaExprIndex i = 0u; same && i < arity; i++)
             same = at->arguments[i] == arguments[i];
         if (same) {
@@ -3533,8 +3561,10 @@ static HeReturnProvenance he_return_call(HeReturnAnalysis *analysis, SymbolId he
     for (size_t trial = 0u; trial < sizeof(candidates) / sizeof(candidates[0]); trial++) {
         if ((candidates[trial] & HE_RETURN_STUCK) && !analysis->marks_roots)
             continue;
-        HeReturnAssumption assumption = {analysis->assumptions, head, arity,
-                                         arguments, candidates[trial]};
+        HeReturnAssumption assumption = {
+            .parent = analysis->assumptions, .head = head, .arity = arity,
+            .arguments = arguments, .functions = functions,
+            .expected = candidates[trial]};
         analysis->assumptions = &assumption;
         HeReturnProvenance result = HE_RETURN_NONE;
         bool total = false;
@@ -3558,14 +3588,19 @@ static HeReturnProvenance he_return_call(HeReturnAnalysis *analysis, SymbolId he
             if (!lhs || lhs->kind != ATOM_EXPR || lhs->expr.len != arity + 1u)
                 continue;
             HeReturnEnvironment env = {0};
-            bool general = true, valid = true;
-            for (CettaExprIndex i = 0u; valid && i < arity; i++) {
+            bool general = true, valid = true, applies = true;
+            for (CettaExprIndex i = 0u; valid && applies && i < arity; i++) {
                 const Atom *parameter = lhs->expr.elems[i + 1u];
+                applies = !he_return_never_matches(parameter, arguments[i]);
                 general &= parameter->kind == ATOM_VAR;
                 for (CettaExprIndex j = 0u; general && j < i; j++)
                     general = !var_id_eq(parameter->var_id,
                                          lhs->expr.elems[j + 1u]->var_id);
                 valid = he_return_bind(&env, parameter, arguments[i]);
+            }
+            if (!applies) {
+                free(env.items);
+                continue;
             }
             total |= general;
             if (!analysis->prepared && !declared) {
@@ -3578,7 +3613,11 @@ static HeReturnProvenance he_return_call(HeReturnAnalysis *analysis, SymbolId he
                     occurrence.rhs = test;
                 }
             }
-            HeReturnProvenance branch = valid
+            if (functions)
+                occurrence.rhs = cetta_prepared_pure_equation_instance(
+                    he_return_syntax_arena(analysis), lhs, occurrence.rhs,
+                    functions);
+            HeReturnProvenance branch = valid && occurrence.rhs
                 ? he_return_rhs(analysis, occurrence.rhs, &env, depth + 1u)
                 : HE_RETURN_UNKNOWN;
             free(env.items);
@@ -3632,7 +3671,7 @@ static bool he_follows_comparison(Space *space, const Atom *key, size_t *steps) 
             return false;
         if (he_execution_condition_head(head))
             return key->expr.len == 3u && !eval_space_has_equations(space, head);
-        if (symbol_id_is_builtin(head) || is_grounded_op(head) ||
+        if (symbol_id_is_builtin_for(head, eval_current_language_id()) || is_grounded_op(head) ||
             !space_type_atoms_type_no_expression_of(space, head) ||
             (space_head_declares_type(space, head) &&
              !cetta_prepared_pure_he_predicate(space, head, key->expr.len - 1u)))
@@ -3732,11 +3771,12 @@ static HeReturnProvenance he_return_body(HeReturnAnalysis *analysis,
         body->expr.elems[1]->kind == ATOM_EXPR &&
         (analysis->prepared || !analysis->marks_roots);
     if (sequence || (head == g_builtin_syms.let && length == 4u)) {
-        const Atom *pairs = body->expr.elems[1];
+        Atom *pairs = body->expr.elems[1];
+        Atom *scope = body->expr.elems[length - 1u];
         size_t mark = env->length;
         HeReturnProvenance result = HE_RETURN_UNKNOWN;
         for (CettaExprIndex i = 0u; i < (sequence ? pairs->expr.len : 1u); ++i) {
-            const Atom *pattern = pairs, *producer = body->expr.elems[2];
+            Atom *pattern = pairs, *producer = body->expr.elems[2];
             if (sequence) {
                 const Atom *pair = pairs->expr.elems[i];
                 if (pair->kind != ATOM_EXPR || pair->expr.len != 2u)
@@ -3768,6 +3808,19 @@ static HeReturnProvenance he_return_body(HeReturnAnalysis *analysis,
                 !he_return_lookup(env, pattern->var_id);
             if (sequence && analysis->prepared && (!fresh || value != HE_RETURN_SCALAR))
                 goto leave_let;
+            /* The machine compiles what follows with the function in the
+             * variable's place. */
+            if (analysis->prepared && cetta_prepared_pure_let_names_function(
+                    analysis->space, pattern, producer)) {
+                Arena *syntax = he_return_syntax_arena(analysis);
+                scope = cetta_prepared_pure_let_instance(
+                    syntax, pattern, producer, scope);
+                if (sequence)
+                    pairs = cetta_prepared_pure_let_instance(
+                        syntax, pattern, producer, pairs);
+                if (!scope || !pairs)
+                    goto leave_let;
+            }
             bool comparison = fresh && value == HE_RETURN_SCALAR &&
                 he_prepared_comparison(analysis, env, producer);
             if (!he_return_bind(env, pattern, value))
@@ -3775,7 +3828,7 @@ static HeReturnProvenance he_return_body(HeReturnAnalysis *analysis,
             if (comparison)
                 env->items[before].comparison = true;
         }
-        result = he_return_body(analysis, body->expr.elems[length - 1u], env, depth + 1u);
+        result = he_return_body(analysis, scope, env, depth + 1u);
     leave_let:
         env->length = mark;
         return result;
@@ -3972,11 +4025,17 @@ static HeReturnProvenance he_return_body(HeReturnAnalysis *analysis,
                                 HE_RETURN_COLLECTED))
                 result = HE_RETURN_UNKNOWN;
     }
-    else if (has_equations)
-        result = he_return_call(analysis, head, arguments, arity, depth + 1u);
+    else if (has_equations) {
+        PpnSymbols functions;
+        bool named = analysis->prepared && cetta_prepared_pure_function_arguments(
+            analysis->space, head, body->expr.elems + 1u, arity, &functions);
+        result = he_return_call(analysis, head, arguments,
+                                named ? &functions : NULL, arity, depth + 1u);
+    }
     else if (he_return_native_answers_as_is(analysis, body, arguments, arity))
         result = (HeReturnProvenance)(HE_RETURN_RAW | HE_RETURN_SCALAR);
-    else if ((head != SYMBOL_ID_NONE && !symbol_id_is_builtin(head) && !is_grounded_op(head) &&
+    else if ((head != SYMBOL_ID_NONE && !is_grounded_op(head) &&
+               !symbol_id_is_builtin_for(head, eval_current_language_id()) &&
                (!space_head_declares_type(
                     analysis->space, head) ||
                 cetta_prepared_pure_he_checked_constructor(analysis->space,
@@ -4000,6 +4059,60 @@ static HeReturnProvenance he_return_body(HeReturnAnalysis *analysis,
     else result = HE_RETURN_UNKNOWN;
     if (arguments != local) free(arguments);
     return result;
+}
+
+/* Whether he_return_body fails for `term` by what the term itself holds,
+ * whatever its calls answer: a completed value where it reads one, or a term
+ * past its bounds. The positions and the bounds are he_return_body's, but a
+ * let's body counts as read even where its producer has no answer. It stops
+ * at a completed value, however large that is. */
+static bool he_return_declines_source(Space *space, const Atom *term,
+                                      uint32_t depth, size_t *steps) {
+    if (!term || depth >= 256u || ++*steps > 32768u || atom_is_he_evaluated(term))
+        return true;
+    if (term->kind != ATOM_EXPR || !term->expr.len)
+        return false;
+    SymbolId head = atom_head_symbol_id(term);
+    Atom *const *fields = term->expr.elems;
+    CettaExprLen length = term->expr.len;
+    CettaExprIndex first = 1u;
+    if (head == g_builtin_syms.new_state || head == g_builtin_syms.new_space ||
+        head == g_builtin_syms.change_state_bang || head == g_builtin_syms.add_atom ||
+        head == g_builtin_syms.remove_atom || head == g_builtin_syms.empty_form)
+        return false;
+    if (head == g_builtin_syms.let && length == 4u) {
+        first = he_literal_split(space, fields[1], fields[2]) ? 3u : 2u;
+    } else if (head == g_builtin_syms.match && length == 4u) {
+        first = 3u;
+    } else if (head == g_builtin_syms.superpose && length == 2u &&
+               fields[1]->kind == ATOM_EXPR) {
+        length = fields[1]->expr.len;
+        fields = fields[1]->expr.elems;
+        first = 0u;
+    } else if (length == 3u && fields[1]->kind == ATOM_EXPR &&
+               head == g_builtin_syms.let_star) {
+        for (CettaExprIndex i = 0u; i < fields[1]->expr.len; i++) {
+            const Atom *pair = fields[1]->expr.elems[i];
+            if (pair->kind != ATOM_EXPR || pair->expr.len != 2u ||
+                (!he_literal_split(space, pair->expr.elems[0], pair->expr.elems[1]) &&
+                 he_return_declines_source(space, pair->expr.elems[1], depth + 1u, steps)))
+                return true;
+        }
+        first = 2u;
+    } else if (length == 3u && fields[2]->kind == ATOM_EXPR &&
+               head == g_builtin_syms.case_text) {
+        for (CettaExprIndex i = 0u; i < fields[2]->expr.len; i++) {
+            const Atom *branch = fields[2]->expr.elems[i];
+            if (branch->kind != ATOM_EXPR || branch->expr.len != 2u ||
+                he_return_declines_source(space, branch->expr.elems[1], depth + 1u, steps))
+                return true;
+        }
+        length = 2u;
+    }
+    for (CettaExprIndex i = first; i < length; i++)
+        if (he_return_declines_source(space, fields[i], depth + 1u, steps))
+            return true;
+    return false;
 }
 
 /* Whether every expression node of `value` with fields carries HE's
@@ -4350,7 +4463,8 @@ static HeExpectedCast he_cast_reading(HeCastAnalysis *analysis,
     /* A program's function no type declares (the indexed check first: the
      * type query below is the expensive one). */
     HeHeadFacts facts = he_head_facts(analysis->space, head);
-    bool untyped_function = !is_grounded_op(head) && !symbol_id_is_builtin(head) &&
+    bool untyped_function = !is_grounded_op(head) &&
+        !symbol_id_is_builtin_for(head, eval_current_language_id()) &&
         !facts.declares_type && facts.has_equations;
     /* Its call is read through its equations at E: the outermost reading
      * by the memo kept per head and E, one within a reading under that
@@ -4460,7 +4574,7 @@ static Atom *he_known_state_reference(Space *space, Atom *ref) {
     if (ref->kind == ATOM_EXPR && ref->expr.len == 1u) {
         SymbolId head = atom_head_symbol_id(ref);
         if (head == SYMBOL_ID_NONE || atom_is_he_evaluated(ref) ||
-            symbol_id_is_builtin(head) || is_grounded_op(head) ||
+            symbol_id_is_builtin_for(head, eval_current_language_id()) || is_grounded_op(head) ||
             ((eval_admitted_rule_forms() & CETTA_RULE_SYNTAX_DIRECTIONAL) &&
              space_directional_rules_may_match_known_head(space, head)))
             return NULL;
@@ -4490,7 +4604,8 @@ static Atom *he_state_reference_formal(Space *s, Arena *a, Atom *call) {
         return NULL;
     Atom *formal = cetta_instantiate_frame_syntax(a, signature->expr.elems[1]);
     SymbolId head = atom_head_symbol_id(ref);
-    if (head != SYMBOL_ID_NONE && !is_grounded_op(head) && !symbol_id_is_builtin(head) &&
+    if (head != SYMBOL_ID_NONE && !is_grounded_op(head) &&
+        !symbol_id_is_builtin_for(head, eval_current_language_id()) &&
         formal && formal->kind == ATOM_EXPR && formal->expr.len == 2u &&
         he_execution_type_name(formal->expr.elems[0], "StateMonad") &&
         formal->expr.elems[1]->kind == ATOM_VAR) {
@@ -4601,8 +4716,8 @@ static HePreparedMarks he_prepared_marks_of(HeReturnProvenance provenance) {
         : stuck ? HE_PREPARED_MARKS_ROOT : HE_PREPARED_MARKS_NONE;
 }
 
-/* The marks of a call over values, by its head and its arguments' marks
- * and projection evidence.
+/* The marks of a call over values, by its head, the functions it names, and
+ * its arguments' marks and projection evidence.
  * The classifier reads nothing else of such a call: the rest is the
  * space's program (its equations and declarations) and HE's authority, so
  * a call of the same head over arguments of the same marks is decided as
@@ -4619,53 +4734,65 @@ typedef struct {
     SymbolId head;
     CettaExprLen arity;
     uint8_t arguments[HE_MARKS_DECISION_ARITY];
+    SymbolId functions[HE_MARKS_DECISION_ARITY];
     HePreparedMarks marks;
     SpaceTheoryToken token;
     uint64_t authority;
 } HeMarksDecision;
 
+static SymbolId he_marks_decision_function(const PpnSymbols *functions,
+                                           CettaExprIndex index) {
+    return functions ? functions->id[index] : SYMBOL_ID_NONE;
+}
+
 static HeMarksDecision *he_marks_decision_slot(
-    SymbolId head, const HeReturnProvenance *arguments, CettaExprLen arity) {
+    SymbolId head, const HeReturnProvenance *arguments,
+    const PpnSymbols *functions, CettaExprLen arity) {
     HeMarksDecision *decisions = he_admission_cache(
         &g_he_admission_caches.marks_decisions,
         sizeof(HeMarksDecision) * HE_MARKS_DECISIONS);
     uint64_t key = (uint64_t)head * (HE_MARKS_DECISION_ARITY + 1u) + arity;
     for (CettaExprIndex i = 0u; i < arity; i++)
-        key = key * 131u + (uint8_t)arguments[i];
+        key = (key * 131u + (uint8_t)arguments[i]) * 131u +
+            he_marks_decision_function(functions, i);
     return &decisions[(uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 40) %
                       HE_MARKS_DECISIONS];
 }
 
 static bool he_marks_decision_find(Space *space, SymbolId head,
-    const HeReturnProvenance *arguments, CettaExprLen arity,
-    HePreparedMarks *marks) {
+    const HeReturnProvenance *arguments, const PpnSymbols *functions,
+    CettaExprLen arity, HePreparedMarks *marks) {
     if (arity > HE_MARKS_DECISION_ARITY)
         return false;
     uint64_t authority = he_execution_authority_generation();
     const HeMarksDecision *slot =
-        he_marks_decision_slot(head, arguments, arity);
+        he_marks_decision_slot(head, arguments, functions, arity);
     if (!authority || slot->authority != authority || slot->head != head ||
         slot->arity != arity || slot->token.space != space ||
         !space_theory_token_is_current(slot->token))
         return false;
     for (CettaExprIndex i = 0u; i < arity; i++)
-        if (slot->arguments[i] != (uint8_t)arguments[i])
+        if (slot->arguments[i] != (uint8_t)arguments[i] ||
+            slot->functions[i] != he_marks_decision_function(functions, i))
             return false;
     *marks = slot->marks;
     return true;
 }
 
 static void he_marks_decision_record(Space *space, SymbolId head,
-    const HeReturnProvenance *arguments, CettaExprLen arity,
-    HePreparedMarks marks) {
+    const HeReturnProvenance *arguments, const PpnSymbols *functions,
+    CettaExprLen arity, HePreparedMarks marks) {
     uint64_t authority = he_execution_authority_generation();
     if (arity > HE_MARKS_DECISION_ARITY || !authority)
         return;
-    HeMarksDecision *slot = he_marks_decision_slot(head, arguments, arity);
+    HeMarksDecision *slot =
+        he_marks_decision_slot(head, arguments, functions, arity);
     *slot = (HeMarksDecision){.head = head, .arity = arity, .marks = marks,
         .token = space_theory_token(space), .authority = authority};
-    for (CettaExprIndex i = 0u; i < arity; i++)
+    for (CettaExprIndex i = 0u; i < arity; i++) {
         slot->arguments[i] = (uint8_t)arguments[i];
+        slot->functions[i] = he_marks_decision_function(functions, i);
+    }
 }
 
 static HeExpectedCast he_expected_cast(Space *space, Atom *call,
@@ -5281,7 +5408,7 @@ static bool he_library_signatures_refused(Space *space, Arena *arena,
     }
     free(types);
     for (uint32_t i = 0u; !applies && i < errors.len; i++)
-        outcome_set_add(os, errors.items[i], env);
+        ai_publish_error(arena, os, ai_type_diagnostic(arena, errors.items[i]), env);
     bool refused = !applies && errors.len;
     applicability_errors_free(&errors);
     return refused;
@@ -5565,7 +5692,7 @@ static HeWrittenType he_written_type(Space *space, Atom *argument,
             return HE_WRITTEN_UNDEFINED;
         Atom *signature = NULL;
         if ((facts.several_functions &&
-             !symbol_id_is_builtin(head)) ||
+             !symbol_id_is_builtin_for(head, eval_current_language_id())) ||
             he_head_arity_signatures(space, head, argument->expr.len - 1u,
                                      &signature) != 1u || !signature)
             return HE_WRITTEN_UNKNOWN;
@@ -5660,7 +5787,7 @@ static bool he_call_arguments_refused(Space *space, Arena *arena, Atom *call,
                                       const Bindings *env, OutcomeSet *os) {
     SymbolId head = atom_head_symbol_id(call);
     if (head == SYMBOL_ID_NONE || call->expr.len < 2u ||
-        !symbol_id_is_builtin(head))
+        !symbol_id_is_builtin_for(head, eval_current_language_id()))
         return false;
     Atom *signature = NULL;
     uint32_t count = he_head_arity_signatures(space, head, expr_nargs(call), &signature);
@@ -5919,7 +6046,7 @@ static inline bool he_library_call_fits(Space *space, SymbolId head,
         return (cetta_he_prelude_shapes(space) & both) == both;
     }
     /* Only builtins have a written-argument or space pass here. */
-    return !symbol_id_is_builtin(head);
+    return !symbol_id_is_builtin_for(head, eval_current_language_id());
 }
 
 /* HE's check of a library operation's call before it runs: its written
@@ -6015,7 +6142,7 @@ static bool he_term_reaches_rows_in(Space *space, const Atom *term,
         he_cast_binds_into(term->expr.elems[2], term->expr.elems[3], 0u))
         return true;
     if (head != SYMBOL_ID_NONE && !is_grounded_op(head) &&
-        !symbol_id_is_builtin(head) &&
+        !symbol_id_is_builtin_for(head, eval_current_language_id()) &&
         he_head_facts(space, head).has_equations &&
         he_head_reaches_rows(space, head, reach, depth + 1u))
         return true;
@@ -6273,13 +6400,19 @@ static HePreparedMarks he_prepared_completion_admit(Space *space, Arena *arena,
         HePreparedMarks marks = HE_PREPARED_MARKS_DECLINED;
         if (valid) {
             /* The call's reading has its own budget. Its inputs are exactly
-             * the head and the argument classes recorded in this cache. */
+             * the head, the argument classes and the functions recorded in
+             * this cache. */
             SymbolId head = atom_symbol_current_id(call->expr.elems[0]);
+            PpnSymbols named;
+            const PpnSymbols *functions = cetta_prepared_pure_function_arguments(
+                space, head, call->expr.elems + 1u, arity, &named) ? &named : NULL;
             analysis.steps = 0u;
-            if (!he_marks_decision_find(space, head, arguments, arity, &marks)) {
-                marks = he_prepared_marks_of(
-                    he_return_call(&analysis, head, arguments, arity, 0u));
-                he_marks_decision_record(space, head, arguments, arity, marks);
+            if (!he_marks_decision_find(space, head, arguments, functions,
+                                        arity, &marks)) {
+                marks = he_prepared_marks_of(he_return_call(
+                    &analysis, head, arguments, functions, arity, 0u));
+                he_marks_decision_record(space, head, arguments, functions,
+                                         arity, marks);
             }
         }
         if (arguments != local) free(arguments);
@@ -6357,12 +6490,53 @@ static bool he_symbol_callable(Space *space, SymbolId symbol) {
     return callable;
 }
 
+/* The parts of values found inert (he_stream_value_inert), by address: a
+ * recursion that hands on the rest of a value then asks about each part once
+ * and not once per call. What is inert follows from the program, whose change
+ * takes a new number, and from the part; a part whose arena has released
+ * storage since is not known. Each slot keeps the last part met there. */
+#define HE_INERT_PARTS 8192u
+typedef struct {
+    const Atom *part;
+    uint64_t epoch;
+    uint32_t arena;
+    uint32_t program;
+} HeInertPart;
+typedef struct {
+    SpaceTheoryToken token;
+    uint64_t authority;
+    uint32_t program;
+    HeInertPart parts[HE_INERT_PARTS];
+} HeInertParts;
+
+typedef struct {
+    Space *space;
+    const Arena *heap, *older;
+    HeInertParts *known;
+    AtomVisitSet seen;
+    bool fault;
+} HeInertWalk;
+
+static HeInertPart *he_inert_part(const HeInertWalk *walk, const Atom *part,
+                                  uint64_t *epoch) {
+    if (!walk->known || part->expr.len < 2u || !(part->flags & ATOM_FLAG_TERM_STABLE))
+        return NULL;
+    uint32_t arena = part->arena_id;
+    if (walk->heap && arena == walk->heap->identity)
+        *epoch = walk->heap->reset_epoch;
+    else if (walk->older && arena == walk->older->identity)
+        *epoch = walk->older->reset_epoch;
+    else if (!eval_type_stamp_atom_epoch(walk->space, part, &arena, epoch))
+        return NULL;
+    return &walk->known->parts[
+        (uint32_t)(((uintptr_t)part >> 4) * 2654435761u) % HE_INERT_PARTS];
+}
+
 /* A value HE would not evaluate further: no variable, and no symbol or
  * expression head with equations, a grounded operation or a builtin. */
 /* A subexpression met again was inert where it was first met: the walk
  * stops at the first part that is not. */
-static bool he_stream_value_inert_in(Space *space, const Atom *value,
-                                     AtomVisitSet *seen, bool *fault) {
+static bool he_stream_value_inert_in(HeInertWalk *walk, const Atom *value) {
     if (!value)
         return false;
     switch (value->kind) {
@@ -6371,24 +6545,118 @@ static bool he_stream_value_inert_in(Space *space, const Atom *value,
     case ATOM_GROUNDED:
         return true;
     case ATOM_SYMBOL:
-        return !he_symbol_callable(space, atom_symbol_current_id(value));
+        return !he_symbol_callable(walk->space, atom_symbol_current_id(value));
+    case ATOM_EXPR: {
+        uint64_t epoch = 0u;
+        HeInertPart *known = he_inert_part(walk, value, &epoch);
+        if (known && known->part == value && known->arena == value->arena_id &&
+            known->epoch == epoch && known->program == walk->known->program)
+            return true;
+        if (value->expr.len > 1u && !walk->fault &&
+            !atom_visit_set_add(&walk->seen, value, &walk->fault) && !walk->fault)
+            return true;
+        for (CettaExprIndex i = 0u; i < value->expr.len; i++)
+            if (!he_stream_value_inert_in(walk, value->expr.elems[i]))
+                return false;
+        if (known)
+            *known = (HeInertPart){.part = value, .epoch = epoch,
+                .arena = value->arena_id, .program = walk->known->program};
+        return true;
+    }
+    }
+    return false;
+}
+
+/* The thread's table, its number that of `space`'s present program. */
+static HeInertParts *he_inert_parts(Space *space) {
+    uint64_t authority = he_execution_authority_generation();
+    if (!authority)
+        return NULL;
+    HeInertParts *known = he_admission_cache(
+        &g_he_admission_caches.inert_parts, sizeof(HeInertParts));
+    if (known->authority != authority || known->token.space != space ||
+        !space_theory_token_is_current(known->token)) {
+        if (++known->program == 0u) {
+            memset(known->parts, 0, sizeof(known->parts));
+            known->program = 1u;
+        }
+        known->token = space_theory_token(space);
+        known->authority = authority;
+    }
+    return known;
+}
+
+/* `heap` is the arena the caller builds in, or NULL. */
+static bool he_stream_value_inert(Space *space, const Arena *heap, const Atom *value) {
+    HeInertWalk walk = {.space = space, .heap = heap};
+    if (value && value->kind == ATOM_EXPR) {
+        walk.older = arena_older_generation(heap);
+        walk.known = he_inert_parts(space);
+    }
+    bool inert = he_stream_value_inert_in(&walk, value);
+    atom_visit_set_free(&walk.seen);
+    return inert;
+}
+
+/* Whether a rule rewrites the symbol standing alone: one whose left side is
+ * the symbol or a variable. A function of that name leaves it as it is. */
+static bool eval_symbol_has_own_rule(Space *space, SymbolId symbol) {
+    if (!eval_space_has_equations(space, symbol))
+        return false;
+    SpaceEquationCursor cursor;
+    if (!space_rule_cursor_init_view(space, symbol, eval_admitted_rule_forms(), true, &cursor))
+        return true;
+    for (;;) {
+        SpaceEquationOccurrence rule = {0};
+        SpaceEquationCursorStep step = space_rule_cursor_read(&cursor, &rule);
+        if (step == SPACE_EQUATION_CURSOR_END)
+            return false;
+        if (step != SPACE_EQUATION_CURSOR_ITEM || !rule.lhs || rule.lhs->kind == ATOM_VAR ||
+            (rule.lhs->kind == ATOM_SYMBOL && atom_symbol_current_id(rule.lhs) == symbol))
+            return true;
+    }
+}
+
+/* No part of the value is a call: no expression is headed by an operation or
+ * by a symbol with equations, and no symbol has equations of its own. PeTTa
+ * runs no symbol by itself. At a head a grounded atom may be a callable
+ * object unless it is a number, a string or a truth value, and a variable may
+ * be bound to an operation later. */
+static bool eval_value_inert_in(Space *space, const Atom *value, bool head,
+                                AtomVisitSet *seen, bool *fault) {
+    if (!value)
+        return false;
+    switch (value->kind) {
+    case ATOM_VAR:
+        return !head;
+    case ATOM_GROUNDED:
+        return !head || atom_is_number(value) ||
+               value->ground.gkind == GV_STRING || value->ground.gkind == GV_BOOL;
+    case ATOM_SYMBOL: {
+        SymbolId symbol = atom_symbol_current_id(value);
+        bool petta = eval_current_language_id() == CETTA_LANGUAGE_PETTA;
+        if (!head)
+            return petta || !eval_symbol_has_own_rule(space, symbol);
+        return !he_symbol_callable(space, symbol) &&
+               !(petta && petta_program_head_is_intrinsic(symbol));
+    }
     case ATOM_EXPR:
         if (value->expr.len > 1u && !*fault &&
             !atom_visit_set_add(seen, value, fault) && !*fault)
             return true;
         for (CettaExprIndex i = 0u; i < value->expr.len; i++)
-            if (!he_stream_value_inert_in(space, value->expr.elems[i],
-                                          seen, fault))
+            if (!eval_value_inert_in(space, value->expr.elems[i], i == 0u,
+                                     seen, fault))
                 return false;
         return true;
     }
     return false;
 }
 
-static bool he_stream_value_inert(Space *space, const Atom *value) {
+bool eval_value_is_inert(Space *space, const Atom *value) {
     AtomVisitSet seen = {0};
     bool fault = false;
-    bool inert = he_stream_value_inert_in(space, value, &seen, &fault);
+    bool inert = eval_value_inert_in(space, value, false, &seen, &fault);
     atom_visit_set_free(&seen);
     return inert;
 }
@@ -6440,7 +6708,7 @@ static bool he_stream_call_admitted(Space *space, Arena *arena, Atom *call) {
                                  call->expr.len - 1u))
         return false;
     for (CettaExprIndex i = 1u; i < call->expr.len; i++)
-        if (!he_stream_value_inert(space, call->expr.elems[i]))
+        if (!he_stream_value_inert(space, arena, call->expr.elems[i]))
             return false;
     return true;
 }
@@ -6543,7 +6811,8 @@ static bool he_live_enabled(void) {
 static bool he_live_entry(const Atom *source, SymbolId head) {
     if (!source || source->kind != ATOM_EXPR || !source->expr.len ||
         source->expr.len - 1u > HE_LIVE_ARGUMENTS || source->expr.elems[0]->kind != ATOM_SYMBOL ||
-        head == SYMBOL_ID_NONE || symbol_id_is_builtin(head) || atom_is_he_evaluated(source))
+        head == SYMBOL_ID_NONE || symbol_id_is_builtin_for(head, eval_current_language_id()) ||
+        atom_is_he_evaluated(source))
         return false;
     for (CettaExprIndex i = 1u; i < source->expr.len; ++i) {
         const Atom *arg = source->expr.elems[i];
@@ -6685,7 +6954,7 @@ static bool he_compiled_call_admitted(Space *space, Arena *arena, Atom *call,
                               raises))
         return false;
     for (CettaExprIndex i = 1u; i < call->expr.len; i++)
-        if (!he_stream_value_inert(space, call->expr.elems[i]))
+        if (!he_stream_value_inert(space, arena, call->expr.elems[i]))
             return false;
     return true;
 }
@@ -6801,32 +7070,34 @@ static bool he_bound_contains(const HeBoundVariables *bound, VarId id) {
     return false;
 }
 
-static void he_bound_add_pattern(HeBoundVariables *bound, const Atom *pattern) {
-    if (!pattern || !atom_has_vars(pattern))
-        return;
-    if (pattern->kind == ATOM_VAR) {
-        if (bound->len == bound->cap) {
-            size_t capacity = bound->cap ? bound->cap * 2u : 8u;
-            VarId *items = cetta_malloc(capacity * sizeof(*items));
-            uint64_t *versions = cetta_malloc(capacity * sizeof(*versions));
-            if (!items || !versions) { free(items); free(versions); return; }
-            if (bound->len) {
-                memcpy(items, bound->items, bound->len * sizeof(*items));
-                memcpy(versions, bound->versions, bound->len * sizeof(*versions));
-            }
-            free(bound->items);
-            free(bound->versions);
-            bound->items = items;
-            bound->versions = versions;
-            bound->cap = capacity;
+/* Asked of a pattern's atoms in turn, it finds none and adds each variable. */
+static bool he_bound_adds(const Atom *atom, void *context) {
+    HeBoundVariables *bound = context;
+    if (atom->kind != ATOM_VAR)
+        return false;
+    if (bound->len == bound->cap) {
+        size_t capacity = bound->cap ? bound->cap * 2u : 8u;
+        VarId *items = cetta_malloc(capacity * sizeof(*items));
+        uint64_t *versions = cetta_malloc(capacity * sizeof(*versions));
+        if (!items || !versions) { free(items); free(versions); return false; }
+        if (bound->len) {
+            memcpy(items, bound->items, bound->len * sizeof(*items));
+            memcpy(versions, bound->versions, bound->len * sizeof(*versions));
         }
-        bound->versions[bound->len] = ++g_he_bound_version;
-        bound->items[bound->len++] = pattern->var_id;
-        return;
+        free(bound->items);
+        free(bound->versions);
+        bound->items = items;
+        bound->versions = versions;
+        bound->cap = capacity;
     }
-    if (pattern->kind == ATOM_EXPR)
-        for (CettaExprIndex index = 0u; index < pattern->expr.len; index++)
-            he_bound_add_pattern(bound, pattern->expr.elems[index]);
+    bound->versions[bound->len] = ++g_he_bound_version;
+    bound->items[bound->len++] = atom->var_id;
+    return false;
+}
+
+static void he_bound_add_pattern(HeBoundVariables *bound, const Atom *pattern) {
+    if (pattern)
+        (void)atom_shared_any(pattern, he_bound_adds, atom_is_closed, bound);
 }
 
 /* The set operations HE applies to their tuples as given, returning the
@@ -7002,7 +7273,7 @@ static void he_raw_flow_walk(HeRawFlow *flow, const Atom *term, bool tail,
         for (CettaExprIndex index = 1u; index < len; index++) {
             const Atom *argument = term->expr.elems[index];
             if (argument->kind != ATOM_VAR &&
-                !he_stream_value_inert(flow->space, argument))
+                !he_stream_value_inert(flow->space, NULL, argument))
                 flow->flags.raw_literal = true;
         }
         return;
@@ -7106,24 +7377,30 @@ static void he_raw_flow_body(Space *space, const Atom *body, bool tail,
  * itself. The binders are a match's pattern over its template, a let's
  * pattern over its body, let*'s patterns in sequence, and a case's branch
  * pattern over its branch body. */
-static bool he_free_variable_under(HeBoundVariables *bound, const Atom *term) {
+static bool he_free_variable_in(HeBoundVariables *bound, const Atom *term,
+                                AtomPairMemory *closed) {
     if (!term || !atom_has_vars(term))
         return false;
     if (term->kind == ATOM_VAR)
         return !he_bound_contains(bound, term->var_id);
     if (term->kind != ATOM_EXPR || term->expr.len == 0u)
         return false;
+    const AtomPair here = {.left = (uint64_t)(uintptr_t)term,
+                           .left_context = he_bound_state(bound)};
+    if (atom_pair_memory_knows(closed, here))
+        return false;
+    uint64_t begun = atom_pair_memory_begin(closed, term->expr.len);
     SymbolId head = atom_head_symbol_id(term);
     size_t mark = bound->len;
     bool free_found = false;
     if (head == g_builtin_syms.match && term->expr.len == 4u) {
-        free_found = he_free_variable_under(bound, term->expr.elems[1]);
+        free_found = he_free_variable_in(bound, term->expr.elems[1], closed);
         he_bound_add_pattern(bound, term->expr.elems[2]);
-        free_found = free_found || he_free_variable_under(bound, term->expr.elems[3]);
+        free_found = free_found || he_free_variable_in(bound, term->expr.elems[3], closed);
     } else if (head == g_builtin_syms.let && term->expr.len == 4u) {
-        free_found = he_free_variable_under(bound, term->expr.elems[2]);
+        free_found = he_free_variable_in(bound, term->expr.elems[2], closed);
         he_bound_add_pattern(bound, term->expr.elems[1]);
-        free_found = free_found || he_free_variable_under(bound, term->expr.elems[3]);
+        free_found = free_found || he_free_variable_in(bound, term->expr.elems[3], closed);
     } else if (head == g_builtin_syms.let_star && term->expr.len == 3u &&
                term->expr.elems[1]->kind == ATOM_EXPR) {
         Atom *pairs = term->expr.elems[1];
@@ -7133,13 +7410,13 @@ static bool he_free_variable_under(HeBoundVariables *bound, const Atom *term) {
                 free_found = true;
                 break;
             }
-            free_found = he_free_variable_under(bound, pair->expr.elems[1]);
+            free_found = he_free_variable_in(bound, pair->expr.elems[1], closed);
             he_bound_add_pattern(bound, pair->expr.elems[0]);
         }
-        free_found = free_found || he_free_variable_under(bound, term->expr.elems[2]);
+        free_found = free_found || he_free_variable_in(bound, term->expr.elems[2], closed);
     } else if (head == g_builtin_syms.case_text && term->expr.len == 3u &&
                term->expr.elems[2]->kind == ATOM_EXPR) {
-        free_found = he_free_variable_under(bound, term->expr.elems[1]);
+        free_found = he_free_variable_in(bound, term->expr.elems[1], closed);
         Atom *branches = term->expr.elems[2];
         for (CettaExprIndex index = 0u; !free_found && index < branches->expr.len; index++) {
             Atom *branch = branches->expr.elems[index];
@@ -7149,14 +7426,23 @@ static bool he_free_variable_under(HeBoundVariables *bound, const Atom *term) {
             }
             size_t branch_mark = bound->len;
             he_bound_add_pattern(bound, branch->expr.elems[0]);
-            free_found = he_free_variable_under(bound, branch->expr.elems[1]);
+            free_found = he_free_variable_in(bound, branch->expr.elems[1], closed);
             bound->len = branch_mark;
         }
     } else {
         for (CettaExprIndex index = 0u; !free_found && index < term->expr.len; index++)
-            free_found = he_free_variable_under(bound, term->expr.elems[index]);
+            free_found = he_free_variable_in(bound, term->expr.elems[index], closed);
     }
     bound->len = mark;
+    if (!free_found)
+        atom_pair_memory_finish(closed, here, begun);
+    return free_found;
+}
+
+static bool he_free_variable_under(HeBoundVariables *bound, const Atom *term) {
+    AtomPairMemory closed = {0};
+    bool free_found = he_free_variable_in(bound, term, &closed);
+    atom_pair_memory_end(&closed);
     return free_found;
 }
 
@@ -7167,51 +7453,60 @@ static bool he_execution_has_free_variable(const Atom *root) {
     return free_found;
 }
 
-/* The occurrences of the variable `id` in `term`; past the depth bound,
- * SIZE_MAX, which reads as an escape and only keeps the closure canonical. */
-static size_t he_variable_occurrences(const Atom *term, VarId id,
-                                      uint32_t depth) {
+/* The occurrences of the variable `id` in `term`, a shared part counted once
+ * and added wherever it stands.  Past the depth bound, or where they are more
+ * than a size holds, SIZE_MAX, which reads as an escape and only keeps the
+ * closure canonical. */
+static size_t he_variable_occurrences_in(const Atom *term, VarId id,
+                                         uint32_t depth,
+                                         AtomPairMemory *counted) {
     if (!term || !atom_has_vars(term))
         return 0u;
     if (depth >= 256u)
         return SIZE_MAX;
     if (term->kind == ATOM_VAR)
         return var_id_eq(term->var_id, id);
+    if (term->kind != ATOM_EXPR)
+        return 0u;
+    const AtomPair alone = atom_pair(term, NULL);
+    const AtomPairKept *kept = atom_pair_memory_recall(counted, alone);
+    if (kept)
+        return (size_t)kept->result;
+    uint64_t begun = atom_pair_memory_begin(counted, term->expr.len);
     size_t count = 0u;
-    if (term->kind == ATOM_EXPR)
-        for (CettaExprIndex index = 0u; index < term->expr.len; index++) {
-            size_t part = he_variable_occurrences(term->expr.elems[index], id,
-                                                  depth + 1u);
-            if (part == SIZE_MAX)
-                return SIZE_MAX;
-            count += part;
-        }
+    for (CettaExprIndex index = 0u; index < term->expr.len; index++) {
+        size_t part = he_variable_occurrences_in(term->expr.elems[index], id,
+                                                 depth + 1u, counted);
+        if (part >= SIZE_MAX - count)
+            return SIZE_MAX;
+        count += part;
+    }
+    atom_pair_memory_finish_with(counted, alone, begun, (uintptr_t)count);
     return count;
 }
 
-/* Whether a variable of `pattern` outside `bound` occurs in `rhs` more often
- * than in `match`. */
-static bool he_pattern_variable_outside(const HeBoundVariables *bound,
-                                        const Atom *pattern, const Atom *match,
-                                        const Atom *rhs, uint32_t depth) {
-    if (!pattern || !atom_has_vars(pattern))
+static size_t he_variable_occurrences(const Atom *term, VarId id) {
+    AtomPairMemory counted = {0};
+    size_t count = he_variable_occurrences_in(term, id, 0u, &counted);
+    atom_pair_memory_end(&counted);
+    return count;
+}
+
+typedef struct {
+    const HeBoundVariables *bound;
+    const Atom *match, *rhs;
+} HePatternScope;
+
+/* A variable outside the scope's `bound` that occurs in its `rhs` more often
+ * than in its `match`. */
+static bool he_variable_outside(const Atom *atom, void *context) {
+    const HePatternScope *scope = context;
+    if (atom->kind != ATOM_VAR ||
+        he_bound_contains(scope->bound, atom->var_id))
         return false;
-    if (depth >= 256u)
-        return true;
-    if (pattern->kind == ATOM_VAR) {
-        if (he_bound_contains(bound, pattern->var_id))
-            return false;
-        size_t in_body = he_variable_occurrences(rhs, pattern->var_id, 0u);
-        size_t in_match = he_variable_occurrences(match, pattern->var_id, 0u);
-        return in_body == SIZE_MAX || in_match == SIZE_MAX ||
-            in_body > in_match;
-    }
-    if (pattern->kind == ATOM_EXPR)
-        for (CettaExprIndex index = 0u; index < pattern->expr.len; index++)
-            if (he_pattern_variable_outside(bound, pattern->expr.elems[index],
-                                            match, rhs, depth + 1u))
-                return true;
-    return false;
+    size_t in_body = he_variable_occurrences(scope->rhs, atom->var_id);
+    size_t in_match = he_variable_occurrences(scope->match, atom->var_id);
+    return in_body == SIZE_MAX || in_match == SIZE_MAX || in_body > in_match;
 }
 
 /* Walks `term` with the binders in scope, as he_free_variable_under does: a
@@ -7253,8 +7548,9 @@ static bool he_match_bindings_escape_walk(HeBoundVariables *bound,
     if (head == g_builtin_syms.match && term->expr.len == 4u) {
         escape = he_match_bindings_escape_under(bound, term->expr.elems[1],
                                                 rhs, depth + 1u) ||
-            he_pattern_variable_outside(bound, term->expr.elems[2], term, rhs,
-                                        0u);
+            atom_shared_any(term->expr.elems[2], he_variable_outside,
+                            atom_is_closed,
+                            &(HePatternScope){bound, term, rhs});
         he_bound_add_pattern(bound, term->expr.elems[2]);
         escape = escape || he_match_bindings_escape_under(
             bound, term->expr.elems[3], rhs, depth + 1u);
@@ -7403,39 +7699,42 @@ typedef struct {
 
 static bool he_binding_order_walk(HeBindingOrder *order, const Atom *term);
 
+/* A variable the pattern would bind after it was read unbound. */
+static bool he_binding_order_too_late(const Atom *atom, void *context) {
+    HeBindingOrder *order = context;
+    if (atom->kind != ATOM_VAR ||
+        he_bound_contains(&order->bound, atom->var_id))
+        return false;
+    if (he_bound_contains(&order->unbound_reads, atom->var_id))
+        return true;
+    he_bound_add_pattern(&order->bound, atom);
+    return false;
+}
+
 static bool he_binding_order_bind(HeBindingOrder *order, const Atom *pattern) {
-    if (!pattern || !atom_has_vars(pattern))
-        return true;
-    if (pattern->kind == ATOM_VAR) {
-        if (he_bound_contains(&order->bound, pattern->var_id))
-            return true;
-        if (he_bound_contains(&order->unbound_reads, pattern->var_id))
-            return false;
-        he_bound_add_pattern(&order->bound, pattern);
-        return true;
-    }
-    if (pattern->kind == ATOM_EXPR)
-        for (CettaExprIndex index = 0u; index < pattern->expr.len; index++)
-            if (!he_binding_order_bind(order, pattern->expr.elems[index]))
-                return false;
-    return true;
+    return !pattern || !atom_shared_any(pattern, he_binding_order_too_late,
+                                        atom_is_closed, order);
+}
+
+static bool he_binding_order_unbound(const Atom *atom, void *context) {
+    const HeBindingOrder *order = context;
+    return atom->kind == ATOM_VAR &&
+        !he_bound_contains(&order->bound, atom->var_id);
+}
+
+static bool he_binding_order_reads_nothing(const Atom *atom, void *context) {
+    (void)context;
+    return !atom_has_vars(atom) ||
+        atom_head_symbol_id(atom) == g_builtin_syms.quote;
 }
 
 /* Whether `term` reads a variable that is unbound at this point. A pattern
  * other than a variable, unified with such a value, can bind inside it. */
 static bool he_binding_order_reads_unbound(const HeBindingOrder *order,
                                            const Atom *term) {
-    if (!term || !atom_has_vars(term))
-        return false;
-    if (term->kind == ATOM_VAR)
-        return !he_bound_contains(&order->bound, term->var_id);
-    if (term->kind != ATOM_EXPR ||
-        atom_head_symbol_id(term) == g_builtin_syms.quote)
-        return false;
-    for (CettaExprIndex index = 0u; index < term->expr.len; index++)
-        if (he_binding_order_reads_unbound(order, term->expr.elems[index]))
-            return true;
-    return false;
+    return term && atom_shared_any(term, he_binding_order_unbound,
+                                   he_binding_order_reads_nothing,
+                                   (void *)order);
 }
 
 /* A value that may be open: a call, or a term with variables. */
@@ -7462,7 +7761,9 @@ static bool he_case_row_key(Space *space, const Atom *pattern, const Atom *key) 
     /* Only the uniform value mode uses the shared entry. Other contexts
      * need their own substitution and are analyzed locally. */
     CettaExprLen arity = key->expr.len - 1u;
-    bool uniform = !symbol_id_is_builtin(head) && !is_grounded_op(head);
+    bool uniform =
+        !symbol_id_is_builtin_for(head, eval_current_language_id()) &&
+        !is_grounded_op(head);
     for (CettaExprIndex i = 1u; uniform && i < key->expr.len; ++i) {
         Atom *arg = key->expr.elems[i];
         uniform = arg->kind == ATOM_VAR && !atom_is_he_evaluated(arg) &&
@@ -7704,8 +8005,8 @@ static bool he_shared_execution_enabled(void) {
 /* Whether a term computes anywhere: an application of something with
  * equations, a grounded or builtin operation other than the structural
  * forms around it, or a head that is not a symbol. */
-static bool he_execution_term_computes(Space *space, const Atom *term) {
-    if (!term || term->kind != ATOM_EXPR || term->expr.len == 0u)
+static bool he_execution_node_computes(const Atom *term, void *space) {
+    if (term->kind != ATOM_EXPR || term->expr.len == 0u)
         return false;
     const Atom *head = term->expr.elems[0];
     if (head->kind != ATOM_SYMBOL)
@@ -7713,13 +8014,12 @@ static bool he_execution_term_computes(Space *space, const Atom *term) {
     SymbolId id = atom_symbol_current_id(head);
     bool structural = id == g_builtin_syms.match || id == g_builtin_syms.comma ||
         he_execution_collection(id);
-    if (!structural && (eval_space_has_equations(space, id) ||
-                        is_grounded_op(id) || symbol_id_is_builtin_for(id, eval_current_language_id())))
-        return true;
-    for (CettaExprIndex index = 1u; index < term->expr.len; index++)
-        if (he_execution_term_computes(space, term->expr.elems[index]))
-            return true;
-    return false;
+    return !structural && (eval_space_has_equations(space, id) ||
+                           is_grounded_op(id) || symbol_id_is_builtin_for(id, eval_current_language_id()));
+}
+
+static bool he_execution_term_computes(Space *space, const Atom *term) {
+    return atom_shared_any(term, he_execution_node_computes, NULL, space);
 }
 
 /* A call whose arguments read no equations: a refusal is its head's. */
@@ -7728,6 +8028,24 @@ static bool he_execution_plain_arguments(Atom *source) {
         if (source->expr.elems[index]->kind == ATOM_EXPR)
             return false;
     return true;
+}
+
+/* Whether a value that HE has marked as evaluated is an argument of CALL, or
+ * of a call or a constructor among its arguments.  The facts of a node say
+ * where a mark can be, so that no other part is looked at. */
+static bool he_execution_holds_evaluated(const Atom *call, uint32_t depth) {
+    for (CettaExprIndex index = 1u; index < call->expr.len; index++) {
+        const Atom *argument = call->expr.elems[index];
+        if (!atom_may_hold_he_mark(argument))
+            continue;
+        if (atom_is_he_evaluated(argument))
+            return true;
+        SymbolId head = atom_head_symbol_id(argument);
+        if (head != SYMBOL_ID_NONE && !symbol_id_is_builtin(head) &&
+            depth < 32u && he_execution_holds_evaluated(argument, depth + 1u))
+            return true;
+    }
+    return false;
 }
 
 /* The checks that need no read window: the language, the switches, the
@@ -7766,6 +8084,12 @@ static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
     if (!structural && source_head != SYMBOL_ID_NONE &&
         (is_grounded_op(source_head) ||
          symbol_id_is_builtin_for(source_head, eval_current_language_id())))
+        return false;
+    /* A call that holds a value HE has evaluated already is refused by the
+     * reading of its marks (he_return_body).  The value's mark says so
+     * without a walk through the value, which the canonical route would
+     * otherwise pay at each call of a loop that carries it. */
+    if (!structural && he_execution_holds_evaluated(source, 0u))
         return false;
     /* Typed ordinary heads are refused by full admission before their
      * closure is visited. Do not first walk their argument/flow trees just
@@ -7828,6 +8152,13 @@ static bool he_shared_execution_admit_environment(Space *space, Arena *arena,
         live.count = 0;
         admission.live_checks = &live;
     }
+    /* The walks below visit every part of the source, the values in it
+     * included. A source that its own operands keep with the canonical owner
+     * is not walked: a recursion that hands on a large value would walk it
+     * at every call. */
+    size_t steps = 0u;
+    if (he_return_declines_source(space, source, 0u, &steps))
+        return false;
     /* The source is a body too: a match's bindings it reads past the
      * match, and a variable it shares across collected alternatives, keep
      * the canonical owner, as they do in an equation of the closure. */
@@ -7990,12 +8321,16 @@ static inline __attribute__((always_inline)) bool he_shared_execution_try_kernel
     if (!he_shared_execution_admit_environment(space, arena, source, preserve_bindings,
                                                environment, &plan))
         return false;
-    /* A bounded call (see he_canonical_call_bounded) asks for the successes
-     * its selection still needs. The machine completes an effectful closure
-     * before it delivers an answer, so it would perform the effects of the
+    /* The machine performs a closure's effects itself. Where effects are
+     * refused, the canonical owner refuses each at its call. */
+    if (plan.effects && eval_speculative_active())
+        return false;
+    /* A call of a bounded run (see he_canonical_call) whose answers are taken
+     * one at a time. The machine completes an effectful closure before it
+     * delivers an answer, so it would perform the effects of the
      * alternatives the selection skips: the canonical owner runs it.
      * It also runs what would write into SPACE where guards are taken, as in
-     * a waiting rule's turn: the read window above stays open to the end. */
+     * a waiting transform's turn: the read window above stays open to the end. */
     if (plan.effects && (CETTA_COORDINATION_ACTIVE() ||
                          (g_he_answer_bound.root && source == g_he_answer_bound.root)))
         return false;

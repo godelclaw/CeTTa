@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 
 from check_contextual_gslt import run
 from check_declared_equations import Goal, lower_goal, write_goal
@@ -165,7 +166,8 @@ def check_scope_rules(binary, work, library):
     alpha = work / "fresh-local-names.module"
     alpha.write_text(original.read_text().replace("^a.", "^other.")
                      .replace('^other."Var"(a)', '^other."Var"(other)')
-                     .replace('      Split . p:Term, q:Term | a #', '      Split . p:Term, q:Term | other #'))
+                     .replace('      Split . p:Term, q:Term | a #', '      Split . p:Term, q:Term | other #')
+                     .replace('      OutputOnly . p:Term | a #', '      OutputOnly . p:Term | other #'))
     modules = [original, alpha]
     # Change only the inner binder, leaving the capture and guard fixed.
     for inner in ("c", "b"):
@@ -193,17 +195,18 @@ def check_scope_rules(binary, work, library):
     tied = lam('("Var" u)')
     for movement, equation in variants:
         program = movement.read_text()
-        assert program.count('(literal-name "a")') == 6, program
+        assert program.count('(literal-name "a")') == 5, program
         for atom in ("a", "b"):
             body = var(atom)
             for left, right in (
                 (f'("Pair" {body} {tied})', '("Ok")'),
-                (f'("Check" {body})', lam(body)),
                 (f'("Test" {body})', '("Ok")'),
                 (f'("Batch" {body} ("Many" {body}))', '("Ok")'),
                 (f'("Other" {lam(body)} {tied})', lam(body)),
             ):
                 prove(program, left, right, atom != "a")
+            # The name of the new binder is no name of the subject.
+            prove(program, f'("Check" {body})', lam(body), True)
             left, right = f'("Pair" {body} {tied})', f'("Pair" {tied} {body})'
             for start, finish in ((left, right), (right, left)):
                 prove(equation.read_text(), start, finish, atom != "a", op="=")
@@ -311,7 +314,9 @@ def check_dependencies(binary, work, library, example):
             prove(program, source(y), "~>", target('("A")'), succeeds=False)
 
     program = law.read_text()
-    assert "(fresh " not in program and program.count('(@apply $p A C)') == 2
+    # Both sides apply p to the same two binders in the same order.
+    uses = re.findall(r"\(@apply \$p (?:A C|C A)\)", program)
+    assert "(fresh " not in program and len(uses) == 2 and uses[0] == uses[1], uses
     for body in ("A", "C", '("A")', '("Pair" A C)', '("Pair" C A)', "B"):
         left = f'("Guard" (A. (B. (C. {body}))))'
         right = f'("Keep" (C. (A. {body if body != "B" else "C"})))'
@@ -362,6 +367,14 @@ def check_schematic_judgments(binary):
     same = wrapped.replace('(apart $x ("A"))', '(apart $x ("G" ("A")))')
     assert ask(same, claim)[-1].startswith("(conditional-proof undecided ")
     assert ask(same, f'(read-proof {claim[:-1]} {evidence}))')[-1].startswith("(conditional-proof undecided ")
+
+    # Among the elements of a collection it can become the unit, and the collection is then its other element.
+    collected = guarded + '(result-sort "Par" "T")\n(collection "Par" bag (rest (HashBag "T")) (sort "T") flatten (unit ("A")))\n'
+    for element, verdict in (("$x", "undecided"), ('("G" ("A"))', "proved")):
+        beside = collected.replace('(apart $x ("A"))', f'(apart ("Par" {element} ("G" ("G" ("A")))) ("G" ("G" ("A"))))')
+        assert beside != collected
+        result = ask(beside, claim)[-1]
+        assert result.startswith(f"(conditional-proof {verdict} "), (element, result)
 
 
 def check_schematic_freshness(binary, work, lib):

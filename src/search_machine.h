@@ -137,12 +137,12 @@ typedef enum {
 typedef CettaArgumentUse (*CettaArgumentUseJudgment)(
     void *context, const Atom *call, CettaExprIndex argument);
 
+/* Whether LEFT and RIGHT mention a variable in common.  True also where the
+ * answer would take a look at many variables. */
+bool cetta_observation_atoms_share_variable(const Atom *left, const Atom *right);
+
 bool cetta_observation_atom_contains_var(
     const Atom *root, VarId variable);
-/* Whether VARIABLE occurs in VALUE read in its context: a contextual value's
- * variables are those of its frame. */
-bool cetta_observation_value_contains_var(
-    BindingValue value, VarId variable);
 bool cetta_observation_environment_var_is_private(
     const Bindings *environment, VarId variable);
 /* ROOT is something that runs, or a PAIR.  Only an occurrence that runs is a

@@ -4,6 +4,7 @@
 #include "atom.h"
 #include "space.h"
 #include "native_query.h"
+#include "read_log.h"
 #include "rule_memory.h"
 #include "symbol.h"
 #include "generated/transform_engine.generated.h"
@@ -320,6 +321,9 @@ typedef struct {
     Space *space;
     const SpaceEntry *changes;   /* all of them, since it was as the space is */
     bool changed;
+    /* How often the program of the space has changed in it, and in those that
+     * it is a copy of within the step. */
+    uint64_t program;
 } CettaTransformCopy;
 
 typedef struct {
@@ -456,6 +460,15 @@ typedef struct {
     bool (*visit_bound)(void *context, Arena *a, Atom *expression,
                         const Bindings *bindings, Atom *variables,
                         CettaTransformReply reply, void *data, Atom **error_out);
+    /* Optional. Ask a let's code again, as visit_bound asked it, when its
+     * firing is about to commit and something it read has changed: call
+     * REPLY for each answer it has now, until REPLY returns false. The
+     * question asked may only look (CettaEvalReadScope.looks): where the
+     * code would do something it is stopped, and has no answer. False, with
+     * *error_out set, only when the evaluation was interrupted. */
+    bool (*ask_again)(void *context, Arena *a, Atom *expression,
+                      const Bindings *bindings, Atom *variables,
+                      CettaTransformReply reply, void *data, Atom **error_out);
     /* Optional.  A let that is a test of integers, as the comparison a
      * join of the conjuncts before it can make while it joins
      * (CettaNativeQueryFilter): the let passes exactly where the
@@ -497,6 +510,13 @@ typedef struct {
     /* The table that the thread's named states are set in: its step's own until
      * that is decided, and no other thread's. */
     Registry *(*named_registry)(void);
+    /* Where what functions remember stands (CettaEvalReadScope.remembered). */
+    uint64_t (*memory)(void);
+    /* Where an enclosing observer is told what each answer rests on, or NULL
+     * (CettaEvalReadScope.log).  A firing rests on what it was validated
+     * against: the copies of the stored atoms it met, its conditions and what
+     * the code of its lets read on the way to it. */
+    CettaReadLog *reads;
 } CettaTransformHost;
 
 /* `call` is (tf:fire SPACE CONJUNCTS TEMPLATE), or (tf:fire-into SPACE

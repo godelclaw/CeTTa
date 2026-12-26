@@ -235,9 +235,10 @@ followed by a look at that job.  An atom taken out and put back is no news, unle
 rule has fired for it: it is another atom then, and the rule fires for that one, too.
 But two rules whose questions both change what the other's have read, as two that draw
 numbers from one counter, look again and again.
-Where every question has said yes and the rule still cannot fire, since one of them has
-changed what another had read, the match is tried once more.  If it is spoilt again, the
-rule waits for news from others.
+The questions of a firing follow one another, so what one of them changes never keeps the
+rule from firing.  Alternatives of one question can disturb each other: what one of them
+has changed counts for the others.  Where that spoils a match whose questions have all said
+yes, it is tried once more.  If it is spoilt again, the rule waits for news from others.
 
 What follows from a firing
 --------------------------

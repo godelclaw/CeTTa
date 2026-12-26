@@ -13,6 +13,7 @@
 #include "tcalc_derivation.h"
 #include "tcalc_collection.h"
 #include "tcalc_binder.h"
+#include "tcalc_lists.generated.h"
 #include "tcalc_term_memo.h"
 
 #include <float.h>
@@ -406,21 +407,21 @@ static TcTerm result_head(const TcTerms *terms, TcTerm sort) {
  * A lambda can also abstract the incoming scope. In that case its
  * application may have a different type from the lambda itself. */
 static TcDecision start(TcTerms *terms, const ProgramView *program, TcBinder **binder,
-                        Demand *d, bool contextual) {
+                        Demand *d, bool contextual, uint64_t *remaining) {
     const Slot *s = d->slot;
     if (!d->sort || s->form == INDEX) return TC_DECIDED_ADMITTED;
     if (s->form == LITERAL)
-        return tc_literal_sort(terms, program, s->value, tc_sort_value(terms, d->sort)) ?
+        return tc_literal_sort(terms, program, s->value, d->sort) ?
             TC_DECIDED_ADMITTED : TC_DECIDED_DECLINED;
     if (s->value && s->head == s->value && tc_free_name(terms, s->value))
-        return tc_same_sort(terms, tc_formation_sort(terms, program, s->value, NULL, 0), d->sort) ?
+        return tc_formation_sort(terms, program, s->value, NULL, 0, remaining) == d->sort ?
             TC_DECIDED_ADMITTED : TC_DECIDED_DECLINED;
     if (s->form == BLOCK)
         return tc_variadic_arrow(terms, d->sort) ? TC_DECIDED_ADMITTED : TC_DECIDED_DECLINED;
     if (tc_kind(terms, s->head) == TC_BINDING) {
         if (tc_value(terms, s->head) != TC_BINDER_LAMBDA || contextual) return TC_DECIDED_ADMITTED;
         TcTerm domain;
-        return tc_function_scope(terms, binder, d->sort, 0, &domain, &d->element);
+        return tc_function_scope(terms, binder, d->sort, 0, &domain, &d->element, remaining);
     }
     const TcConstructor *op = tc_constructor(program, s->head);
     if (op && op->dependent) {
@@ -439,7 +440,7 @@ static TcDecision start(TcTerms *terms, const ProgramView *program, TcBinder **b
     TcTerm result = law && law->sort ? law->sort : op ? op->type : 0;
     if (tc_kind(terms, s->head) == TC_EXPRESSION && tc_builtin_collection_kind(terms, s->head))
         result = s->head;
-    return result && !tc_same_sort(terms, result, d->sort) ?
+    return result && result != d->sort ?
         TC_DECIDED_DECLINED : TC_DECIDED_ADMITTED;
 }
 
@@ -447,7 +448,7 @@ static TcDecision finish(TcTerms *terms, const TcTermSupply *bank, Demand *d, Tc
     Slot *s = d->slot;
     if (d->telescope) {
         TcTerm given = tc_telescope_result(terms, d->telescope);
-        if (!given || (tc_ground(terms, given) && !tc_same_sort(terms, given, d->sort)))
+        if (!given || (tc_ground(terms, given) && given != d->sort))
             return TC_DECIDED_DECLINED;
     }
     if (!s->value) {
@@ -487,7 +488,7 @@ static TcDecision generate(TcTerms *terms, const ProgramView *program, TcTermSup
             if (s->value && !d->sort) { value = s->value; --depth; continue; }
             if (!*remaining) { status = TC_DECIDED_INTERRUPTED; break; }
             --*remaining;
-            status = start(terms, program, &binder, d, depth == 1 && contextual);
+            status = start(terms, program, &binder, d, depth == 1 && contextual, remaining);
             if (status != TC_DECIDED_ADMITTED) break;
             d->tuple = s->tuple;
             d->fields = malloc(((size_t)n + 1) * sizeof(*d->fields));
@@ -501,7 +502,7 @@ static TcDecision generate(TcTerms *terms, const ProgramView *program, TcTermSup
                  * world. Only propagate indices whose value is fixed. */
                 TcTerm argument = tc_has_binding(terms, value) ? tc_unknown(terms, 0) : value;
                 if (!argument) { status = TC_DECIDED_NO_MEMORY; break; }
-                status = tc_function_scope(terms, &binder, d->telescope, argument, &domain, &d->telescope);
+                status = tc_function_scope(terms, &binder, d->telescope, argument, &domain, &d->telescope, remaining);
                 if (status != TC_DECIDED_ADMITTED) break;
             }
         }
@@ -566,6 +567,142 @@ static TcDecision function_terms(TcTerms *terms, const ProgramView *program, TcT
     return TC_DECIDED_ADMITTED;
 }
 
+/* The names of the binders around a part of a term, the innermost one
+ * last. Each binder is opened with a name of its own. */
+typedef struct { TcTerm name; uint32_t outer; uint32_t depth; } OpenedBinder;
+
+/* A part below n binders can be the value of a function of k of them, if
+ * no other one occurs in it. Propose it for each choice of k binders in
+ * the order in which they stand. */
+static TcDecision part_functions(TcTerms *terms, TcTerm part, const OpenedBinder *opened, uint32_t inner,
+                                 uint32_t arguments, TcTerm *values, size_t count, size_t *used,
+                                 uint64_t *remaining) {
+    uint32_t n = inner ? opened[inner - 1].depth : 0;
+    if (arguments > n) return TC_DECIDED_ADMITTED;
+    TcTerm *name = calloc((size_t)n + 1, sizeof(*name)), *chosen = calloc((size_t)arguments + 1, sizeof(*chosen));
+    bool *needed = calloc((size_t)n + 1, sizeof(*needed));
+    uint32_t *pick = calloc((size_t)arguments + 1, sizeof(*pick));
+    TcDecision status = TC_DECIDED_NO_MEMORY;
+    if (!name || !chosen || !needed || !pick) goto done;
+    uint32_t required = 0;
+    for (uint32_t at = inner, i = n; i; at = opened[at - 1].outer) {
+        name[--i] = opened[at - 1].name;
+        TcTerm function = tc_binder_abstract(terms, name[i], part);
+        if (!function) goto done;
+        /* The name occurs in the part if abstracting it leaves an index. */
+        TcDecision absent = tc_locally_closed(terms, tc_item(terms, function, 1));
+        if (absent == TC_DECIDED_NO_MEMORY) goto done;
+        needed[i] = absent != TC_DECIDED_ADMITTED;
+        required += needed[i];
+    }
+    status = TC_DECIDED_ADMITTED;
+    if (required > arguments) goto done;
+    for (uint32_t i = 0; i < arguments; ++i) pick[i] = i;
+    while (*used < count) {
+        if (!*remaining) { status = TC_DECIDED_INTERRUPTED; break; }
+        --*remaining;
+        uint32_t covered = 0;
+        for (uint32_t i = 0; i < arguments; ++i) {
+            chosen[i] = name[pick[i]];
+            covered += needed[pick[i]];
+        }
+        if (covered == required) {
+            TcTerm value = arguments ? tc_binder_capture(terms, chosen, arguments, part) : part;
+            if (!value) { status = TC_DECIDED_NO_MEMORY; break; }
+            propose(values, used, count, value);
+        }
+        uint32_t i = arguments;
+        while (i && pick[i - 1] == n - arguments + i - 1) --i;
+        if (!i) break;
+        ++pick[i - 1];
+        for (; i < arguments; ++i) pick[i] = pick[i - 1] + 1;
+    }
+done:
+    free(name);
+    free(chosen);
+    free(needed);
+    free(pick);
+    return status;
+}
+
+/* A value that only a result names is usually a part of the requested
+ * endpoint. Propose its subterms, from the outside in. A part below
+ * binders is proposed as a function of them. */
+static TcDecision endpoint_terms(TcTerms *terms, const ProgramView *program, TcTerm sort, TcTerm *values,
+                                 size_t count, size_t *used, uint64_t *remaining) {
+    typedef struct { TcTerm term; uint32_t inner; } Part;
+    Part *queue = NULL;
+    OpenedBinder *opened = NULL;
+    size_t size = 0, capacity = 0, room = 0;
+    uint32_t binders = 0, arguments = 0;
+    TcTermMemo seen = {0};
+    TcTerm domain, range;
+    TcBinder *binder = tc_binder_new(terms);
+    TcDecision status = TC_DECIDED_NO_MEMORY;
+    if (!binder) return status;
+    for (; sort && tc_function_scope(terms, &binder, sort, 0, &domain, &range, remaining) == TC_DECIDED_ADMITTED;
+         ++arguments) sort = range;
+    if (program->question_output) {
+        if (!(queue = malloc(sizeof(*queue)))) goto done;
+        queue[0] = (Part){program->question_output, 0};
+        size = capacity = 1;
+    }
+    for (size_t i = 0; i < size && *used < count; ++i) {
+        if (!*remaining) { status = TC_DECIDED_INTERRUPTED; goto done; }
+        --*remaining;
+        Part part = queue[i];
+        TcTerm place[] = {tc_integer(terms, part.inner), part.term};
+        TcTerm key = part.inner ? tc_expression(terms, place, 2) : part.term;
+        if (!key) goto done;
+        if (tc_memo_get(&seen, key)) continue;
+        if (!tc_memo_put(&seen, key, key)) goto done;
+        TcDecision closed = tc_locally_closed(terms, part.term);
+        if (closed == TC_DECIDED_NO_MEMORY) goto done;
+        if (closed == TC_DECIDED_ADMITTED) {
+            if (!part.inner) propose(values, used, count, part.term);
+            else {
+                /* The whole function, and the part as a function of the binders around it. */
+                TcDecision offered = part_functions(terms, part.term, opened, part.inner, 0, values, count, used, remaining);
+                if (offered == TC_DECIDED_ADMITTED && arguments)
+                    offered = part_functions(terms, part.term, opened, part.inner, arguments, values, count, used, remaining);
+                if (offered != TC_DECIDED_ADMITTED) { status = offered; goto done; }
+            }
+        }
+        if (tc_kind(terms, part.term) != TC_EXPRESSION || tc_free_name(terms, part.term)) continue;
+        uint32_t length = tc_length(terms, part.term), inner = part.inner;
+        TcTerm body = 0;
+        if (tc_binder_tag(terms, part.term) == TC_BINDER_LAMBDA && length == 2) {
+            TcTerm name = tc_private_name(terms);
+            if (binders == room) {
+                room = room ? 2 * room : 8;
+                OpenedBinder *more = room > UINT32_MAX ? NULL : realloc(opened, room * sizeof(*opened));
+                if (!more) goto done;
+                opened = more;
+            }
+            opened[binders] = (OpenedBinder){name, inner, inner ? opened[inner - 1].depth + 1 : 1};
+            inner = ++binders;
+            body = name ? tc_binder_substitute(binder, tc_item(terms, part.term, 1), name) : 0;
+            if (!body) goto done;
+        }
+        for (uint32_t j = 1; j < length; ++j) {
+            if (size == capacity) {
+                capacity *= 2;
+                Part *more = capacity > SIZE_MAX / sizeof(*queue) ? NULL : realloc(queue, capacity * sizeof(*queue));
+                if (!more) goto done;
+                queue = more;
+            }
+            queue[size++] = (Part){body ? body : tc_item(terms, part.term, j), inner};
+        }
+    }
+    status = TC_DECIDED_ADMITTED;
+done:
+    tc_binder_free(binder);
+    free(opened);
+    free(queue);
+    free(seen.slots);
+    return status;
+}
+
 /* A known endpoint can fill an earlier request. A function producing
  * the requested output can either abstract over an argument or ignore
  * it. Enclosing names are already open in this frame. This finite
@@ -593,6 +730,8 @@ static TcDecision local_terms(TcTerms *terms, const ProgramView *program, TcTerm
             if (tc_ground(terms, head)) propose(values, used, count, head);
         }
     }
+    if (tc_form_head(terms, goal, "inhabited"))
+        return endpoint_terms(terms, program, tc_item(terms, goal, 1), values, count, used, remaining);
     if (!goal || *used == count || !tc_transition_premise(terms, goal, NULL)) return TC_DECIDED_ADMITTED;
     TcTerm in = tc_item(terms, goal, 2), out = tc_item(terms, goal, 3);
     if (tc_ground(terms, out)) propose(values, used, count, out);

@@ -44,15 +44,21 @@ uint32_t tc_relation_position(const TcTerms *terms, TcRelationEndpoint endpoint,
 bool tc_form_head(const TcTerms *terms, TcTerm form, const char *name);
 TcTerm tc_proof_assumption(const TcTerms *terms, const ProgramView *program, TcTerm citation);
 TcTerm tc_encode_endpoint_sorts(TcTerms *terms, TcTerm source, TcTerm target);
-bool tc_decode_endpoint_sorts(const TcTerms *terms, TcTerm pair, TcTerm *source, TcTerm *target);
+bool tc_decode_endpoint_sorts(TcTerms *terms, TcTerm pair, TcTerm *source, TcTerm *target);
+TcTerm tc_endpoint_form(TcTerms *terms, TcTerm annotation);
+TcDecision tc_endpoint_view(TcTerms *terms, TcTerm annotation, TcTerm pattern, TcNullaryValue value, TcTerm *view);
+TcTerm tc_sort_annotation(TcTerms *terms, TcTerm form);
+TcTerm tc_annotated_form(TcTerms *terms, TcTerm form);
 TcTerm tc_private_name(TcTerms *terms);
+bool tc_is_private_name(const TcTerms *terms, TcTerm name);
 TcTerm tc_close_premise_scope(TcTerms *terms, TcTerm term, TcOpenScope scope);
+TcTerm tc_close_opened_scope(TcTerms *terms, TcTerm term, TcTerm sorts, TcOpenScope scope);
 TcTerm tc_close_telescope(TcTerms *terms, TcOpenScope scope, TcTerm tail);
 TcDecision tc_open_premise_proof(TcTerms *terms, TcTerm proof, TcOpenScope scope, TcTerm *claim);
 TcDecision tc_fresh_proof_scope(TcTerms *terms, TcTerm proof, TcSortEntry **names, size_t *count);
-TcTerm tc_relation_table(const TcTerms *terms, const ProgramView *program, TcTerm name, TcTerm sorts);
+TcTerm tc_relation_table(TcTerms *terms, const ProgramView *program, TcTerm name, TcTerm sorts);
 TcTerm tc_relation_statement(TcTerms *terms, TcTerm name, TcTerm sorts, TcTerm tuple);
-TcDecision tc_check_relation_fact(const TcTerms *terms, const ProgramView *program, TcTerm fact, uint64_t *remaining);
+TcDecision tc_check_relation_fact(TcTerms *terms, const ProgramView *program, TcTerm fact, uint64_t *remaining);
 TcTerm tc_witness_edge(TcTerms *terms, const ProgramView *program,
                         TcContextMove move, const TcContextSelector *place);
 
@@ -97,13 +103,20 @@ TcDecision tc_term_prefix(TcTerms *terms, const ProgramView *program, TcTermSupp
 TcStoreStatus tc_premise_values(TcTerms *terms, const ProgramView *program, TcPremiseTable *table,
                                 TcOpenScope scope, TcTerm goal, TcTerm later,
                                 TcTerm **values, size_t *count, uint64_t *remaining);
-TcPremiseTable *tc_premise_table_new(const ProgramView *program);
+TcPremiseTable *tc_premise_table_new(const TcTerms *terms, const ProgramView *program);
 void tc_premise_table_free(TcPremiseTable *table);
 TcPremiseRound tc_premise_round(TcTerms *terms, const ProgramView *program, const TcInterpretation *how,
                                  TcPremiseTable *table, bool witness, TcContextMoves **first, uint64_t *remaining);
-TcStoreStatus tc_request_at(TcTerms *terms, TcPremiseTable *table, TcTerm sort, TcTerm source,
+/* WANTED is what the one step asked for has to make. Zero asks for
+ * every step. A request with a wanted result may leave out others. */
+TcStoreStatus tc_request_at(TcTerms *terms, TcPremiseTable *table, TcTerm sort, TcTerm source, TcTerm wanted,
                             TcOpenScope scope, TcPremiseRelation relation, TcInternalPolicy internal,
                             TcPlaces places, uint32_t spelling, size_t *request, size_t *answers);
+/* Can a rule ask for a value that only its result names? Then it helps
+ * to say what the step has to make. */
+bool tc_asks_results(const TcPremiseTable *table);
+TcTerm tc_wanted_result(const TcPremiseTable *table);
+bool tc_occurs(const TcTerms *terms, TcTerm part, TcTerm term);
 TcStoreStatus tc_premise_request(TcTerms *terms, TcPremiseTable *table, TcTerm sort, TcTerm source,
                                    TcOpenScope scope, TcPremiseRelation relation, TcInternalPolicy internal,
                                    size_t *request, size_t *answers);

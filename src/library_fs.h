@@ -7,7 +7,12 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <sys/types.h>
+
+/* The library's bit in a session's import mask. */
+#define CETTA_LIBRARY_FS (1u << 1)
+
 struct CettaLibraryContext;
+struct Space;
 
 typedef enum {
     CETTA_FS_CODEC_OK = 0,
@@ -41,6 +46,18 @@ int cetta_fs_open_owned(const char *path, int flags, mode_t mode);
 /* Stateful filesystem observations are completed values. */
 bool cetta_fs_call(struct CettaLibraryContext *ctx, Arena *arena,
                    Atom *head, Atom **args, uint32_t nargs, CettaCallOutcome *out);
+/* Whether fs:open-read has answered a reader. If not, the answer says why. */
+bool cetta_fs_is_reader(Atom *answer);
+/* Unconditionally close an owned file-reader handle during scope teardown,
+ * ignoring host interruption and treating an already-closed handle as a no-op. */
+void cetta_fs_close_owned_silent(struct CettaLibraryContext *ctx, Atom *owner);
+/* Scoped file-reader bracket implemented in eval.c: opens PATH, invokes FN
+ * with the owned handle in the caller's space and dialect, and closes the
+ * handle unconditionally on return, empty, error, raise, or interruption. */
+bool cetta_eval_fs_with_open_read(struct CettaLibraryContext *ctx,
+                                  struct Space *space, Arena *arena,
+                                  Atom *head, Atom **args, uint32_t nargs,
+                                  CettaCallOutcome *out);
 
 /* Reading or writing a whole regular file is one step for the program's other
  * branches, whatever number of calls to the system it takes: one that writes

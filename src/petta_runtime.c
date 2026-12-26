@@ -66,6 +66,8 @@ static bool petta_runtime_symbol_facts_current(
 
 static PettaRuntimeOp petta_runtime_op(
     const CettaLibraryContext *context, SymbolId head) {
+    if (!petta_program_language_has_word(head))
+        return PETTA_RUNTIME_OP_NONE;
     const struct CettaPettaRuntimeState *state =
         context ? context->petta_runtime : NULL;
     if (!petta_runtime_symbol_facts_current(state))
@@ -186,6 +188,24 @@ bool cetta_random_between(struct CettaPettaRuntimeState *state,
     uint64_t offset = petta_runtime_random_bounded(state, bound);
     pthread_mutex_unlock(&state->random_mutex);
     *value = (int64_t)((uint64_t)minimum + offset);
+    return true;
+}
+
+bool cetta_random_state(struct CettaPettaRuntimeState *state, uint64_t *value) {
+    if (!state || !state->random_mutex_ready || !value)
+        return false;
+    pthread_mutex_lock(&state->random_mutex);
+    *value = state->random_state;
+    pthread_mutex_unlock(&state->random_mutex);
+    return true;
+}
+
+bool cetta_random_restart(struct CettaPettaRuntimeState *state, uint64_t value) {
+    if (!state || !state->random_mutex_ready)
+        return false;
+    pthread_mutex_lock(&state->random_mutex);
+    state->random_state = value;
+    pthread_mutex_unlock(&state->random_mutex);
     return true;
 }
 

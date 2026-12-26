@@ -119,53 +119,41 @@ The native evaluator checks stored claims, conditions on absence,
 uniqueness and collections, the program and its permissions. A service
 that uses the evaluator's read hooks also records space versions,
 initially empty named locations and managed or named state reads.
-Other code can run between a question and the firing of its answers:
-a later premise, the continuation of an earlier answer, or another
-thread. These rules say which answers still fire:
+Other code can run between a question and the firing of its answers: a
+later premise, the continuation of an earlier answer, or another thread.
+One law says which answers still fire. A firing is one step, as if its
+premises were asked one after another at the moment when it fires:
 
-  * What a question has read must still be so when the rule fires, except
-    for the question's own changes, each by itself. A service can look
-    through a log and add an entry. Its own entry leaves the answer alone,
-    and one that somebody else adds there cancels it. A change to something
-    that it has not read never does.
-  * What a question has ended itself, by taking an atom that it had not put
-    there or by setting a state that it has read, cannot also be so when
-    the rule fires. The answer stands as it was given, and only what others
-    had changed there before that counts. A service can read a counter,
-    advance it, and keep the number, and it may read the new number back.
-    Asking for the same once more is no new condition. Taking one of several
-    atoms that it has found is a draw from them all: the others may go or
-    more may come before the rule fires.
-  * A question that only looked must still have the same answers. If the
-    program has changed, the question is asked again. Its answers fire if
-    they are the same and as many as before. Otherwise none of them does.
-    A space that a question evaluates in, as (evalc (plan) &rules) does,
-    belongs to the program. Asked again, a question only looks. Where it
-    would now do something, it does nothing, and its answers are not the
-    same.
-  * A question that did something has happened. It is not asked again, and
-    later changes of the program leave its answers alone. Writing to a
-    space, making a space, setting a state, adding or withdrawing an
-    equation, printing and waiting all count as doing something. So does
-    asking for a change that there is nothing to make, as removing an atom
-    that is not there, and asking the outside: the clock, a random number
-    or a file.
+  * What the firing has changed itself, in this premise or in another, has
+    happened in its own order and is no condition. A service can look
+    through a log and add an entry, read a counter and advance it, or draw
+    one of several atoms that it has found. Two premises for that do the
+    same as one. Stored atoms, absent, collect and unique do not follow
+    this yet: they are asked again at the firing. If a question behind one
+    of them changes what it has found, the rule does not fire, and what the
+    question has written stays.
+  * What anybody else has changed counts wherever the question has read
+    it: another firing, another alternative of the same question, another
+    thread. A change to something that it has not read never does. If
+    others take what the firing has brought itself, all is as it was
+    before it.
+  * If something that it has read is different, a question that only
+    looked is asked again, and may only look. The answer stands if the
+    question still gives it. No other answer takes its place. Where the
+    question would now do something, it is stopped, and the answer falls.
+  * A question that did something has happened. It is not asked again. Its
+    answer stands if what it has read is still so, and a change of the
+    program leaves it alone. Writing to a space, making a space, setting a
+    state, adding or withdrawing an equation, printing and waiting all
+    count as doing something. So does asking for a change that there is
+    nothing to make, as removing an atom that is not there, and asking the
+    outside: the clock, a random number or a file.
   * Spaces read as one, as (| &a &b), what they have in common, as
-    (, &a &b), and a snapshot are copies.  To make one is no change:
-    the question has read the spaces that it is made of.  One that has
-    done nothing is asked again if one of these has changed, and must
-    have the same answers.  One that has done something rests on all
-    that was in them: a row that another adds there or takes away makes
-    its answer fall, whether or not it says anything about it.  A copy
-    that a question gives is another one each time that it is asked.
-  * A tabled or memoized function can give an answer that it has found
-    before.  Its table has kept in which spaces, and not what was asked
-    of them.  A question that is given such an answer rests on these
-    spaces as if it had asked copies of them.  Asked again, it is given
-    what the table has then: in PeTTa's default profile that outlives
-    changes of the rows, for a question as for any other code.  In HE a
-    unify with a space rests on that in the same way where a space is
-    stored in it or in the pattern.
+    (, &a &b), and a snapshot are copies. To make one is no change: the
+    question has read all of the spaces that it is made of.
+  * A function that remembers its answers gives the same one until its
+    table goes. In PeTTa's default profile that is when the program
+    changes, and in the others when something is written.
 
 Here each job gets a number of its own, although the second draw
 withdraws the equation that the first one used:
@@ -176,36 +164,91 @@ withdraws the equation that the first one used:
        (let $_ (add-atom &self (= (ticket) $m)) $n)))))
     !(collapse (transform &s (, (job $x) (let $i (draw))) (got $x $i)))
 
-The firing is one moment in which the questions follow one another. What
-a question has ended itself cannot also hold in that moment, and what it
-has not ended must. So two numbers in one firing need a counter that is
-taken and put back. Whoever counts the rows of a log and adds a row gets
-one number per firing: a second question of that kind makes the log longer
-than the first has counted, and the rule does not fire.
+The two steps of the draw can also be two premises, and one firing can
+draw twice:
+
+    (, (job $x) (let $n (get-state c)) (let $_ (change-state! c (+ $n 1))))
+    (, (pair $x) (let $i (draw)) (let $j (draw)))
 
 Two questions that each look at all places that are free and take one get
-two different places, and the rule fires. Each has drawn from what was
-there, so what it saw is not a list of what is free now. A rule that also
-needs the rest as it was asks for that in a premise of its own, which only
-looks:
-
-    (, (guest $g) (let $p (take-place)) (let $free (places)))
+two different places, and the rule fires. If another firing takes a third
+place in between, it does not: a question that has counted the places has
+counted one too many.
 
 Write a check that must hold at the firing as a premise of its own. In
-(, (job $x) (let True (allowed $x)) (let $_ (note $x))) withdrawing the
-equation for (allowed $x) before the firing stops it. If (note $x) made
-the check too, it would not be made again, since the note has been
-written. A permission kept as an atom of a space is read, so the first
-rule covers it in either place.
+(, (job $x) (let True (allowed $x)) (let $_ (note $x))) somebody else who
+withdraws the equation for (allowed $x) before the firing stops it. If
+(note $x) made the check too, it would not be made again, since the note
+has been written. A permission kept as an atom of a space is read, so it
+counts in either place.
 
 Asking again costs as much as asking. When the continuation of each
 answer changes the program, a question is asked again for every answer
 it has. Results kept as atoms of a space, instead of as equations, leave
 the program alone.
 
-A change anywhere in a watched space may invalidate an opaque read.
 An explicit collect or absent premise can be checked more precisely.
 Portable programs should express store dependencies with these premises.
+
+A premise can have several answers, each found on a path of its own.
+An answer rests on what was read on its path. In
+
+    (superpose ((get-state c) (let $u (change-state! c 7) (empty))))
+
+the second path replaces what the first one has read, so the first
+answer is not used. Three ticks of a clock are three answers, because
+each tick replaces the very time it read. A path that goes on from one
+atom of a match rests on that atom, until it removes the atom itself.
+What gathers answers, as collapse does, rests on everything that was
+read for them. A value that the path has left in a state itself is no
+condition for its answer. Neither is an atom it has put into a space,
+once a premise of the rule has read that space.
+
+Some answers hold only because no alternative before them ended the
+search. In (once (superpose (A B))) the answer of B is used because A
+gave none. The same is true of what follows a cut that was not reached,
+of the default of a case, and of an alternative inside a catch, since
+each one before it could have raised an error. Such an answer rests on
+what those before it read, and what they wrote belongs to its path.
+
+Evaluation itself reads the equations and declarations of its space and
+none of its facts, so a premise may note facts in the program's own
+space, also in a transaction. An operation that does not say which atoms
+it met, such as eq:norm, space-peek or a match in a union of spaces,
+counts as a reading of the whole space. So does a match through an import
+once the imported module has changed. A match of several patterns that is
+answered at once, as for a fold, has read all that each pattern alone
+could meet. What Prolog's own database holds is not seen: a premise that
+reads it with callPredicate is not asked again when it changes.
+
+The path goes on from one premise of a rule to the next, so what a later
+premise changes is as much its own. For each stored atom
+that the rule matches between two premises it is another path. A rule
+that begins with stored atoms makes the changes of one choice of them
+before it takes up the next. The conditions absent, unique and collect
+are asked when the answer is used, whatever the premises have written.
+
+A transform inside a premise makes its changes at once. Each of its
+answers rests on what its own firing was checked against: enough copies
+of each atom it met, its conditions, and what its premises read. It may
+choose freely among its matches, so a match that did not fire is no
+condition of one that did. Whoever goes on because no match was left
+rests on all of them.
+
+A premise written before a stored atom is evaluated once, and its answer
+serves every match of that atom.
+
+The branches of hyperpose run in turn within a premise, each of them to
+its end when an answer of it is asked for. A race whose first branch
+does not end therefore does not end in a premise.
+
+A memoized or tabled function keeps the answer it has given, and the
+branches of a premise share it. A premise that asks the function has the
+same answer again, whatever its spaces hold by now. The function forgets
+when an equation or a declaration of the program changes. Facts, states
+and transactions that change only facts do not count. An answer first
+found inside a transaction is kept if the transaction commits and taken
+back if it fails.
 
 PeTTa can run the continuation of one answer before asking for the next.
 HE gathers a question's answers before visiting its continuations. In

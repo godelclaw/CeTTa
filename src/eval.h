@@ -6,6 +6,7 @@
 #include "atom.h"
 #include "eval_completion.h"
 #include "native_handle.h"
+#include "read_log.h"
 #include "outside_record.h"
 #include "search_machine.h"
 #include "space.h"
@@ -15,6 +16,9 @@ typedef struct CettaLibraryContext CettaLibraryContext;
 /* Cooperatively poll the active execution's interruption at a blocking
  * native boundary. A true result must release owned host work and unwind. */
 bool eval_native_interrupted(void);
+/* No part of the value is a call where it is asked: evaluating it in `space`,
+ * or any part of it, runs nothing. Variables are not looked into. */
+bool eval_value_is_inert(Space *space, const Atom *value);
 /* Stop a synchronous native call with its incomplete cause in the current
  * borrowed episode. No episode pointer, retry licence or ownership escapes;
  * an adapter retaining the outcome must also retain its completion owner. */
@@ -91,10 +95,12 @@ typedef struct {
 } OutcomeAnswerRef;
 
 typedef struct Outcome {
-    CettaOutcomeKind kind;
+    CettaOutcomeKind kind : 8;
     /* The producer's return demand, independent of Atom spelling. A failed
      * interpretation returns EXPRESSION; an earned value stays completed. */
-    CettaCallResultForm result_form;
+    CettaCallResultForm result_form : 8;
+    /* In an observed evaluation, what the answer rests on (read_log.h). */
+    CettaReadPath reads;
     Atom *atom;
     Atom *materialized_atom;
     Bindings env;
@@ -772,14 +778,11 @@ Space *eval_observe_space_read(Space *space) __attribute__((weak));
  * active evaluation incomplete; it never denotes an empty result. Resource
  * owners outlive the observation and any retained validation of its tokens. */
 struct StateCellImage;
-/* One of several patterns that are asked for at once, each with the values that those
- * before it find.  It is read in SPACE; READ says of what that is for the scope: SPACE
- * can be the copy of a transaction inside. */
+struct CettaEvalPayloadFrame;
 typedef struct {
-    Space *space;
-    Atom *pattern;
-    SpaceReadToken read;
-} CettaEvalReadLeg;
+    CettaReadPath *items;
+    size_t len, cap;
+} CettaEvalAnswerPaths;
 /* The run of code that may only look.  It is stopped where it would do something, and
  * that stays undone. */
 typedef struct {
@@ -792,46 +795,69 @@ typedef struct CettaEvalReadScope {
     void *context;
     struct CettaEvalReadScope *previous;
     bool incomplete;
-    /* The evaluator goes by the equations and declarations of SPACE to run the
-     * code.  Where this is given, they are not what the code has read. */
-    bool (*definitions)(void *context, Space *space);
-    /* What runs now follows from an answer: none of it is the question's. */
-    bool paused;
     /* The code has done something: it has changed a space or a state, made one,
-     * printed, or asked outside what may be otherwise the next time. */
-    bool acted;
+     * printed, or asked outside what may be otherwise the next time.  Or it
+     * has asked for a change of a space or a state, whether or not there was
+     * anything to change.  An observer of several questions clears both. */
+    bool acted, wrote;
     /* A symbolic location may have no backing Space yet. */
     bool (*location)(void *context, Atom *name, Atom *pattern, SpaceReadToken created);
-    /* A null image marks a write by this invocation. */
-    bool (*state)(void *context, StateCell *cell, struct StateCellImage *image);
-    bool (*named)(void *context, Registry *registry, const Atom *name, bool written);
-    /* An explicit query can depend on only part of an append-only prefix. */
-    bool (*match)(void *context, SpaceReadToken read, Atom *pattern);
-    bool (*legs)(void *context, const CettaEvalReadLeg *legs, size_t len);
-    /* All of a space has been read, and what the code has of it says less: it asks a copy
-     * in its place, or a table has kept the answer.  Without this OBSERVE hears of it. */
-    bool (*copied)(void *context, SpaceReadToken read);
-    /* The code has changed SPACE itself, an atom of it at a time. */
-    bool (*written)(void *context, Space *space, const SpaceChange *change);
+    /* IMAGE was read, or this invocation replaced it by WRITTEN. */
+    bool (*state)(void *context, StateCell *cell, struct StateCellImage *image,
+                  struct StateCellImage *written);
+    /* REVISION was read, or this invocation replaced it. */
+    bool (*named)(void *context, Registry *registry, const Atom *name,
+                  uint64_t revision, bool written);
+    /* An explicit query can depend on only part of an append-only prefix.
+     * It read the space as it stood at AT, when not NULL, and not as READ
+     * names it (a later leg of a conjunction). */
+    bool (*match)(void *context, SpaceReadToken read, Atom *pattern,
+                  const SpaceEntry *at);
+    /* Evaluation in a space consults its equations and declarations, and no
+     * other atom of it.  Without this hook it has read the whole space. */
+    bool (*program)(void *context, SpaceReadToken read);
+    /* A memoized or tabled function gave an answer it keeps while what
+     * functions remember stands at MEMORY.  Without this hook the observer
+     * is told what the answer was once made of. */
+    bool (*remembered)(void *context, uint64_t memory);
+    /* A synchronous mutation during the question. Its old revision
+     * distinguishes a write to the observed state from a later write
+     * following an intervening change by another evaluator. */
+    bool (*written)(void *context, Space *space, uint64_t before);
+    /* CHANGE, of which the journal of SPACE says so, is a part of the mutation
+     * that WRITTEN hears of next. */
+    void (*stepped)(void *context, Space *space, const SpaceChange *change);
     /* SPACE ends, in which there is still a point to read from. */
     void (*ended)(void *context, const Space *space);
     const void *transaction;
     /* The number of the first space that was made after it began, and its own among all. */
     uint64_t next_space, number;
-    /* The outer delivery only. A read while looking for a later answer does
-     * not justify an answer already in this bag. Both pointers are borrowed. */
+    /* The payload the observation began in, or NULL. One that began later
+     * reads through views of its own, which are freed with it: here they
+     * stand for what they were made of. */
+    const struct CettaEvalPayloadFrame *payload;
+    /* An observer that asks what each answer rests on sets ANSWERS. Its
+     * callbacks put their reports on LOG's present path (read_log.h), and
+     * answers->items[i] is then the path of the i-th value received; a
+     * value received past them rests on the path when it is. The evaluation
+     * asked for them takes ANSWERS away while it runs, since what it
+     * evaluates on its way has answers of its own. ENTERED is where the
+     * observation began. */
+    CettaEvalAnswerPaths *answers;
+    CettaReadLog *log;
+    CettaReadMark entered;
+    /* Set before the scope is left when an answer handed on to an enclosing
+     * observer names a path in it. */
+    bool keeps_paths;
+    /* The value set the answers are received in, and their paths; borrowed. */
     const ResultSet *destination;
-    const OutcomeSet *delivered;
-    /* The code has asked for a change of a space or a state, whether or not there was
-     * anything to change. */
-    bool wrote;
+    CettaEvalAnswerPaths *received;
     /* Where this is given, the code may only look. */
     CettaEvalOnlyLooks *looks;
 } CettaEvalReadScope;
 void eval_read_scope_enter(CettaEvalReadScope *scope);
 void eval_read_scope_leave(CettaEvalReadScope *scope);
-/* The number of the question that hears what the code reads now, or 1 where none does. */
-uint64_t eval_hearing(void) __attribute__((weak));
+void eval_note_space_write(Space *space, uint64_t before) __attribute__((weak));
 void eval_note_space_change(Space *space, const SpaceChange *change) __attribute__((weak));
 void eval_note_space_end(const Space *space) __attribute__((weak));
 /* The code that runs has done something that no change of a space or a state
@@ -1108,10 +1134,31 @@ Space *eval_space_snapshot_clone(Space *src, Arena *a);
    module's own `&self` and the tokens its code has bound so far.  `atom`
    itself when nothing is bound. */
 Atom *eval_capture_registry_tokens(Registry *registry, Arena *a, Atom *atom);
-/* Put the HE whole-word tokens, including &-names, into a newly read form.
- * Inserted values are not traversed or interpreted as further source text.
- * Returns `atom` itself when nothing in it is bound. */
-Atom *eval_read_registry_words(Registry *registry, Arena *a, Atom *atom)
+/* How the texts in named languages are read, (NAME# "TEXT" $x ...) in the
+ * data raw_source_region.h describes.  The value REGISTRY binds NAME to is
+ * the language, and (lang:read-region LANGUAGE TEXT DEPTH), evaluated in
+ * SPACE (NULL: the space of the running evaluation), says what TEXT is, for
+ * a fence of DEPTH #.  (LangTermV1 TERM) is the term that takes the text's
+ * place, with the program's $x where TERM has (LangHoleV1 "x").
+ * (LangTextRefusedV1 MESSAGE) is a mistake in the program's text: the form
+ * is not read, and REFUSED holds the name with its fence, the text and the
+ * message.  After any other answer, and for a name bound to nothing, the
+ * form keeps its data. */
+typedef struct {
+    Registry *registry;
+    Space *space;
+    Arena *persistent;
+    Atom *refused;
+} CettaRegionReader;
+/* The words "error: NAME#: MESSAGE" of a refused text. */
+void eval_print_refused_region(FILE *out, const CettaRegionReader *regions);
+/* Put the HE whole-word tokens, including &-names, into a newly read form,
+ * and read its texts in named languages; a NULL registry has no words, NULL
+ * regions leave the texts.  What is put in is not traversed or interpreted
+ * as further source text.  Returns `atom` itself when nothing in it changes,
+ * NULL when a text is refused. */
+Atom *eval_read_registry_words(Registry *registry, CettaRegionReader *regions,
+                               Arena *a, Atom *atom)
     __attribute__((weak));
 
 /* Nonexecuting Prime judgment view in the active owned world. Inspection
@@ -1122,13 +1169,14 @@ Atom *eval_read_registry_words(Registry *registry, Arena *a, Atom *atom)
 Atom *prime_public_operand_syntax(Arena *arena, Atom *atom);
 /* Copy a top-level HE form into its evaluation arena while reading its names.
  * Inserted values are copied without applying the reader to their contents. */
-Atom *eval_copy_read_registry_form(Registry *registry, TermUniverse *universe,
-                                    Arena *a, AtomId form);
+Atom *eval_copy_read_registry_form(Registry *registry, CettaRegionReader *regions,
+                                    TermUniverse *universe, Arena *a, AtomId form);
 /* The same for a stored form: the id of the form as read, which is `form`
  * itself when nothing in it is bound, without decoding unchanged forms.
  * Changed forms use the existing value ownership/admission path through
  * `storage`. Admission failure returns NONE. */
-AtomId eval_read_registry_words_id(Registry *registry, TermUniverse *universe,
+AtomId eval_read_registry_words_id(Registry *registry, CettaRegionReader *regions,
+                                   TermUniverse *universe,
                                    Arena *scratch, Arena *storage, AtomId form);
 
 /* Visit each distinct free variable of an executable expression in lexical

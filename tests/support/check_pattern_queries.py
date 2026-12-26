@@ -121,9 +121,8 @@ for language in ("he", "petta"):
                 ("\n!" + images("(let $code (late-query) (eval $code))", "ready")
                  if language == "petta" else "") +
                 "\n(= (fresh-query) " + call + ")\n!" + images("(fresh-query)", "ready"))
-        # An equation written before the import calls the operation once it is
-        # there, as it calls a function defined later; so do an explicit eval
-        # and a definition written after the import.
+        # An equation written before the import calls the operation once it
+        # exists, as an explicit eval and an equation written after it do.
         check(language, late,
               [inert, "()" if language == "he" else "true", "(ready)",
                *(["(ready)"] if language == "petta" else []), "(ready)"],

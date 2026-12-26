@@ -2957,8 +2957,7 @@ static void dtt_atom_types(Dtt *d, Atom *atom, DttTypings *out,
         }
         Atom *type = get_grounded_type(a, atom);
         if (type && !dtt_is_undefined(type))
-            dtt_push_value(d, out, atom_has_vars(type)
-                ? cetta_instantiate_frame_syntax(a, type) : type, NULL);
+            dtt_push_value(d, out, type, NULL);
         break;
     }
     case ATOM_SYMBOL: {
@@ -3627,6 +3626,7 @@ uint32_t space_he_dtt_call_types(Space *s, Arena *a, Atom *call, Atom *signature
         if (!*types) *types = cetta_malloc(sizeof(Atom *) * out.len);
         (*types)[found++] = out.items[i].type;
     }
+    dtt_record_unfinished(&out);
     dtt_typings_free(&out);
     dtt_typings_free(&funcs);
     for (CettaExprLen i = 0u; i < len; i++) dtt_typings_free(&parts[i]);

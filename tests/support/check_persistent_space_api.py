@@ -94,7 +94,11 @@ with tempfile.TemporaryDirectory(prefix="cetta-persistent-space-", dir=os.enviro
     assert negative.returncode != 0 and "Assertion failed" in negative.stdout, negative
     refused = root / "language-refusal.metta"
     refused.write_text('!(import! &self store)\n!(store:space-view not-a-live-view "metadata")\n')
-    for language in ("he", "prime"):
+    # Prime is opt-in (ENABLE_LANG_PRIME=1): its lane runs in a binary built with it.
+    prime = subprocess.run([binary, "--lang", "prime", "-e", "!(+ 1 2)"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    prime_built = "Prime is not built into this binary" not in prime.stderr
+    for language in ("he",) + (("prime",) if prime_built else ()):
         result = subprocess.run([binary, "--lang", language, str(refused)],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         assert result.returncode == 0 and "(StoreRefused space-language)" in result.stdout, result
