@@ -2322,6 +2322,7 @@ typedef struct {
     bool as_captured; /* from now on the level reads its capture */
     bool entered;
     bool clashes;     /* such a level */
+    bool pair_checked, pair_met; /* two copies at entry, for the current first match */
 } TfCursorLevel;
 
 struct CettaTransformCandidateCursor {
@@ -2387,6 +2388,7 @@ static void tf_cursor_release_level(TfCursorLevel *level) {
     level->gone = NULL;
     level->listed_len = level->listed_next = 0u;
     level->active_owned = level->from_list = false;
+    level->pair_checked = false;
     level->entered = false;
 }
 
@@ -2430,6 +2432,9 @@ static bool tf_counts_as(TfFire *f, Atom *stored, Atom *atom) {
     return same;
 }
 
+static bool tf_cursor_has_copies(TfFire *f, TfCursorLevel *level, Atom *atom,
+                                 size_t needed, bool *met);
+
 /* Whether the space held, when the call began, the copies that the levels up
  * to AT claim of the atom AT met.  The candidates are the matches of that
  * moment: what a firing or its reader writes meanwhile adds none.  The space
@@ -2441,7 +2446,7 @@ static bool tf_cursor_claim_met(CettaTransformCandidateCursor *cursor,
     TfCursorLevel *level = &cursor->levels[at];
     const TfEntry *claims = f->entries.items;
     Atom *atom = claims[at].atom;
-    size_t takes = 0u, reads = 0u, copies = 0u;
+    size_t takes = 0u, reads = 0u;
     for (size_t i = 0u; i <= at; i++) {
         if (!tf_entry_eq(&claims[i], claims[i].access, &claims[at], false))
             continue;
@@ -2454,6 +2459,26 @@ static bool tf_cursor_claim_met(CettaTransformCandidateCursor *cursor,
     *met = true;
     if (!takes || needed < 2u)
         return true;
+    /* At the second conjunct this question can only concern a second
+     * copy of the first match. Its answer at entry stays the same until
+     * we backtrack past that first match. The firing still checks the
+     * live store. Keep HE's unification and metered scans unchanged. */
+    if (at == 1u && f->host->dialect == CETTA_TRANSFORM_DIALECT_PETTA &&
+        !f->host->spend && !atom_has_vars(atom)) {
+        if (!level->pair_checked) {
+            if (!tf_cursor_has_copies(f, level, atom, needed, &level->pair_met))
+                return false;
+            level->pair_checked = true;
+        }
+        *met = level->pair_met;
+        return true;
+    }
+    return tf_cursor_has_copies(f, level, atom, needed, met);
+}
+
+static bool tf_cursor_has_copies(TfFire *f, TfCursorLevel *level, Atom *atom,
+                                 size_t needed, bool *met) {
+    size_t copies = 0u;
     Atom **stored = NULL;
     CettaCount len = 0u;
     Atom *selector = level->claims.space
