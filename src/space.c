@@ -26164,6 +26164,11 @@ bool space_replace_first_atom_in_place(Space *s, Atom *old_atom, Atom *new_atom)
         !space_tracks_atom_ids(s))
         return false;
     space_dense_settle_for_pattern(s, old_atom);
+    /* A replacement keeps its slot even when it changes heads. Settling
+     * either relation can put its rows behind younger rows of the other
+     * head. Restore their joint order before choosing the slot. */
+    space_dense_settle_for_pattern(s, new_atom);
+    space_oldest_first(s, NULL);
     if (!space_match_backend_materialize_native_storage(s, NULL))
         return false;
     if (s->kind == SPACE_KIND_QUEUE)
