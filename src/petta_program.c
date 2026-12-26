@@ -2020,6 +2020,16 @@ bool petta_program_language_has_word(SymbolId head) {
         symbol_id_is_builtin_for(head, language);
 }
 
+PeTTaNamedArity petta_program_prelude_named_arity(SymbolId head,
+                                                  CettaExprLen supplied) {
+    uint16_t registered = 0u;
+    return head != g_builtin_syms.let && head != g_builtin_syms.let_star &&
+            petta_semantics_registered_builtin_arities(head, &registered) &&
+            petta_program_language_has_word(head)
+        ? petta_semantics_registered_named_arity(registered, supplied)
+        : (PeTTaNamedArity){0};
+}
+
 bool petta_program_head_is_intrinsic(SymbolId head) {
     /* A registered pattern spelling becomes an operation only in its admitted
      * module/profile. Otherwise its call and operands retain ordinary PeTTa
@@ -2770,6 +2780,84 @@ static bool petta_plan_mark_open_template_admitted(
     return ok;
 }
 
+/* The child whose value HEAD answers: a form's, or a quoted name.  Zero: it
+ * is an application. */
+static CettaExprIndex petta_plan_head_answer(const Atom *head) {
+    CettaExprIndex child = petta_semantics_head_result_child(head);
+    return child == 0u && head->expr.len == 2u &&
+            atom_is_symbol_id(head->expr.elems[0], g_builtin_syms.quote) &&
+            head->expr.elems[1]->kind == ATOM_SYMBOL ? 1u : child;
+}
+
+/* Whether FORM is a lambda as it is written, and the inputs that it takes. */
+static bool petta_plan_written_lambda(const Atom *form, CettaExprLen *takes) {
+    if (form->kind != ATOM_EXPR || form->expr.len != 3u ||
+        form->expr.elems[0]->kind != ATOM_SYMBOL ||
+        form->expr.elems[1]->kind != ATOM_EXPR ||
+        petta_semantics_form(atom_symbol_current_id(form->expr.elems[0])) !=
+            PETTA_FORM_LAMBDA)
+        return false;
+    *takes = form->expr.elems[1]->expr.len;
+    return true;
+}
+
+bool petta_plan_call_is_known(Atom *call, const PettaPlanNode *plan,
+                              PettaApplicationWaits waits, void *context) {
+    /* Inward to the function, counting the inputs that it is given.  A plan
+     * calls an application of a variable a dynamic one, and gives a handler to
+     * one whose head's value was a variable's. */
+    Atom *function = NULL;
+    CettaExprLen given = 0u;
+    CettaExprLen takes = 0u;
+    bool written = false;
+    bool open = false;
+    for (Atom *part = call; !function;) {
+        if (!part || part->kind != ATOM_EXPR || part->expr.len == 0u ||
+            (plan && (plan->role == PETTA_PLAN_VALUE ||
+                      plan->child_count != part->expr.len)))
+            return false;
+        CettaExprIndex child = petta_plan_head_answer(part);
+        Atom *next = part->expr.elems[child];
+        if (child == 0u) {
+            given += part->expr.len - 1u;
+            open = plan && (next->kind == ATOM_SYMBOL
+                ? plan->role == PETTA_PLAN_DYNAMIC_CALL
+                : plan->dispatch_handler);
+        }
+        written = petta_plan_written_lambda(next, &takes);
+        if (written || next->kind == ATOM_SYMBOL ||
+            petta_semantics_runtime_callable_value(next)) {
+            if (open)
+                return false;
+            function = next;
+        }
+        part = next;
+        plan = petta_plan_child(plan, child);
+    }
+    Atom *base = NULL;
+    Atom *held = NULL;
+    if (petta_semantics_partial_view(function, &base, &held))
+        given += held->expr.len;
+    else
+        base = function;
+    if (base->kind != ATOM_SYMBOL && !written)
+        (void)petta_semantics_lambda_arity(base, &takes);
+    /* Every application within the head waits for more inputs. */
+    given -= call->expr.len - 1u;
+    for (Atom *part = call->expr.elems[0]; part != function;) {
+        CettaExprIndex child = petta_plan_head_answer(part);
+        if (child == 0u) {
+            if (base->kind == ATOM_SYMBOL
+                    ? !waits || !waits(context, base, given)
+                    : given >= takes)
+                return false;
+            given -= part->expr.len - 1u;
+        }
+        part = part->expr.elems[child];
+    }
+    return true;
+}
+
 /* Push an expression's children as work items with fresh plan nodes; the
  * child at `own_child`, when nonzero, is a body of its own, and the child at
  * `handler_child`, when nonzero, is dispatched under the handler.
@@ -3143,30 +3231,6 @@ static void petta_plan_mark_scopes(const Atom *root, const Atom *lhs,
     free(scope.slots);
 }
 
-/* Whether HEAD, which stands where the function of an application stands, is a function
- * that is written out there.  It is one, too, with the values it takes from around it, while
- * it still lacks arguments, and as the result of a form that hands its last value on. */
-static bool petta_head_is_written_function(const Atom *head) {
-    CettaExprLen supplied = 0u;
-    for (;;) {
-        CettaExprIndex result = petta_semantics_head_result_child(head);
-        if (result) {
-            head = head->expr.elems[result];
-            continue;
-        }
-        if (petta_semantics_is_canonical_closure(head)) {
-            CettaExprLen lacking = 0u;
-            return !supplied || (petta_semantics_closure_remaining(head, &lacking) &&
-                                 supplied < lacking);
-        }
-        if (!head || head->kind != ATOM_EXPR || head->expr.len < 2u ||
-            head->expr.elems[0]->kind != ATOM_EXPR)
-            return false;
-        supplied += head->expr.len - 1u;
-        head = head->expr.elems[0];
-    }
-}
-
 static PettaPlanNode *petta_plan_build_in(
     PettaProgram *program, Arena *plans,
     const PettaCallabilityDomain *callability, Atom *root,
@@ -3316,12 +3380,13 @@ static PettaPlanNode *petta_plan_build_in(
                         : PETTA_PLAN_EXEC_GENERIC;
         } else {
             node->role = PETTA_PLAN_DYNAMIC_CALL;
-            /* Translation knows a function that is written out here, so its
+            /* Translation already knows the function of a written lambda, and
+             * of a form that answers a name or a lambda, so its written
              * invocation is a direct call. A head obtained through a variable
              * or another computation retains the implicit run-time-dispatch
              * handler. */
-            node->dispatch_handler =
-                !petta_head_is_written_function(head_atom) &&
+            node->dispatch_handler |=
+                !petta_plan_call_is_known(atom, NULL, NULL, NULL) &&
                 !cetta_foreign_provider_callable(head_atom);
         }
 
@@ -4558,6 +4623,16 @@ static bool petta_program_reads_aliases(
         __builtin_expect(space_may_have_equational_aliases(space), 0);
 }
 
+/* The table is one of those that the program's callability is made of.  What
+ * a transaction's image of a space defines is for the transaction alone. */
+static bool petta_space_definitions_shared(
+        const PettaProgram *program, const PettaProgramSpace *entry) {
+    for (size_t index = 0u; index < program->space_len; index++)
+        if (&program->spaces[index] == entry)
+            return true;
+    return false;
+}
+
 /* Read what ENTRY's space defines; the calling thread may read the space.
  * When it only grew, the atoms scanned before stand, only the appended ones
  * are read, and the union gains their heads.  A module is read here only if
@@ -4566,6 +4641,7 @@ static bool petta_space_definitions_read(
         PettaProgram *program, PettaProgramSpace *entry) {
     PettaSpaceDefinitions *definitions = &entry->definitions;
     const Space *space = entry->space;
+    bool shared = petta_space_definitions_shared(program, entry);
     const PettaCallabilityScan before = definitions->scan;
     PettaCallabilityScan now = petta_program_callability_scan_of(entry);
     bool grown = definitions->read && !before.composed &&
@@ -4600,7 +4676,8 @@ static bool petta_space_definitions_read(
         free(heads.named_heads);
         free(aliases);
         definitions->read = false;
-        program->callability_cache_valid = false;
+        if (shared)
+            program->callability_cache_valid = false;
         return false;
     }
     bool aliased = alias_len != definitions->alias_len ||
@@ -4609,7 +4686,8 @@ static bool petta_space_definitions_read(
     bool changed = false;
     if (grown) {
         PettaCallabilityDomain *both[] = {&definitions->heads,
-            program->callability_cache_valid && !program->callability_aliased
+            shared && program->callability_cache_valid &&
+                    !program->callability_aliased
                 ? &program->callability_cache : NULL};
         changed = heads.admits_any_head && !definitions->heads.admits_any_head;
         for (size_t i = 0u; i < heads.named_len; i++)
@@ -4626,7 +4704,7 @@ static bool petta_space_definitions_read(
         free(heads.named_heads);
         if (changed && both[1])
             program->callability_epoch++;
-        if (!ok || (changed && !both[1]) || aliased)
+        if (shared && (!ok || (changed && !both[1]) || aliased))
             program->callability_cache_valid = false;
     } else {
         changed = heads.admits_any_head != definitions->heads.admits_any_head ||
@@ -4636,7 +4714,7 @@ static bool petta_space_definitions_read(
                     heads.named_len * sizeof(*heads.named_heads)) != 0);
         free(definitions->heads.named_heads);
         definitions->heads = heads;
-        if (changed || aliased)
+        if (shared && (changed || aliased))
             program->callability_cache_valid = false;
     }
     free(definitions->aliases);
@@ -4677,7 +4755,9 @@ static bool petta_space_definitions_refresh(
     space_look_uncover(&cover);
     if (!held)
         return true;
-    /* A step rests on what is defined there, not on the other atoms. */
+    /* A step rests on what is defined there, not on the other atoms, and an
+     * answer not even on that: it says how code is planned. */
+    CETTA_LOOK_FOR_NEWS(planning);
     space_look_ask_definitions(entry->space);
     CETTA_LOOK_COVER(definitions);
     return petta_space_definitions_read(program, entry);
@@ -8456,7 +8536,8 @@ void petta_program_forget_space(
         ? atomic_load_explicit(&space->waiting, memory_order_acquire) : NULL;
     if (list)
         petta_program_forget_space(program, list);
-    CETTA_SCOPED_SPACE_DEFINITIONS(program_space, space);
+    CETTA_LOOK_COVER(forgetting);
+    CETTA_SCOPED_SPACE_OBSERVE(program_space, space);
     PETTA_PROGRAM_SECTION(program);
     if (!program || !space ||
         atomic_load_explicit(&program->closed, memory_order_acquire))
@@ -9767,6 +9848,14 @@ static bool petta_table_safety_writes_data_atom(SymbolId head,
         petta_table_safety_atom_is_data(atom->expr.elems[2]);
 }
 
+/* An operation whose effect is no change of any space: it prints, or it gives
+ * a state cell a value. */
+static bool petta_table_safety_writes_no_space(SymbolId head,
+                                               CettaExprLen arity) {
+    return (arity == 1u && head == g_builtin_syms.println_bang) ||
+        (arity == 2u && head == g_builtin_syms.change_state_bang);
+}
+
 /* An operation that only reads, but what a table cannot follow. */
 static bool petta_table_safety_reads_live(SymbolId head, CettaExprLen arity) {
     return arity == 1u && (head == g_builtin_syms.get_state ||
@@ -9901,7 +9990,10 @@ static bool petta_table_safety_scan_nodes(
         }
         bool opaque = false;
         if (petta_table_safety_primitive(
-                call_head, atom->expr.len - 1u, native_observers, &opaque)) {
+                call_head, atom->expr.len - 1u, native_observers, &opaque) ||
+            (counted == PETTA_COUNT_PROGRAM_CHANGES &&
+             petta_table_safety_writes_no_space(
+                 call_head, atom->expr.len - 1u))) {
             if (opaque)
                 continue;
             if (plan->child_count != atom->expr.len) {

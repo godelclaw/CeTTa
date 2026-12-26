@@ -258,6 +258,7 @@ struct PettaMachineTable {
     bool table_choices_captured;
     PettaTableMutationPolicy mutation_policy;
     bool failed;
+    bool gives_up;          /* what is cut away gives up the tables it was filling */
     bool root_leased;
     bool memo_policy_dirty;
     bool producer_reads_failed;
@@ -1438,8 +1439,10 @@ typedef struct {
 /* Plans of a callee's call made from a partial's held values and a dynamic
  * occurrence's written arguments, keyed by that occurrence's plan and the
  * number of held values (open addressing).  With PETTA_BRANCHES_APART for
- * that number, the branches of a hyperpose, each a hyperpose of its own. */
+ * that number, the branches of a hyperpose, each a hyperpose of its own; with
+ * PETTA_DIRECT_CALL, the source's plan without a dispatch's handler. */
 #define PETTA_BRANCHES_APART (~(CettaExprLen)0)
+#define PETTA_DIRECT_CALL (PETTA_BRANCHES_APART - 1u)
 typedef struct {
     const PettaPlanNode *source;
     CettaExprLen held;
@@ -4007,8 +4010,6 @@ static CettaProducerReads *petta_table_current_reads(
 static void petta_table_entry_release(PettaTableEntry *entry) {
     free(entry->answers);
     free(entry->space_reads);
-    entry->space_reads = NULL;
-    entry->space_read_len = entry->space_read_cap = 0u;
     if (entry->answer_storage)
         cetta_answer_storage_release(entry->answer_storage);
     entry->answers = NULL;
@@ -6605,6 +6606,9 @@ static void petta_open_leg_read(PettaMachineImpl *machine) {
         space_look_count(&match->look);
 }
 
+static void petta_table_choice_abandon(
+    PettaMachineImpl *machine, PettaChoice *choice);
+
 static void petta_choice_release(
     PettaMachineImpl *machine, PettaChoice *choice) {
     if (!machine || !choice)
@@ -6741,13 +6745,17 @@ static void petta_choice_release(
             free(choice->as.table.round_arena);
             choice->as.table.round_arena = NULL;
         }
-        /* A generation left unfinished fails the store; an abandoned one
-         * left nothing open (petta_table_choice_abandon). */
+        /* A generation left unfinished fails the store, unless the store
+         * gives it up; an abandoned one left nothing open
+         * (petta_table_choice_abandon). */
         if (choice->as.table.phase !=
                 PETTA_TABLE_CHOICE_REPLAY &&
             !choice->as.table.abandoned &&
             machine->table_shared) {
-            machine->table_shared->failed = true;
+            if (machine->table_shared->gives_up)
+                petta_table_choice_abandon(machine, choice);
+            else
+                machine->table_shared->failed = true;
         }
         break;
     case PETTA_CHOICE_SUPERPOSE:
@@ -15278,6 +15286,11 @@ static const PettaPlanNode petta_machine_unplanned_callable_application = {
     .computation.control = CETTA_CONTROL_INVOKE_PLAN,
     .dispatch_handler = true,
 };
+/* The same for a head that is known where it is written. */
+static const PettaPlanNode petta_machine_unplanned_direct_application = {
+    .role = PETTA_PLAN_DYNAMIC_CALL,
+    .computation.control = CETTA_CONTROL_INVOKE_PLAN,
+};
 static const PettaPlanNode petta_machine_value_applications[2] = {
     {
         .role = PETTA_PLAN_DYNAMIC_CALL,
@@ -20129,8 +20142,12 @@ static bool petta_machine_schedule_joint_stages(
             : builtin_contract ? builtin_ready
             : (hold_body ? PETTA_GOAL_CALL_READY_DATA : PETTA_GOAL_CALL_READY),
         .barrier = barrier, .first = ready_call, .second = result,
-        .plan = completion == PETTA_JOINT_CALL && builtin_contract &&
-            !position_plans ? plan : NULL,
+        /* The body is entered under the occurrence's handler, if it is
+         * dispatched at run time; its arguments have run by then. */
+        .plan = completion != PETTA_JOINT_CALL || position_plans ? NULL
+            : builtin_contract ? plan
+            : plan && plan->dispatch_handler
+                ? &petta_machine_unplanned_callable_application : NULL,
         .builtin_only = completion == PETTA_JOINT_CALL && builtin_contract,
     };
     if (completion == PETTA_JOINT_CALL &&
@@ -20753,18 +20770,9 @@ static PeTTaNamedArity petta_machine_source_named_arity(
         result = petta_semantics_named_arity(
             machine->space, &machine->heap, head_atom, nargs);
     }
-    if (machine->host.graded_equations && head_atom && head_atom->kind == ATOM_SYMBOL &&
-        space_has_graded_equations(machine->space)) {
-        CettaExprLen minimum=0u, maximum=0u;
-        bool exact=false;
-        if (space_equation_head_arity_bounds_view(machine->space, atom_symbol_current_id(head_atom),
-                &minimum, &maximum, &exact, nargs)) {
-            result.known=true;
-            result.exact |= exact;
-            result.larger |= maximum > nargs;
-            result.smaller |= minimum < nargs;
-        }
-    }
+    if (machine->host.graded_equations && head_atom && head_atom->kind == ATOM_SYMBOL)
+        result = petta_named_arity_join(result, petta_semantics_weighted_named_arity(
+            machine->space, atom_symbol_current_id(head_atom), nargs));
     return result;
 }
 
@@ -20777,29 +20785,11 @@ static PeTTaNamedArity petta_machine_named_arity_given(
     CettaExprLen nargs, PeTTaNamedArity extension) {
     PeTTaNamedArity result = petta_machine_source_named_arity(
         machine, head_atom, nargs);
-    if (machine && head_atom && head_atom->kind == ATOM_SYMBOL) {
-        result.known = result.known || extension.known;
-        result.exact = result.exact || extension.exact;
-        result.larger = result.larger || extension.larger;
-        result.smaller = result.smaller || extension.smaller;
-        /* A name the reference's prelude registers has the arities its
-         * registration records, whichever route implements it, so outside
-         * a form's own shapes it is partial or over-applied as there
-         * (RegisteredArity.classify_or).  `let` and `let*` reached at run
-         * time are data (swi_differences, entry 3). */
-        uint16_t registered = 0u;
-        SymbolId head = atom_symbol_current_id(head_atom);
-        if (head != g_builtin_syms.let && head != g_builtin_syms.let_star &&
-            petta_semantics_registered_builtin_arities(head, &registered) &&
-            petta_program_language_has_word(head)) {
-            PeTTaNamedArity prelude =
-                petta_semantics_registered_named_arity(registered, nargs);
-            result.known = true;
-            result.exact = result.exact || prelude.exact;
-            result.larger = result.larger || prelude.larger;
-            result.smaller = result.smaller || prelude.smaller;
-        }
-    }
+    if (machine && head_atom && head_atom->kind == ATOM_SYMBOL)
+        result = petta_named_arity_join(
+            petta_named_arity_join(result, extension),
+            petta_program_prelude_named_arity(
+                atom_symbol_current_id(head_atom), nargs));
     return result;
 }
 
@@ -20831,7 +20821,13 @@ static Atom *petta_machine_overapplication_error(
         return NULL;
 
     size_t known_count = 0u;
-    for (CettaExprLen arity = 0u; arity < nargs; arity++) {
+    /* A lambda takes one number of inputs. */
+    if (nargs > 0u && head->kind != ATOM_SYMBOL) {
+        (void)petta_semantics_lambda_arity(head, known);
+        known_count = 1u;
+    }
+    for (CettaExprLen arity = 0u;
+         head->kind == ATOM_SYMBOL && arity < nargs; arity++) {
         PeTTaNamedArity candidate = petta_machine_named_arity(
             machine, head, arity);
         if (candidate.exact)
@@ -20848,7 +20844,7 @@ static Atom *petta_machine_overapplication_error(
 static bool petta_push_overapplication(PettaMachineImpl *machine,
     Atom *expression, Atom *expected, uint32_t barrier,
     const PettaPlanNode *plan, bool declared, PettaMachineStep *failure) {
-    bool direct = !plan || (!plan->dispatch_handler && plan->role != PETTA_PLAN_DYNAMIC_CALL);
+    bool direct = !plan || !plan->dispatch_handler;
     bool ok = (direct || declared)
         ? petta_goal_push(machine, &(PettaGoal){
             .kind = PETTA_GOAL_OVERAPPLICATION_READY, .barrier = barrier,
@@ -29603,7 +29599,7 @@ static Atom *petta_machine_native_foldall(
     Space *space = petta_machine_resolve_space_ref(machine, generator->expr.elems[1]);
     if (space && !(machine->host.reads &&
                    match_pattern_is_connective(generator->expr.elems[2]))) {
-        CETTA_SCOPED_SPACE_OBSERVE(fold_read, space);
+        CETTA_SCOPED_SPACE_MATCHES(fold_read, space, generator->expr.elems[2]);
         if (cetta_native_foldall(space, &machine->heap, function,
                                  generator, initial, &answer) >=
             CETTA_NATIVE_FOLD_ORDERED_SCAN) {
@@ -38635,6 +38631,7 @@ static bool petta_machine_open_host(PettaMachineImpl *machine,
                                    .barrier = barrier,
                                    .first = goal,
                                    .second = destination,
+                                   .plan = plan,
                                });
     else if (mode == CETTA_OPEN_EQUATION_HOST_READY_CALL ||
              mode == CETTA_OPEN_EQUATION_HOST_READY_DATA)
@@ -40605,6 +40602,9 @@ static bool petta_machine_drop_plan(
     return goal->first != NULL;
 }
 
+static const PettaPlanNode *petta_machine_reached_plan(
+    PettaMachineImpl *machine, Atom *occurrence, const PettaPlanNode *plan);
+
 static bool petta_machine_dispatch_activation_solve(
     PettaMachineImpl *machine, const PettaGoal *goal,
     PettaMachineStep *failure) {
@@ -40637,6 +40637,7 @@ static bool petta_machine_dispatch_activation_solve(
 
 activation_tail_segment:;
     Atom *source = goal->first;
+    tail_goal.plan = petta_machine_reached_plan(machine, source, tail_goal.plan);
     PettaMachineHostMode activation_mode = machine->host.classify
         ? machine->host.classify(machine->host.context, machine->space, source)
         : PETTA_MACHINE_HOST_NONE;
@@ -42152,6 +42153,50 @@ static void petta_machine_keep_made_plan(
     machine->completion_plan_len++;
 }
 
+/* PLAN without the handler of a dispatch at run time, or PLAN itself when no
+ * memory is left for it. */
+static const PettaPlanNode *petta_machine_direct_plan(
+    PettaMachineImpl *machine, const PettaPlanNode *plan) {
+    if (!plan || !plan->dispatch_handler)
+        return plan;
+    const PettaPlanNode *made =
+        petta_machine_made_plan(machine, plan, PETTA_DIRECT_CALL);
+    if (made)
+        return made;
+    PettaPlanNode *direct = arena_alloc(&machine->plan_arena, sizeof(*direct));
+    if (!direct)
+        return plan;
+    *direct = *plan;
+    direct->dispatch_handler = false;
+    /* What was compiled from the exact occurrence is not the copy's. */
+    direct->deterministic_region = NULL;
+    direct->region_hole_program = NULL;
+    petta_machine_keep_made_plan(machine, plan, PETTA_DIRECT_CALL, direct);
+    return direct;
+}
+
+static bool petta_machine_application_waits(
+    void *context, Atom *function, CettaExprLen given) {
+    PettaMachineImpl *machine = context;
+    return !machine->host.exact_equation_arity && petta_named_arity_waits(
+        petta_machine_named_arity(machine, function, given));
+}
+
+/* The plan of OCCURRENCE as it is reached.  A call whose head is an
+ * application that waits for more inputs is the direct call of that function,
+ * by what defines the function now (petta_plan_call_is_known). */
+static const PettaPlanNode *petta_machine_reached_plan(
+    PettaMachineImpl *machine, Atom *occurrence, const PettaPlanNode *plan) {
+    if (!plan || !plan->dispatch_handler ||
+        plan->role != PETTA_PLAN_DYNAMIC_CALL || !occurrence ||
+        occurrence->kind != ATOM_EXPR || occurrence->expr.len == 0u ||
+        occurrence->expr.elems[0]->kind != ATOM_EXPR ||
+        !petta_plan_call_is_known(occurrence, plan,
+                                  petta_machine_application_waits, machine))
+        return plan;
+    return petta_machine_direct_plan(machine, plan);
+}
+
 /* The plan of a callee's call made from `held` partial values followed by
  * the written arguments of a dynamic occurrence planned by `source` (NULL
  * when unplanned): the head and held places are values, never run again,
@@ -42339,17 +42384,34 @@ enum {
  * or an intrinsic operation that obeys its declarations
  * (petta_machine_declared_grounded); a name the language dispatches
  * otherwise keeps that dispatch. */
-static bool petta_machine_typed_application(
-    PettaMachineImpl *machine, const Atom *application) {
-    if (!application || application->kind != ATOM_EXPR ||
-        !application->expr.len ||
-        application->expr.elems[0]->kind != ATOM_SYMBOL)
+static bool petta_machine_typed_function(
+    PettaMachineImpl *machine, const Atom *name) {
+    if (!name || name->kind != ATOM_SYMBOL)
         return false;
-    SymbolId head = atom_symbol_current_id(application->expr.elems[0]);
+    SymbolId head = atom_symbol_current_id(name);
     return petta_semantics_form(head) == PETTA_FORM_NONE &&
         space_head_declares_type(machine->space, head) &&
         (petta_machine_has_equations(machine, head) ||
          petta_machine_declared_grounded(machine, head));
+}
+
+static bool petta_machine_typed_application(
+    PettaMachineImpl *machine, const Atom *application) {
+    return application && application->kind == ATOM_EXPR &&
+        application->expr.len &&
+        petta_machine_typed_function(machine, application->expr.elems[0]);
+}
+
+/* What a form, written as an application's head, answers through its result
+ * children (petta_semantics_head_result_child). */
+static Atom *petta_machine_head_result(Atom *head) {
+    for (uint32_t step = 0u; step < PETTA_EVIDENCE_HEAD_DEPTH; step++) {
+        CettaExprIndex child = petta_semantics_head_result_child(head);
+        if (child == 0u)
+            return head;
+        head = head->expr.elems[child];
+    }
+    return head;
 }
 
 /* Whether the form HEAD, written as an application's head, answers through
@@ -42510,6 +42572,27 @@ static bool petta_machine_try_staged_call(
         return petta_machine_stage_evidence_head(
             machine, levels, depth, level, expected, barrier, evidence_out,
             failure);
+    }
+    /* A form that answers the name of a declared function: its value starts
+     * the call from the written arguments, as the name would. */
+    if (depth == 1u && petta_machine_typed_function(
+            machine, petta_machine_head_result(level))) {
+        Atom *value = petta_fresh_variable(machine);
+        Atom *call = value ? petta_machine_with_element(
+                                 machine, expression, 0u, value) : NULL;
+        const PettaPlanNode *call_plan = plan
+            ? petta_machine_completion_plan(
+                  machine, plan, 0u, expression->expr.len) : NULL;
+        *handled = true;
+        if (!call || (plan && !call_plan) ||
+            !petta_push_solve_planned(
+                machine, call, expected, barrier, call_plan) ||
+            !petta_push_solve_planned(
+                machine, level, value, barrier, petta_plan_child(plan, 0u))) {
+            *failure = PETTA_MACHINE_STEP_CAPACITY;
+            return false;
+        }
+        return true;
     }
     if (!petta_machine_typed_application(machine, level))
         return false;
@@ -43930,11 +44013,17 @@ static bool petta_machine_dispatch_solve(
      * function's declarations (petta_machine_try_staged_call). */
     if (expression->expr.elems[0]->kind == ATOM_EXPR) {
         bool staged = false;
+        plan = petta_machine_reached_plan(machine, expression, plan);
         bool scheduled = petta_machine_try_staged_call(
             machine, expression, expected, goal->barrier, plan, &staged,
             failure, NULL);
         if (staged)
             return scheduled;
+        /* Code without a plan stands as it was written. */
+        if (!plan && machine->host.dispatch_recovers_branch_locally &&
+            petta_plan_call_is_known(expression, NULL,
+                                     petta_machine_application_waits, machine))
+            plan = &petta_machine_unplanned_direct_application;
     }
 
     /* A dynamically resolved ordinary name acquires the same alternatives
@@ -44157,6 +44246,14 @@ static bool petta_machine_dispatch_solve(
             head, &lambda_body)) {
         const PettaPlanNode *application_plan = plan
             ? plan : &petta_machine_unplanned_callable_application;
+        /* It takes as many inputs as it has parameters, and more are an error
+         * as for any function; what it answers takes inputs in a call of its
+         * own. */
+        CettaExprLen parameters = 0u;
+        (void)petta_semantics_lambda_arity(head, &parameters);
+        if (nargs > parameters)
+            return petta_push_overapplication(machine, expression, expected,
+                goal->barrier, application_plan, false, failure);
         if (!petta_push_evaluated_expression_planned(
                 machine, expression, expected,
                 PETTA_GOAL_LAMBDA_READY, 1u,
@@ -48300,9 +48397,9 @@ static bool petta_machine_dispatch_goal(
             *failure = PETTA_MACHINE_STEP_CAPACITY;
             return false;
         }
-        /* The call's own plan says whether its function is written there. */
-        bool direct = goal.plan && goal.plan->role == PETTA_PLAN_DYNAMIC_CALL &&
-            !goal.plan->dispatch_handler;
+        /* A direct call says so by its plan; any other application is
+         * dispatched here and has the handler. */
+        bool direct = goal.plan && !goal.plan->dispatch_handler;
         /* Finite source fuel and observer callbacks retain their existing
          * entry transitions. Otherwise values can enter the same invocation
          * service directly, before any expanded call syntax is allocated. */
@@ -48397,6 +48494,8 @@ static bool petta_machine_dispatch_goal(
             return petta_machine_answer_data(machine, first, second);
         const PettaPlanNode *values =
             petta_machine_value_application(machine, first->expr.len);
+        if (direct)
+            values = petta_machine_direct_plan(machine, values);
         if (!values ||
             !petta_push_solve_planned(
                 machine, first, second, goal.barrier, values)) {
@@ -48420,17 +48519,13 @@ static bool petta_machine_dispatch_goal(
          * as one application, as SWI-PeTTa compiles such a lambda into one
          * clause.  A callable with no parameter runs its body as it stands.
          * The body is code, translated once for all its applications, so its
-         * plan tells a parameter's value from the calls written there.  What
-         * the body returns takes any remaining arguments, which are values
-         * too. */
+         * plan tells a parameter's value from the calls written there. */
         Atom *callable = first->expr.elems[0];
         CettaExprLen arguments = first->expr.len - 1u;
         Atom *body = NULL;
         const Atom *closed = NULL;
         CettaExprLen taken = 0u;
         if (!petta_semantics_nullary_lambda_body(callable, &body)) {
-            if (arguments == 0u)
-                return petta_machine_unify(machine, callable, second);
             CettaExprLen arity = 0u;
             if (!petta_semantics_lambda_arity(callable, &arity)) {
                 *failure = PETTA_MACHINE_STEP_CAPACITY;
@@ -48484,36 +48579,8 @@ static bool petta_machine_dispatch_goal(
                 machine->host.context, machine->space, body,
                 closed ? closed : body, sources, 2u);
         }
-        if (taken == arguments) {
-            return petta_push_body_planned(
-                machine, body, second, goal.barrier, body_plan);
-        }
-        CettaExprLen length = arguments - taken + 1u;
-        Atom *result = petta_fresh_variable(machine);
-        Atom **places = result && cetta_expr_len_mul_fits_size(
-                length, sizeof(Atom *))
-            ? arena_alloc(
-                  &machine->heap, sizeof(*places) * (size_t)length)
-            : NULL;
-        if (!places) {
-            *failure = PETTA_MACHINE_STEP_CAPACITY;
-            return false;
-        }
-        places[0] = result;
-        memcpy(places + 1u, first->expr.elems + 1u + taken,
-               sizeof(*places) * (size_t)(length - 1u));
-        Atom *remaining = atom_expr(&machine->heap, places, length);
-        const PettaPlanNode *values =
-            petta_machine_value_application(machine, length);
-        if (!remaining || !values ||
-            !petta_push_solve_planned(
-                machine, remaining, second, goal.barrier, values) ||
-            !petta_push_body_planned(
-                machine, body, result, goal.barrier, body_plan)) {
-            *failure = PETTA_MACHINE_STEP_CAPACITY;
-            return false;
-        }
-        return true;
+        return petta_push_body_planned(
+            machine, body, second, goal.barrier, body_plan);
     }
 
     if (goal.kind == PETTA_GOAL_PARTIAL_READY) {
@@ -48560,7 +48627,8 @@ static bool petta_machine_dispatch_goal(
         if (first && first->kind == ATOM_SYMBOL)
             error = petta_machine_overapplication_error(machine, first, goal.supplied);
         else if (first && first->kind == ATOM_EXPR && first->expr.len &&
-                 first->expr.elems[0]->kind == ATOM_SYMBOL)
+                 (first->expr.elems[0]->kind == ATOM_SYMBOL ||
+                  petta_semantics_runtime_callable_value(first->expr.elems[0])))
             error = petta_machine_overapplication_error(
                 machine, first->expr.elems[0], first->expr.len - 1u);
         if (!error) {
@@ -51546,7 +51614,14 @@ static void petta_machine_return_to_choice(
         frame->completed_child = NULL;
         frame->answer = NULL;
     }
+    /* The tables that the lost try was filling stand in no other's way: the host
+     * takes them back when it begins again. */
+    PettaTableShared *tables = machine->table_shared;
+    if (tables)
+        tables->gives_up = true;
     petta_choice_truncate(machine, index + 1u);
+    if (tables)
+        tables->gives_up = tables->failed = false;
     if (machine->open_matches)
         petta_open_matches_end(machine, PETTA_OPEN_MATCH_RETIRED(index + 1u), false);
     machine->raised_error = NULL;
