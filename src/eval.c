@@ -82267,7 +82267,9 @@ static Space *petta_eval_transaction_clone_local_space(
         .first_link = space_dependency_count(working),
         .follows = laid || ((follows || !transaction->step) && cetta_shared_transition_scope_active()),
     };
-    if ((entry.follows || transaction->step) && !space_entry_open(working, &entry.changes)) {
+    /* A remembered occurrence may leave even when the final bag is unchanged. */
+    if ((entry.follows || transaction->step || space_copies_counted()) &&
+        !space_entry_open(working, &entry.changes)) {
         space_lifetime_unpin(entry.identity_hold);
         petta_program_transaction_catalog_free(catalog);
         space_free(working);
@@ -84243,6 +84245,16 @@ static bool petta_eval_machine_transaction_commit(
         if (petta_eval_transaction_space_says(&transaction->spaces[i]))
             cetta_library_copy_lands(transaction, transaction->spaces[i].original,
                                      transaction->spaces[i].working);
+    /* Only a committed change of a private image reaches its parent. */
+    if (space_copies_counted()) {
+        for (size_t i = 0u; i < transaction->space_len; ++i) {
+            PettaEvalTransactionSpace *entry = &transaction->spaces[i];
+            if (petta_eval_transaction_space_dirty(entry))
+                space_copies_committed(entry->original, &entry->changes,
+                    petta_eval_transaction_space_by_working(transaction->parent, entry->original) != NULL,
+                    petta_eval_transaction_space_merges(entry));
+        }
+    }
     const CettaLoading loading = cetta_library_loading_begin(NULL);
     size_t next = 0u;
     for (size_t i = 0u; i < transaction->space_len && next < dirty; ++i) {

@@ -302,6 +302,20 @@ MOVED = """!(import! &self (library lib_transform))
 """
 
 
+def check_renewals(binary):
+    """Ordinary reads remember each job, even when a commit preserves the count."""
+    base = os.path.join(ROOT, "tests", "waiting", "petta", "renewals")
+    with open(base + ".expected") as source:
+        expected = source.read()
+    for copies, env in [(True, {}), (False, {})] + [
+            (False, {"CETTA_LAYER_DETOURS": str(limit)}) for limit in range(8)]:
+        code, output = run(binary, base + ".metta", {"env": env}, copies)
+        if code or output != expected:
+            print("FAIL: renewals with copies=%s, %s: exit %d\n%s" % (copies, env, code, output))
+            return False
+    return True
+
+
 def check_midway(binary, directory):
     """A layer may go over to a copy at any moment, also between those two."""
     path = os.path.join(directory, "moved.metta")
@@ -454,6 +468,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         spent, midway = check_cost(binary, directory), check_midway(binary, directory)
         midway = check_spaces(binary, directory) and midway
+        midway = check_renewals(binary) and midway
         seeds = range(options.seed, options.seed + options.programs)
         said = check_answers(binary, directory, seeds, options.blocks, options.jobs)
     if spent is None or said is None or not midway:

@@ -2927,6 +2927,8 @@ typedef struct {
     uint32_t before, after;
     SpaceJournalStep first;
     SpaceJournalStep *more;
+    /* Departures offset by equal arrivals in nested whole-copy commits. */
+    uint64_t renewed;
 } SpaceJournalAtom;
 
 struct SpaceJournal {
@@ -4011,6 +4013,46 @@ bool space_entry_copies_current(const SpaceEntry *entry, AtomId id, size_t *befo
         }
     }
     return true;
+}
+
+/* A whole-copy publication tells the receiving journal only the difference
+ * of two bags. Carry the remaining (paired) departures privately until the
+ * outermost commit, where rules can see them. Row replay already reports
+ * its own departures, so only the hidden ones travel with a replay. */
+void space_copies_committed(Space *s, const SpaceEntry *changes, bool nested, bool replay) {
+    if (!space_copies_counted() || !changes->space ||
+        changes->space->native.universe != s->native.universe)
+        return;
+    const struct SpaceJournal *j = space_entry_itemized(changes);
+    if (!j)
+        return;
+    for (uint32_t i = 0u; i < j->len; i++) {
+        const SpaceJournalAtom *a = &j->atoms[i];
+        uint64_t gone = a->renewed;
+        if (!replay && a->first.serial) {
+            uint64_t left = 0u, came = 0u;
+            for (uint32_t k = space_journal_steps_until(a, changes->serial); k <= a->more_len; k++) {
+                int64_t delta;
+                space_journal_atom_step(a, k, &delta);
+                if (delta < 0)
+                    left += (uint64_t)-delta;
+                else
+                    came += (uint64_t)delta;
+            }
+            gone += nested && came < left ? came : left;
+        }
+        if (!gone)
+            continue;
+        if (!nested)
+            space_copies_left(s, a->id, gone);
+        else if (s->journal) {
+            SpaceJournalAtom *outer = space_journal_atom(s->journal, a->id);
+            if (outer)
+                outer->renewed += gone;
+            else
+                space_journal_lose_local(s);
+        }
+    }
 }
 
 int64_t space_entry_added(const SpaceEntry *entry, AtomId id) {
