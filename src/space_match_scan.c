@@ -56,6 +56,9 @@ static bool space_match_scan_engine_native(const Space *space) {
 bool space_match_scan_admits(const Space *space) {
     if (!space_match_scan_engine_native(space))
         return false;
+    if (!space_has_dependencies(space))
+        return true;
+    CETTA_SCOPED_SPACE_OBSERVE(linked, space);
     uint32_t dependencies = space_dependency_count(space);
     for (uint32_t d = 0u; d < dependencies; d++) {
         const Space *dependency = space_dependency_at(space, d);
