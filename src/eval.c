@@ -11092,6 +11092,7 @@ typedef struct {
     CettaSymbolIndex signatures;
     int *next;
     bool scanned, indexed;
+    bool held; /* a text that the program holds: every variable is a cell of its holder */
 } PettaSourceUnit;
 
 typedef struct {
@@ -11167,7 +11168,8 @@ static Atom *petta_close_source_lambda(PettaLambdaScope *scope, size_t start,
     size_t captured = 0u, local = names.len;
     for (size_t i = 0u; i < names.len; ++i) {
         Atom *variable = names.items[i];
-        PettaVariableExtent *extent = petta_scope_usage(scope, variable->var_id);
+        PettaVariableExtent *extent = scope->unit->held
+            ? NULL : petta_scope_usage(scope, variable->var_id);
         if (extent && start <= extent->first && extent->last < scope->position)
             ordered[--local] = variable;
         else
@@ -11416,6 +11418,24 @@ Atom *cetta_petta_scope_equation(Space *space, Arena *arena, Atom *equation) {
     Atom *syntax = cetta_compile_frame_syntax(arena, scoped, &inventory);
     cetta_var_map_free(&inventory);
     return syntax;
+}
+
+/* No lambda in ATOM has anything to close over: it is data, or it names no variable. */
+static bool petta_source_closed(const Atom *atom, void *unused) {
+    (void)unused;
+    return !atom_has_vars(atom) ||
+        (atom->kind == ATOM_EXPR && atom->expr.len == 2u &&
+         atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.quote));
+}
+
+Atom *cetta_petta_scope_text(Space *space, Arena *arena, Atom *text, bool written) {
+    bool complete = false;
+    if (!text || !atom_graph_any_checked(text, petta_source_lambda, petta_source_closed,
+                                         NULL, SIZE_MAX, &complete))
+        return complete ? text : NULL;
+    PettaSourceUnit unit = {.space = space, .scanned = true, .held = !written};
+    CETTA_SCOPED_SPACE_DEFINITIONS(declared_types, space);
+    return petta_scope_form(&unit, arena, text, PETTA_SCOPE_CODE);
 }
 
 /* A document form as code: a query's payload whole, an equation its body. */
@@ -42071,7 +42091,15 @@ static bool eval_transform_bound_into(void *context, Arena *a,
         *len_out = 1u;
         return true;
     }
-    Atom *code = eval_transform_value_scope(a, expression, bindings, false);
+    bool petta = eval_current_language_id() == CETTA_LANGUAGE_PETTA;
+    if (petta)
+        expression = cetta_petta_scope_text(host->root, a, expression, true);
+    Atom *code = expression
+        ? eval_transform_value_scope(a, expression, bindings, false) : NULL;
+    __attribute__((cleanup(petta_source_plan_scope_leave))) PettaSourcePlanScope planned = {0};
+    if (code && petta)
+        petta_source_plan_scope_enter(&planned, petta_eval_translation_plan_current(
+            g_library_context, host->root, code, NULL, NULL, 0u), code);
     return code && eval_transform_run_code(host, a, code, bindings, expression,
                                             variables, results_out, givens_out,
                                             len_out, error_out, observer);
@@ -43288,6 +43316,19 @@ static EvalTransformProducer *eval_transform_producer_open(
     return NULL;
 }
 
+/* CODE, which PeTTa opens once: (eval $held), and PRODUCER's environment holds it.  It is
+ * written in a program, where eval would take it for a text that the program holds. */
+static Atom *eval_transform_instance_call(EvalTransformProducer *producer, Atom *code) {
+    code = cetta_petta_scope_text(producer->context.root, &producer->route, code, true);
+    if (!code)
+        return NULL;
+    if (!producer->held)
+        producer->held = atom_var_with_id(&producer->source, "tf-instance", fresh_var_id());
+    return producer->held && bindings_add_var(&producer->environment, producer->held, code)
+        ? atom_expr2(&producer->route, atom_symbol_id(&producer->route, g_builtin_syms.eval),
+                     producer->held) : NULL;
+}
+
 static CettaOwnedExecutionStep eval_transform_producer_next(void *context,
         CettaOwnedReturn *returned, CettaEvalCompletion *completion) {
     EvalTransformProducer *producer = context;
@@ -43305,11 +43346,17 @@ static CettaOwnedExecutionStep eval_transform_producer_next(void *context,
                  : cetta_transform_run_next(producer->run, &value);
     if (step == CETTA_TRANSFORM_NONE) {
         if (moment && moment->answer) {
-            *returned = (CettaOwnedReturn){
-                .outcome = moment->evaluates ? cetta_call_value(moment->answer)
-                    : cetta_call_completed_value(moment->answer),
-                .environment = &producer->environment, .final = true};
+            Atom *answer = moment->answer;
             moment->answer = NULL;
+            if (moment->evaluates && eval_current_language_id() == CETTA_LANGUAGE_PETTA) {
+                answer = eval_transform_instance_call(producer, answer);
+                if (!answer)
+                    goto failed;
+            }
+            *returned = (CettaOwnedReturn){
+                .outcome = moment->evaluates ? cetta_call_value(answer)
+                    : cetta_call_completed_value(answer),
+                .environment = &producer->environment, .final = true};
             return CETTA_OWNED_EXECUTION_RETURN;
         }
         if (!producer->run)
@@ -43356,15 +43403,14 @@ static CettaOwnedExecutionStep eval_transform_producer_next(void *context,
             ? g_eval_completion_tracker->completion : CETTA_EVAL_INCOMPLETE_HOST_FAILURE;
         return CETTA_OWNED_EXECUTION_INTERRUPTED;
     }
-    Arena *arena = &producer->route;
-    Atom *argument = he ? value : producer->held;
-    if (!he && !bindings_add_var(&producer->environment, argument, value))
-        goto failed;
     Atom *expression;
     if (producer->caller) {
-        expression = he ? argument
-            : atom_expr2(arena, atom_symbol_id(arena, g_builtin_syms.eval), argument);
+        expression = he ? value : eval_transform_instance_call(producer, value);
     } else {
+        Arena *arena = &producer->route;
+        Atom *argument = he ? value : producer->held;
+        if (!he && !bindings_add_var(&producer->environment, argument, value))
+            goto failed;
         Atom *apply = atom_expr2(arena, producer->destination, argument);
         expression = he || !apply ? apply
             : atom_expr2(arena, atom_symbol_id(arena, g_builtin_syms.reduce), apply);
@@ -43379,13 +43425,34 @@ failed:
     return CETTA_OWNED_EXECUTION_INTERRUPTED;
 }
 
+typedef struct {
+    const Bindings *environment;
+    Arena *arena;
+} EvalTransformAround;
+
+/* What VARIABLE holds around a transform. */
+static Atom *eval_transform_around(void *context, Atom *variable) {
+    const EvalTransformAround *around = context;
+    return bindings_apply_if_vars((Bindings *)around->environment, around->arena, variable);
+}
+
+/* CALL, a transform of the source that is evaluated, with the values that ENVIRONMENT holds.
+ * NULL where memory ran out. */
+static Atom *eval_transform_values(Arena *arena, Atom *call, const Bindings *environment) {
+    EvalTransformAround around = {environment, arena};
+    if (eval_current_language_id() == CETTA_LANGUAGE_PETTA)
+        call = cetta_transform_keep_values(arena, call, stream_source_plan(call),
+                                           eval_transform_around, &around);
+    return call && environment && !bindings_logically_empty(environment)
+        ? bindings_apply_if_vars((Bindings *)environment, arena, call) : call;
+}
+
 /* Unless TAIL is NULL, what HE has still to evaluate of the last answer is left
  * there, for the caller to go on with in the place of CALL. */
 static bool eval_try_transform_run(Space *space, Arena *arena, Atom *call,
         int fuel, const Bindings *environment, OutcomeSet *outcomes, Atom **tail) {
     bool he = eval_current_language_id() == CETTA_LANGUAGE_HE;
-    if (environment && !bindings_logically_empty(environment))
-        call = bindings_apply_if_vars((Bindings *)environment, arena, call);
+    call = eval_transform_values(arena, call, environment);
     EvalTransformProducer *producer = eval_transform_producer_open(space, call,
         call, eval_transform_dialect(), fuel, CETTA_TRANSFORM_STREAM);
     if (!producer)
@@ -85689,6 +85756,30 @@ static const PettaPlanNode *petta_eval_translation_plan_current(
         library_context->petta_program, space, expression, &environment);
 }
 
+/* NEXT, which the evaluator has made of TEXT, runs in its place.  Where the plan of TEXT was
+ * known NEXT gets one, which tells what is a value in it. */
+static void petta_eval_rewritten(Space *space, const Atom *text, Atom *next) {
+    if (text != g_petta_source_plan_atom || !g_petta_source_plan)
+        return;
+    g_petta_source_plan = petta_eval_translation_plan_current(
+        g_library_context, space, next, NULL, NULL, 0u);
+    g_petta_source_plan_atom = g_petta_source_plan ? next : NULL;
+}
+
+/* TEXT, a form that is to be rewritten, with the values that variables have put into it in
+ * variables again.  TEXT itself where there are none. */
+static Atom *petta_eval_keep_values(Space *space, Arena *a, Atom *text) {
+    Atom *kept = text == g_petta_source_plan_atom
+        ? cetta_code_keep_values(a, text, g_petta_source_plan) : text;
+    if (!kept) {
+        eval_mark_interrupted(CETTA_EVAL_INCOMPLETE_CAPACITY);
+        return text;
+    }
+    if (kept != text)
+        petta_eval_rewritten(space, text, kept);
+    return kept;
+}
+
 static const PettaPlanNode *petta_eval_machine_translate_opened(
         void *context, Space *space, Atom *expression, const Atom *closed,
     const Arena *const *source_arenas, size_t source_arena_count) {
@@ -94357,6 +94448,11 @@ static inline __attribute__((always_inline)) bool petta_eval_machine_admits_root
     PeTTaForm form =
         head == SYMBOL_ID_NONE
             ? PETTA_FORM_NONE : petta_semantics_form(head);
+    /* What the evaluator has made of a form, with the plan that it got
+     * (petta_eval_rewritten). */
+    if (form == PETTA_FORM_VALUE_LET && g_petta_source_plan &&
+        expression == g_petta_source_plan_atom)
+        return true;
     /*
      * PeTTa's reflective observers are eager.  They must enter through the
      * machine even without user equations so a root occurrence observes the
@@ -95154,6 +95250,8 @@ static PettaMachineHost petta_eval_machine_host(
               g_active_search_controller ==
                   CETTA_SEARCH_CONTROLLER_INLINE_DEPTH_FIRST),
         .once_observes_firing =
+            eval_current_language_id() == CETTA_LANGUAGE_PETTA,
+        .transform_keeps_values =
             eval_current_language_id() == CETTA_LANGUAGE_PETTA,
         .reify_head = eval_reify_head(),
         .bounded_collections =
@@ -112355,6 +112453,9 @@ static __attribute__((noinline)) MettaDispatchResult metta_petta_dispatch(
             petta_form == PETTA_FORM_CALL ||
             petta_form == PETTA_FORM_EVAL ||
             petta_form == PETTA_FORM_REDUCE) {
+            Atom *kept = petta_eval_keep_values(s, a, (*call));
+            if (kept != (*call))
+                PETTA_TAIL(kept);
             Atom *lowered = petta_semantics_lower(
                 a, (*call), petta_form,
                 eval_reify_head());
@@ -112364,6 +112465,7 @@ static __attribute__((noinline)) MettaDispatchResult metta_petta_dispatch(
                     lowered = cetta_ai_code_reading(a, lowered);
                     if (!lowered) return METTA_DISPATCH_HANDLED;
                 }
+                petta_eval_rewritten(s, (*call), lowered);
                 if (petta_form == PETTA_FORM_FOLDALL)
                     PETTA_FOLDALL_TAIL(lowered);
                 PETTA_TAIL(lowered);
@@ -116903,8 +117005,8 @@ static __attribute__((noinline)) MettaDispatchResult metta_consumer_dispatch(
         bool first_transform_firing = language_id == CETTA_LANGUAGE_PETTA &&
             head_id == g_builtin_syms.once && nargs == 1u &&
             cetta_transform_is_run_call(stream_expr);
-        if (first_transform_firing && CURRENT_ENV && !bindings_logically_empty(CURRENT_ENV)) {
-            stream_expr = bindings_apply_if_vars((Bindings *)CURRENT_ENV, a, stream_expr);
+        if (first_transform_firing) {
+            stream_expr = eval_transform_values(a, stream_expr, CURRENT_ENV);
             if (!stream_expr) {
                 eval_mark_incomplete(CETTA_EVAL_INCOMPLETE_CAPACITY);
                 return METTA_DISPATCH_HANDLED;
@@ -120142,6 +120244,9 @@ prime_need_next_strict_argument: ;
             petta_form == PETTA_FORM_SECOND_FROM_PAIR ||
             petta_form == PETTA_FORM_CALL ||
             petta_form == PETTA_FORM_EVAL) {
+            Atom *kept = petta_eval_keep_values(s, a, atom);
+            if (kept != atom)
+                TAIL_REENTER(kept);
             Atom *lowered = petta_semantics_lower(
                 a, atom, petta_form,
                 eval_reify_head());
@@ -120151,6 +120256,7 @@ prime_need_next_strict_argument: ;
                     lowered = cetta_ai_code_reading(a, lowered);
                     if (!lowered) return;
                 }
+                petta_eval_rewritten(s, atom, lowered);
                 if (petta_form == PETTA_FORM_FOLDALL)
                     TAIL_REENTER_PETTA_FOLDALL_LOWERING(lowered);
                 TAIL_REENTER(lowered);
@@ -121409,8 +121515,8 @@ petta_lowered_to_shared_form:
         bool first_transform_firing = language_id == CETTA_LANGUAGE_PETTA &&
             head_id == g_builtin_syms.once && nargs == 1u &&
             cetta_transform_is_run_call(stream_expr);
-        if (first_transform_firing && CURRENT_ENV && !bindings_logically_empty(CURRENT_ENV)) {
-            stream_expr = bindings_apply_if_vars((Bindings *)CURRENT_ENV, a, stream_expr);
+        if (first_transform_firing) {
+            stream_expr = eval_transform_values(a, stream_expr, CURRENT_ENV);
             if (!stream_expr) {
                 eval_mark_interrupted(CETTA_EVAL_INCOMPLETE_CAPACITY);
                 return;

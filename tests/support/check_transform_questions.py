@@ -792,7 +792,7 @@ FOUND = """!(add-atom &code (body (secret)))
    (remove-atom &self (= (whispered $y) (superpose (a b))))) ()) $x))
 """
 COMPUTED = {
-    "petta": [("(, (read &code (body $b)) (let $x (map-atom (1) $_ $b))) (hushed $x)", "(a)"),
+    "petta": [("(, (read &code (body $b)) (let $x (map-atom (1) $_ (eval $b)))) (hushed $x)", "(a)"),
               ("(let $x (maplist (name-of) (1))) (hushed $x)", "(a)"),
               ("(let $x ((name-of) 1)) (hushed $x)", "a")],
     "he": [("(, (read &code (body $b)) (let $x (map-atom (1) $_ $b))) (hushed $x)", "(a)"),

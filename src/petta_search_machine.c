@@ -1589,8 +1589,9 @@ struct PettaMachineImpl {
     size_t caller_plan_cap;
     /* Plans of applications built from values, indexed by their number of
      * places; each is made the first time its length is needed. */
-    const PettaPlanNode **value_applications;
-    CettaExprLen value_application_cap;
+    /* [0] of calls that are chosen at run time, [1] of a written function's. */
+    const PettaPlanNode **value_applications[2];
+    CettaExprLen value_application_cap[2];
     /* Plans of returned callables applied to surplus values, keyed by the
      * result's plan and the application's length (open addressing). */
     /* Machine-local bounded pool for PettaOpenAnswers records; released on
@@ -1918,12 +1919,12 @@ typedef struct {
 } PettaHeldValues;
 static Atom *petta_machine_protect_values(
     PettaMachineImpl *machine, Atom *expression, const PettaPlanNode *plan,
-    PettaHeldValues *held, bool in_pattern);
+    PettaHeldValues *held, bool in_pattern, bool called);
 
 static Atom *petta_machine_values_as_variables(
     PettaMachineImpl *machine, Atom *expression, const PettaPlanNode *plan,
     PettaHeldValues *held) {
-    return petta_machine_protect_values(machine, expression, plan, held, false);
+    return petta_machine_protect_values(machine, expression, plan, held, false, false);
 }
 
 /* HE's library definition of a collection function's call, its arguments
@@ -7167,9 +7168,10 @@ static bool petta_machine_contextualize_root_query(PettaMachineImpl *machine) {
             visible->context_id = visible->id;
         } else {
             Atom *slot = cetta_var_map_lookup(&inventory, visible->id);
-            ok = slot != NULL;
-            if (ok)
-                visible->context_id = var_epoch_id(slot->var_id, machine->manufacture_epoch);
+            /* The host may ask for a variable that the query doesn't name, the parameter
+             * of a closed lambda for one: nothing binds it. */
+            visible->context_id = slot
+                ? var_epoch_id(slot->var_id, machine->manufacture_epoch) : visible->id;
         }
     }
     Atom *contextual = ok ? compiled : NULL;
@@ -14738,24 +14740,25 @@ static const PettaPlanNode petta_machine_value_applications[2] = {
 };
 
 /* The plan of an application of `length` places built from values: a ready
- * callable applied to ready arguments.  Lengths other than the list natives'
- * are made once per machine, so a machine keeps one plan for each length it
- * meets rather than one per call. */
-static const PettaPlanNode *petta_machine_value_application(
-    PettaMachineImpl *machine, CettaExprLen length) {
-    if (length == 2u)
+ * callable applied to ready arguments.  DIRECT is one whose function is written
+ * where it is applied; the others have the handler of a call that is chosen at
+ * run time.  Lengths other than the list natives' are made once per machine, so
+ * a machine keeps one plan for each length it meets rather than one per call. */
+static const PettaPlanNode *petta_machine_value_application_of(
+    PettaMachineImpl *machine, CettaExprLen length, bool direct) {
+    if (length == 2u && !direct)
         return &petta_machine_value_applications[0];
-    if (length == 3u)
+    if (length == 3u && !direct)
         return &petta_machine_value_applications[1];
     if (!machine || length == 0u ||
         !cetta_expr_len_mul_fits_size(length, sizeof(PettaPlanNode)))
         return NULL;
-    if (length < machine->value_application_cap &&
-        machine->value_applications[length])
-        return machine->value_applications[length];
-    if (length >= machine->value_application_cap) {
-        CettaExprLen cap = machine->value_application_cap
-            ? machine->value_application_cap : 8u;
+    if (length < machine->value_application_cap[direct] &&
+        machine->value_applications[direct][length])
+        return machine->value_applications[direct][length];
+    if (length >= machine->value_application_cap[direct]) {
+        CettaExprLen cap = machine->value_application_cap[direct]
+            ? machine->value_application_cap[direct] : 8u;
         while (cap <= length && cap <= UINT64_MAX / 2u)
             cap *= 2u;
         if (cap <= length ||
@@ -14766,19 +14769,24 @@ static const PettaPlanNode *petta_machine_value_application(
         if (!grown)
             return NULL;
         memset(grown, 0, sizeof(*grown) * (size_t)cap);
-        if (machine->value_application_cap > 0u) {
-            memcpy(grown, machine->value_applications,
+        if (machine->value_application_cap[direct] > 0u) {
+            memcpy(grown, machine->value_applications[direct],
                    sizeof(*grown) *
-                       (size_t)machine->value_application_cap);
+                       (size_t)machine->value_application_cap[direct]);
         }
-        machine->value_applications = grown;
-        machine->value_application_cap = cap;
+        machine->value_applications[direct] = grown;
+        machine->value_application_cap[direct] = cap;
     }
     PettaPlanNode *root = cetta_value_invocation_plan(
-        &machine->plan_arena, length, PETTA_PLAN_DYNAMIC_CALL, true);
+        &machine->plan_arena, length, PETTA_PLAN_DYNAMIC_CALL, !direct);
     if (!root) return NULL;
-    machine->value_applications[length] = root;
+    machine->value_applications[direct][length] = root;
     return root;
+}
+
+static const PettaPlanNode *petta_machine_value_application(
+    PettaMachineImpl *machine, CettaExprLen length) {
+    return petta_machine_value_application_of(machine, length, false);
 }
 
 static bool petta_machine_is_value_reference(Atom *atom) {
@@ -18920,6 +18928,38 @@ static bool petta_machine_start_space_snapshot(
     return petta_push_solve(machine, let, expected, barrier);
 }
 
+static Atom *petta_machine_materialize_activation_source(
+    PettaMachineImpl *machine, const PettaGoal *goal, Atom *source);
+
+typedef struct {
+    PettaMachineImpl *machine;
+    const PettaGoal *goal;
+} PettaTransformAround;
+
+/* What VARIABLE holds around a transform, which stands in the frame of GOAL's
+ * activation, or, where there is none, in the search. */
+static Atom *petta_machine_transform_around(void *context, Atom *variable) {
+    const PettaTransformAround *around = context;
+    PettaMachineImpl *machine = around->machine;
+    if (!around->goal)
+        return petta_machine_apply_bindings(
+            machine, search_context_bindings(&machine->search), &machine->heap, variable);
+    PettaGoal goal = *around->goal;
+    goal.plan = NULL;
+    return petta_machine_materialize_activation_source(machine, &goal, variable);
+}
+
+/* CALL as it is to be given the values around it (cetta_transform_keep_values).  PLAN
+ * describes it, unless GOAL's frame still has them all.  NULL where memory ran out. */
+static Atom *petta_machine_transform_keep(PettaMachineImpl *machine, const PettaGoal *goal,
+                                          Atom *call, const PettaPlanNode *plan) {
+    PettaTransformAround around = {machine, goal};
+    return machine->host.transform_keeps_values
+        ? cetta_transform_keep_values(&machine->heap, call, plan,
+                                      petta_machine_transform_around, &around)
+        : call;
+}
+
 static bool petta_machine_start_once(
     PettaMachineImpl *machine, Atom *body, Atom *expected,
     uint32_t barrier, const PettaPlanNode *plan, bool first_firing,
@@ -18941,8 +18981,11 @@ static bool petta_machine_start_once(
     if (!in_transaction && transform) {
         Atom *call = body;
         const Bindings *environment = search_context_bindings(&machine->search);
-        if (first_firing && !bindings_logically_empty(environment))
-            call = petta_machine_apply_bindings(machine, environment, &machine->heap, body);
+        if (first_firing && !bindings_logically_empty(environment)) {
+            call = petta_machine_transform_keep(machine, NULL, body, plan);
+            call = call ? petta_machine_apply_bindings(machine, environment, &machine->heap, call)
+                        : NULL;
+        }
         if (!call) {
             *failure = PETTA_MACHINE_STEP_CAPACITY;
             return false;
@@ -37401,7 +37444,7 @@ static bool petta_machine_push_delayed_case(PettaMachineImpl *machine,
             source && pattern->kind == ATOM_EXPR) {
             if (goal->activation_source_fields & PETTA_ACTIVATION_SOURCE_SECOND)
                 pattern = petta_machine_protect_values(
-                    machine, pattern, petta_case_pattern_plan(arm_plan), NULL, true);
+                    machine, pattern, petta_case_pattern_plan(arm_plan), NULL, true, false);
             if (!pattern || !petta_relational_head_project(
                     machine, pattern, NULL, CETTA_FRAME_IDENTITY_NONE,
                     &steps, &count, &capacity, &pattern)) {
@@ -39485,7 +39528,7 @@ static bool petta_machine_push_case(PettaMachineImpl *machine,
          * which the scan below does not read as a call. */
         const PettaPlanNode *arm_plan = petta_plan_child(branches_plan, index);
         pattern = petta_machine_protect_values(
-            machine, pattern, petta_case_pattern_plan(arm_plan), NULL, true);
+            machine, pattern, petta_case_pattern_plan(arm_plan), NULL, true, false);
         if (!pattern) {
             prepared_ok = false;
             break;
@@ -39774,13 +39817,19 @@ activation_tail_segment:;
         (petta_machine_program_moved(machine) &&
          !(goal->plan && goal->plan->role == PETTA_PLAN_VALUE) &&
          petta_machine_derived_source(machine, source))) {
-        Atom *materialized = petta_machine_materialize_activation_source(
-            machine, goal, source);
+        Atom *kept = activation_mode == PETTA_MACHINE_HOST_READY_APPLICATION &&
+                petta_machine_transform_call(source)
+            ? petta_machine_transform_keep(machine, goal, source, NULL) : source;
+        PettaGoal call = *goal;
+        if (kept != source)
+            call.plan = NULL;
+        Atom *materialized = kept
+            ? petta_machine_materialize_activation_source(machine, &call, kept) : NULL;
         if (!materialized) {
             *failure = PETTA_MACHINE_STEP_CAPACITY;
             return false;
         }
-        PettaGoal solve = *goal;
+        PettaGoal solve = call;
         solve.kind = PETTA_GOAL_SOLVE;
         solve.first = materialized;
         solve.activation_epoch = CETTA_FRAME_IDENTITY_NONE;
@@ -42100,7 +42149,7 @@ static bool petta_machine_schedule_invocation(
  * value are kept there instead of bound (NULL once HELD is full). */
 static Atom *petta_machine_protect_values(
     PettaMachineImpl *machine, Atom *expression, const PettaPlanNode *plan,
-    PettaHeldValues *held, bool in_pattern) {
+    PettaHeldValues *held, bool in_pattern, bool called) {
     if (!expression || !plan || expression->kind != ATOM_EXPR ||
         expression->expr.len == 0u)
         return expression;
@@ -42114,6 +42163,10 @@ static Atom *petta_machine_protect_values(
         return body ? atom_expr2(&machine->heap, expression->expr.elems[0], body)
                     : NULL;
     }
+    /* A function that is written out where it is called stays there.  Through a variable
+     * the call would be one that is chosen at run time, and those lose their errors. */
+    if (called && petta_semantics_is_canonical_closure(expression))
+        return expression;
     if (plan->role == PETTA_PLAN_VALUE) {
         Atom *variable = petta_fresh_variable(machine);
         if (!variable)
@@ -42129,6 +42182,8 @@ static Atom *petta_machine_protect_values(
     }
     if (plan->child_count != expression->expr.len)
         return expression;
+    bool direct = plan->role == PETTA_PLAN_DYNAMIC_CALL && !plan->dispatch_handler;
+    CettaExprIndex result = called ? petta_semantics_head_result_child(expression) : 0u;
     Atom **elements = NULL;
     for (CettaExprIndex index = 0u; index < expression->expr.len; index++) {
         Atom *child = expression->expr.elems[index];
@@ -42143,7 +42198,8 @@ static Atom *petta_machine_protect_values(
                 return NULL;
         } else {
             written = petta_machine_protect_values(
-                machine, child, &plan->children[index], held, in_pattern);
+                machine, child, &plan->children[index], held, in_pattern,
+                index ? index == result : direct);
         }
         if (!written)
             return NULL;
@@ -42391,9 +42447,14 @@ static bool petta_machine_dispatch_solve(
             machine->host.context, machine->space, goal->first) ==
             PETTA_MACHINE_HOST_READY_APPLICATION) {
         const PettaMachineOptionalServices *services = machine->host.optional_services;
+        Atom *kept = petta_machine_transform_keep(machine, NULL, goal->first, plan);
+        if (!kept) {
+            *failure = PETTA_MACHINE_STEP_CAPACITY;
+            return false;
+        }
         if (services && services->transform_open) {
             Atom *call = petta_machine_apply_bindings(
-                machine, environment, &machine->heap, goal->first);
+                machine, environment, &machine->heap, kept);
             if (call && petta_semantics_value_contains_observable_open_cons(call))
                 call = petta_semantics_materialize_value(&machine->heap, call);
             if (!call) {
@@ -42421,9 +42482,9 @@ static bool petta_machine_dispatch_solve(
         return petta_goal_push(machine, &(PettaGoal){
             .kind = PETTA_GOAL_HOST_READY,
             .barrier = goal->barrier,
-            .first = goal->first,
+            .first = kept,
             .second = goal->second,
-            .plan = plan,
+            .plan = kept == goal->first ? plan : NULL,
         });
     }
 
@@ -44734,7 +44795,7 @@ static bool petta_machine_dispatch_solve(
          * evalc call takes the machine's ordinary foreign-builtin path.
          * Its term is code; its space may be a value by now. */
         Atom *space = petta_machine_protect_values(
-            machine, expression->expr.elems[2], petta_plan_child(plan, 2u), NULL, false);
+            machine, expression->expr.elems[2], petta_plan_child(plan, 2u), NULL, false, false);
         Atom *rewritten = !space ? NULL : atom_expr(
             &machine->heap,
             (Atom *[]) {
@@ -47222,6 +47283,9 @@ static bool petta_machine_dispatch_goal(
             *failure = PETTA_MACHINE_STEP_CAPACITY;
             return false;
         }
+        /* The call's own plan says whether its function is written there. */
+        bool direct = goal.plan && goal.plan->role == PETTA_PLAN_DYNAMIC_CALL &&
+            !goal.plan->dispatch_handler;
         /* Finite source fuel and observer callbacks retain their existing
          * entry transitions. Otherwise values can enter the same invocation
          * service directly, before any expanded call syntax is allocated. */
@@ -47229,7 +47293,8 @@ static bool petta_machine_dispatch_goal(
             bool handled = false;
             bool invoked = petta_machine_try_ready_relation_invocation(
                 machine, &invocation, second, goal.barrier,
-                &petta_machine_unplanned_callable_application, &handled, failure);
+                direct ? NULL : &petta_machine_unplanned_callable_application,
+                &handled, failure);
             if (handled)
                 return invoked;
         }
@@ -47240,8 +47305,8 @@ static bool petta_machine_dispatch_goal(
             Atom *expanded_partial = cetta_invocation_materialize(
                 &machine->heap, &invocation);
             const PettaPlanNode *values = expanded_partial
-                ? petta_machine_value_application(
-                      machine, expanded_partial->expr.len) : NULL;
+                ? petta_machine_value_application_of(
+                      machine, expanded_partial->expr.len, direct) : NULL;
             if (!values) {
                 *failure = PETTA_MACHINE_STEP_CAPACITY;
                 return false;
@@ -48566,7 +48631,8 @@ static bool petta_machine_dispatch_goal(
         }
         const PettaPlanNode *translated = NULL;
         if (machine->host.translate_source) {
-            translated = petta_machine_translate_source(machine, value);
+            value = cetta_petta_scope_text(machine->space, &machine->heap, value, false);
+            translated = value ? petta_machine_translate_source(machine, value) : NULL;
             if (!translated) {
                 *failure = PETTA_MACHINE_STEP_CAPACITY;
                 return false;

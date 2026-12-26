@@ -33731,6 +33731,15 @@ test-transform-questions: $(BIN) tests/support/check_transform_questions.py
 SUITE_CORRECTNESS_GATES += test-transform-questions
 test-petta-transform test-transform-he: test-transform-questions
 
+.PHONY: test-transform-values
+# What a variable holds stays a value in the code of a PeTTa transform, as in a function's
+# body: the transform is its code, now and later.
+test-transform-values: $(BIN) tests/support/check_transform_values.py
+	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_transform_values.py ./$(BIN)
+
+SUITE_CORRECTNESS_GATES += test-transform-values
+test-petta-transform: test-transform-values
+
 .PHONY: test-space-readers-differential
 # A reader left on a space's atoms by a removal answers as a reader given its
 # own copy of them (CETTA_SPACE_READERS_REFERENCE=1).
@@ -36050,6 +36059,8 @@ test-petta-semantics: test-petta-transform-held-values
 # imported directly.
 test-petta-transform-held-values: $(BIN) tests/petta/transform_held_values.metta \
 		tests/petta/transform_held_values.expected \
+		tests/petta/transform_parameters.metta \
+		tests/petta/transform_parameters.expected \
 		tests/petta/transform_code_contexts.metta \
 		tests/petta/transform_code_contexts.expected \
 		tests/petta/transform_take_after_settle.metta \
@@ -36066,7 +36077,7 @@ test-petta-transform-held-values: $(BIN) tests/petta/transform_held_values.metta
 		for profile in stable extended; do \
 			if [ $$profile = extended ]; then flag="--profile extended"; else flag=; fi; \
 			for fixture in transform_held_values transform_take_after_settle \
-					transform_in_transaction transform_code_contexts; do \
+					transform_in_transaction transform_code_contexts transform_parameters; do \
 				CETTA_OPEN_EQUATIONS_REFERENCE=$$reference $(CETTA_BIN_INVOKE) --lang petta $$flag \
 					tests/petta/$$fixture.metta > runtime/$$fixture.out 2>&1; \
 				CETTA_OPEN_EQUATIONS_REFERENCE=$$reference python3 tests/support/compare_answers.py \
@@ -39583,8 +39594,17 @@ test-call-specialization: $(BIN) tests/support/check_call_specialization.py
 	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_call_specialization.py ./$(BIN)
 
 .PHONY: test-data-beside-functions
-# Random programs of functions that are handed a function and a value: the value stays data.
-test-data-beside-functions: $(BIN) tests/support/check_data_beside_functions.py
+# What a variable holds stays a value where code uses it: examples, which the reference PeTTa
+# answers alike, and random programs of functions that are handed a function and a value.
+test-data-beside-functions: $(BIN) tests/support/check_data_beside_functions.py \
+		tests/petta/held_values.metta tests/petta/held_values.expected
+	@set -eu; for profile in "" "--profile extended"; do \
+		$(CETTA_BIN_INVOKE) --lang petta $$profile tests/petta/held_values.metta \
+			> runtime/held_values.out 2>&1; \
+		python3 tests/support/compare_answers.py --lang petta \
+			--program tests/petta/held_values.metta --expected tests/petta/held_values.expected \
+			--actual runtime/held_values.out --cetta $(CETTA_BIN_INVOKE) --lang petta $$profile; \
+	done
 	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_data_beside_functions.py ./$(BIN)
 
 SUITE_CORRECTNESS_GATES += test-data-beside-functions

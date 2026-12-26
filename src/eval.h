@@ -62,6 +62,12 @@ Atom *cetta_petta_open_callable_parameters(
 /* Recover lexical captures from an unplanned equation before matching.
  * The whole source distinguishes a private variable from a shared cell. */
 Atom *cetta_petta_scope_equation(Space *space, Arena *arena, Atom *equation);
+/* TEXT, which is about to run, with its lambdas closed: what one of them takes from around it
+ * is a value in it.  Where TEXT is WRITTEN in a program, as the code of a transform is, a
+ * variable that only a lambda names is the lambda's own.  A text that the program holds and
+ * runs by eval keeps its cells: all calls of the lambda share them.  NULL where memory ran
+ * out. */
+Atom *cetta_petta_scope_text(Space *space, Arena *arena, Atom *text, bool written);
 
 struct CettaPettaTokenSpaceClauseRegistry *
 cetta_petta_token_space_clause_registry_new(void);

@@ -6,6 +6,7 @@
 #include "native/kernel/kernel.h"
 #include "native_query.h"
 #include "parser.h"
+#include "petta_program.h"
 #include "petta_semantics.h"
 #include "search_machine.h"
 #include "shared_transition.h"
@@ -8870,6 +8871,211 @@ bool cetta_transform_prepare(Arena *work, Atom *sources, Atom *template_atom,
     *conjuncts_out = listed;
     *template_out = instance;
     return true;
+}
+
+/* What cetta_transform_keep_values reads the variables around a call with. */
+typedef struct {
+    Arena *arena;
+    Bindings *given;      /* those of tf_written */
+    Atom *(*read)(void *context, Atom *variable);
+    void *context;
+} TfAround;
+
+/* ATOM as it was written, which PLAN tells: where the value of a variable has been put
+ * already, and it is an expression, a new variable stands, which GIVEN binds to it.  Such a
+ * place has a plan without children; a list or a function that is written there has them. */
+static Atom *tf_written(Arena *a, Atom *atom, const PettaPlanNode *plan, Bindings *given) {
+    if (!plan || atom->kind != ATOM_EXPR || atom->expr.len == 0u)
+        return atom;
+    if (plan->role == PETTA_PLAN_VALUE && plan->child_count != atom->expr.len) {
+        Atom *variable = atom_var_with_id(a, "v", fresh_var_id());
+        return variable && bindings_add_var(given, variable, atom) ? variable : NULL;
+    }
+    if (plan->child_count != atom->expr.len || atom_is_list_form(atom))
+        return atom;
+    Atom **parts = NULL;
+    for (CettaExprIndex i = 0u; i < atom->expr.len; i++) {
+        Atom *part = tf_written(a, atom->expr.elems[i], &plan->children[i], given);
+        if (part && part != atom->expr.elems[i] && !parts) {
+            parts = arena_alloc(a, sizeof(*parts) * (size_t)atom->expr.len);
+            if (parts)
+                memcpy(parts, atom->expr.elems, sizeof(*parts) * (size_t)atom->expr.len);
+        }
+        if (!part || (part != atom->expr.elems[i] && !parts))
+            return NULL;
+        if (parts)
+            parts[i] = part;
+    }
+    return parts ? atom_expr(a, parts, atom->expr.len) : atom;
+}
+
+static Atom *tf_around(const TfAround *around, Atom *variable) {
+    Atom *value = bindings_apply_if_vars(around->given, around->arena, variable);
+    return value == variable ? around->read(around->context, variable) : value;
+}
+
+/* The variables that hold an expression, of what CODE runs.  What it quotes it
+ * doesn't run. */
+static bool tf_held_vars(const TfAround *around, Atom *code, TfAtoms *held) {
+    if (code->kind == ATOM_VAR) {
+        Atom *value = tf_vars_hold(held, code) ? code : tf_around(around, code);
+        return value && (value->kind != ATOM_EXPR || value->expr.len == 0u ||
+                         tf_atoms_push(held, code));
+    }
+    if (code->kind != ATOM_EXPR || !atom_has_vars(code) ||
+        (code->expr.len == 2u && atom_head_symbol_id(code) == g_builtin_syms.quote))
+        return true;
+    for (CettaExprIndex i = 0u; i < code->expr.len; i++)
+        if (!tf_held_vars(around, code->expr.elems[i], held))
+            return false;
+    return true;
+}
+
+/* CODE under a let for each variable that holds an expression.  The variables of the lets
+ * are new ones, not renamed: a frame tells its own by their names without their scope. */
+static Atom *tf_keep_code(const TfAround *around, Atom *code) {
+    Arena *a = around->arena;
+    TfAtoms held = {0};
+    Atom *kept = tf_held_vars(around, code, &held) ? code : NULL;
+    Bindings own;
+    bindings_init(&own);
+    for (size_t i = 0u; kept && i < held.len; i++) {
+        Atom *variable = atom_var_with_id(a, "v", fresh_var_id());
+        if (!variable || !bindings_add_var(&own, held.items[i], variable))
+            kept = NULL;
+    }
+    if (kept && held.len)
+        kept = bindings_apply(&own, a, code);
+    for (size_t i = held.len; kept && i-- > 0u;) {
+        Atom *variable = bindings_apply(&own, a, held.items[i]);
+        Atom *value = atom_expr2(a, atom_symbol(a, "quote"), held.items[i]);
+        Atom *parts[] = {atom_symbol(a, "let"), variable, value, kept};
+        kept = variable && value ? atom_expr(a, parts, 4u) : NULL;
+    }
+    bindings_free(&own);
+    free(held.items);
+    return kept;
+}
+
+/* EXPRESSION with PART in the place AT; itself where that is there already, and NULL
+ * where either is missing. */
+static Atom *tf_with(Arena *a, Atom *expression, CettaExprIndex at, Atom *part) {
+    if (!expression || !part || expression->expr.elems[at] == part)
+        return part ? expression : NULL;
+    Atom **parts = arena_alloc(a, sizeof(*parts) * (size_t)expression->expr.len);
+    if (!parts)
+        return NULL;
+    memcpy(parts, expression->expr.elems, sizeof(*parts) * (size_t)expression->expr.len);
+    parts[at] = part;
+    return atom_expr(a, parts, expression->expr.len);
+}
+
+/* A source reads patterns; only the question of a let runs, and so does its left side
+ * where that is an expression (tf_protect_lets). */
+static Atom *tf_keep_source(const TfAround *around, Atom *source) {
+    TfMode mode = tf_mode(source);
+    CettaExprLen len = source->kind == ATOM_EXPR ? source->expr.len : 0u;
+    Atom *kept = source;
+    if (tf_is_comma(source) || mode == TF_MODE_ALL || mode == TF_MODE_ONCE) {
+        for (CettaExprIndex i = 1u; kept && i < len; i++)
+            kept = tf_with(around->arena, kept, i,
+                           tf_keep_source(around, source->expr.elems[i]));
+    } else if ((mode == TF_MODE_LET && len == 3u) || (mode == TF_MODE_LET_FIRST && len == 4u)) {
+        kept = tf_with(around->arena, kept, len - 1u,
+                       tf_keep_code(around, source->expr.elems[len - 1u]));
+        if (kept && mode == TF_MODE_LET && source->expr.elems[1]->kind == ATOM_EXPR)
+            kept = tf_with(around->arena, kept, 1u,
+                           tf_keep_code(around, source->expr.elems[1]));
+    }
+    return kept;
+}
+
+/* A template that goes to a space, to a function or into a part is data. */
+static Atom *tf_keep_firing(const TfAround *around, Atom *firing) {
+    Arena *a = around->arena;
+    SymbolId head = atom_head_symbol_id(firing);
+    CettaExprLen len = firing->kind == ATOM_EXPR ? firing->expr.len : 0u;
+    Atom *kept = firing;
+    if (len == 2u && head == g_builtin_syms.quote)
+        return tf_with(a, firing, 1u, tf_keep_firing(around, firing->expr.elems[1]));
+    if (head == cetta_transform_name_id(CETTA_TRANSFORM_NAME_CHOOSE)) {
+        for (CettaExprIndex i = 1u; kept && i < len; i++)
+            kept = tf_with(a, kept, i, tf_keep_firing(around, firing->expr.elems[i]));
+        return kept;
+    }
+    if (head != cetta_transform_name_id(CETTA_TRANSFORM_NAME_TRANSFORM) ||
+        (len != 4u && len != 5u))
+        return firing;
+    Atom *template_atom = firing->expr.elems[3];
+    kept = tf_with(a, kept, 2u, tf_keep_source(around, firing->expr.elems[2]));
+    if ((len == 5u && !atom_is_symbol_id(firing->expr.elems[4],
+                                         atom_symbol_literal_id("tf:caller"))) ||
+        cetta_transform_sources_take_parts(firing->expr.elems[2]))
+        return kept;
+    if (!tf_is_comma(template_atom))
+        return tf_with(a, kept, 3u, tf_keep_code(around, template_atom));
+    Atom *parts = template_atom;
+    for (CettaExprIndex i = 1u; parts && i < template_atom->expr.len; i++)
+        parts = tf_with(a, parts, i, tf_keep_code(around, template_atom->expr.elems[i]));
+    return tf_with(a, kept, 3u, parts);
+}
+
+static Atom *tf_keep_call(const TfAround *around, Atom *call) {
+    SymbolId head = atom_head_symbol_id(call);
+    if (!cetta_transform_waits_head(head, call->expr.len - 1u) ||
+        head == cetta_transform_name_id(CETTA_TRANSFORM_NAME_CHOOSE))
+        return tf_keep_firing(around, call);
+    bool processes = head == cetta_transform_name_id(CETTA_TRANSFORM_NAME_PAR);
+    bool otherwise = head == cetta_transform_name_id(CETTA_TRANSFORM_NAME_ELSE);
+    if (!processes && !otherwise && head != cetta_transform_name_id(CETTA_TRANSFORM_NAME_AWAIT) &&
+        head != cetta_transform_name_id(CETTA_TRANSFORM_NAME_WHENEVER))
+        return call;
+    Atom *kept = call;
+    for (CettaExprIndex i = 1u; kept && i < call->expr.len; i++) {
+        Atom *part = call->expr.elems[i];
+        kept = tf_with(around->arena, kept, i, processes || (otherwise && i == 2u)
+                                                   ? tf_keep_code(around, part)
+                                                   : tf_keep_firing(around, part));
+    }
+    return kept;
+}
+
+Atom *cetta_transform_keep_values(Arena *a, Atom *call, const PettaPlanNode *plan,
+                                  Atom *(*read)(void *context, Atom *variable),
+                                  void *context) {
+    if (!call || call->kind != ATOM_EXPR || call->expr.len == 0u)
+        return call;
+    Bindings given;
+    bindings_init(&given);
+    const TfAround around = {a, &given, read, context};
+    /* A call that was a value itself runs because it was asked for, by eval: it is written so. */
+    Atom *written = plan && plan->role == PETTA_PLAN_VALUE ? call
+                                                          : tf_written(a, call, plan, &given);
+    Atom *kept = written && atom_has_vars(written) ? tf_keep_call(&around, written) : written;
+    if (kept == written)
+        kept = written ? call : NULL;
+    else if (kept)
+        kept = bindings_apply_if_vars(&given, a, kept);
+    bindings_free(&given);
+    return kept;
+}
+
+static Atom *tf_unread(void *context, Atom *variable) {
+    (void)context;
+    return variable;
+}
+
+Atom *cetta_code_keep_values(Arena *a, Atom *code, const PettaPlanNode *plan) {
+    Bindings given;
+    bindings_init(&given);
+    const TfAround around = {a, &given, tf_unread, NULL};
+    Atom *written = tf_written(a, code, plan, &given);
+    Atom *kept = written ? tf_keep_code(&around, written) : NULL;
+    /* Where no let was needed the values stand in quoted parts only. */
+    kept = kept && kept == written ? code
+        : kept ? bindings_apply_if_vars(&given, a, kept) : NULL;
+    bindings_free(&given);
+    return kept;
 }
 
 /* A match that was refused after its questions had done something. */

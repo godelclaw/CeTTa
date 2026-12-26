@@ -14,6 +14,7 @@
 #include "symbol.h"
 #include "term_canon.h"
 #include "term_equality.h"
+#include "transform_core.h"
 #include "u64_index.h"
 
 #include <stdlib.h>
@@ -2963,6 +2964,30 @@ static void petta_plan_mark_scopes(const Atom *root, const Atom *lhs,
                                depth + 1u);
 }
 
+/* Whether HEAD, which stands where the function of an application stands, is a function
+ * that is written out there.  It is one, too, with the values it takes from around it, while
+ * it still lacks arguments, and as the result of a form that hands its last value on. */
+static bool petta_head_is_written_function(const Atom *head) {
+    CettaExprLen supplied = 0u;
+    for (;;) {
+        CettaExprIndex result = petta_semantics_head_result_child(head);
+        if (result) {
+            head = head->expr.elems[result];
+            continue;
+        }
+        if (petta_semantics_is_canonical_closure(head)) {
+            CettaExprLen lacking = 0u;
+            return !supplied || (petta_semantics_closure_remaining(head, &lacking) &&
+                                 supplied < lacking);
+        }
+        if (!head || head->kind != ATOM_EXPR || head->expr.len < 2u ||
+            head->expr.elems[0]->kind != ATOM_EXPR)
+            return false;
+        supplied += head->expr.len - 1u;
+        head = head->expr.elems[0];
+    }
+}
+
 static PettaPlanNode *petta_plan_build_in(
     PettaProgram *program, Arena *plans,
     const PettaCallabilityDomain *callability, Atom *root,
@@ -3112,13 +3137,12 @@ static PettaPlanNode *petta_plan_build_in(
                         : PETTA_PLAN_EXEC_GENERIC;
         } else {
             node->role = PETTA_PLAN_DYNAMIC_CALL;
-            /* Translation already knows a literal closed lambda's callable
-             * identity, so its written invocation is a direct call. A head
-             * obtained through a variable/partial or another computation
-             * retains the implicit run-time-dispatch handler. */
+            /* Translation knows a function that is written out here, so its
+             * invocation is a direct call. A head obtained through a variable
+             * or another computation retains the implicit run-time-dispatch
+             * handler. */
             node->dispatch_handler =
-                !petta_semantics_lambda_body(head_atom, NULL) &&
-                !petta_semantics_nullary_lambda_body(head_atom, NULL) &&
+                !petta_head_is_written_function(head_atom) &&
                 !cetta_foreign_provider_callable(head_atom);
         }
 
@@ -3416,6 +3440,12 @@ static bool petta_plan_collapse_values(
             node->child_count != source->expr.len) {
             continue;
         }
+        /* A transform tells what is written in its code from what a variable has
+         * brought there by the plan of each place (cetta_transform_keep_values). */
+        if (source->expr.len && source->expr.elems[0]->kind == ATOM_SYMBOL &&
+            cetta_transform_call_head(atom_symbol_current_id(source->expr.elems[0]),
+                                      source->expr.len - 1u))
+            continue;
         bool value = !node->contains_call &&
             !node->contains_cardinality_call &&
             !node->contains_deferred_occurrence_transport;
