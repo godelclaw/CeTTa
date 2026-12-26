@@ -6568,9 +6568,10 @@ static bool petta_space_remove_pattern_bounded(
     }
 
     if (!maximum) return true;
+    const bool oldest = take || maximum != UINT64_MAX;
     if (maximum != UINT64_MAX) space_dense_settle(space, SYMBOL_ID_NONE);
-    /* The first copies by their places are the oldest. */
-    if (take || space->overlay_base) space_oldest_first(space, pattern);
+    /* The first by their places are the oldest. */
+    if (oldest || space->overlay_base) space_oldest_first(space, pattern);
     CettaCount logical_len = space_length64(space);
     if (logical_len == 0u)
         return true;
@@ -6723,9 +6724,10 @@ static bool petta_space_remove_pattern_bounded(
         candidate_len = indexed
             ? space_match_candidates64(space, pattern, &candidates)
             : logical_len;
-    /* A take's copies are the first by position, and the receipt below is
-     * ascending, which a priority space's candidates (a bag) need not be. */
-    if ((take || space_is_priority(space)) && indexed && candidate_len > 1u)
+    /* A take's copies, and what a bounded removal removes, are the first by
+     * position, and the receipt below is ascending, which a priority space's
+     * candidates (a bag) need not be. */
+    if ((oldest || space_is_priority(space)) && indexed && candidate_len > 1u)
         qsort(candidates, (size_t)candidate_len, sizeof(*candidates),
               petta_take_position_compare);
     CettaCount copies = 0u;
@@ -85552,6 +85554,8 @@ static bool petta_token_space_admit_clause(
     /* The clause goes before the rows the space has now: no other addition
      * comes between reading them and putting them back. */
     CETTA_SCOPED_SPACE_WRITE(placing, target);
+    space_dense_settle(target, SYMBOL_ID_NONE);
+    space_oldest_first(target, NULL);
     Space *replacement = cetta_malloc(sizeof(*replacement));
     space_init_inner(replacement, target->native.universe);
     replacement->kind = target->kind;
@@ -85568,7 +85572,7 @@ static bool petta_token_space_admit_clause(
         CettaCount before = space_length64(replacement);
         AtomId atom_id = space_get_atom_id_at64(target, index);
         if (atom_id != CETTA_ATOM_ID_NONE) {
-            space_add_atom_id(replacement, atom_id);
+            space_add_atom_id_copy(replacement, atom_id, target, index);
         } else {
             Atom *atom = space_get_at64(target, index);
             ok = atom && space_admit_atom(
@@ -85711,19 +85715,12 @@ static bool petta_token_space_boundary_try(
         else if (!petta_eval_transaction_note_clause(transaction,
                      (PettaEvalTransactionClause){ref_handle, false}))
             return false;
-        if (target && stored) {
-            CETTA_SCOPED_SPACE_WRITE(erasing, target);
-            Atom *compare = space_remove_compare_atom(
-                target, arena, stored);
-            petta_specializer_note_mutation(target, compare);
-            if (!(target->universe &&
-                  space_remove_atom_id(
-                      target,
-                      term_universe_lookup_atom_id(
-                          target->universe, compare)))) {
-                space_remove(target, compare);
-            }
-        }
+        /* One copy goes, the one that has been there longest, as a firing takes it. */
+        if (target && stored &&
+            !petta_space_remove_pattern_impl(
+                target, space_remove_compare_atom(target, arena, stored),
+                library_context->petta_program, NULL, NULL, 1u, NULL))
+            return false;
         Atom *success = petta_semantics_success_value(arena);
         Bindings empty;
         bindings_init(&empty);

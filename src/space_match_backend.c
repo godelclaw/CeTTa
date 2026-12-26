@@ -1790,6 +1790,13 @@ static bool native_count_suffix_candidates(
         space_path_index_candidates(space, pattern, candidates, count);
 }
 
+/* Whether the stored atom ID is a value that is no list, as a function that waits for more:
+ * it meets no pattern of its length whose HEAD is a variable. */
+static inline bool native_counts_no_list(const Space *s, const Atom *head, AtomId id) {
+    return head->kind == ATOM_VAR &&
+           tu_petta_value_representation(s->native.universe, id) != PETTA_VALUE_ORDINARY;
+}
+
 static bool native_count_flat_linear(
     Space *s, Arena *scratch, Atom *pattern,
     uint64_t *count, CettaIndex *examined) {
@@ -1923,6 +1930,9 @@ static bool native_count_flat_linear(
             }
             continue;
         }
+
+        if (native_counts_no_list(s, pattern->expr.elems[0], candidate_id))
+            continue;
 
         if (tu_has_vars(s->native.universe, candidate_id)) {
             CETTA_FRAME_IDENTITY_SCOPE(frame_identity_scope);
@@ -2263,6 +2273,9 @@ static bool native_count_flat_linear_view(
             }
             continue;
         }
+
+        if (native_counts_no_list(s, columns[0], candidate_id))
+            continue;
 
         if (tu_has_vars(s->native.universe, candidate_id)) {
             NativeFlatViewAtomResult atom =

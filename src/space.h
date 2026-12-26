@@ -2434,7 +2434,8 @@ bool space_entry_removed_each(const SpaceEntry *entry, Atom *pattern,
  * began, as the universe's atoms in a malloc'd array: those it holds now,
  * less the copies of atoms added since, with the atoms removed since.
  * False, counted as lost, when the space as it stood cannot be read (a
- * write the journal does not itemize) or out of memory. A caller requiring
+ * write the journal does not itemize), when types stand beside one of them,
+ * or out of memory. A caller requiring
  * a consistent view must propagate the refusal. */
 bool space_entry_candidates(const SpaceEntry *entry, Atom *pattern,
                             Atom ***out, CettaCount *out_len);
