@@ -6017,25 +6017,32 @@ test-exact-index-spelled-rows: $(BIN) tests/exact_index_spelled_rows.metta tests
 # does not see the difference: each of these answers as it would with its
 # names written in the file, in both profiles, on one thread and on four, and
 # with transactions that copy the spaces they write.
-NEW_NAME_STEMS = new_name_in_lambda
+NEW_NAME_STEMS = new_name_in_lambda new_name_of_function
+NEW_NAME_EXTENDED_STEMS = new_name_of_function_kinds
 .PHONY: test-names-made-at-run-time
 SUITE_CORRECTNESS_GATES += test-names-made-at-run-time
-test-names-made-at-run-time: $(BIN) $(foreach stem,$(NEW_NAME_STEMS),tests/petta/$(stem).metta tests/petta/$(stem).expected)
+test-names-made-at-run-time: $(BIN) $(foreach stem,$(NEW_NAME_STEMS) $(NEW_NAME_EXTENDED_STEMS),tests/petta/$(stem).metta tests/petta/$(stem).expected)
 	@set -eu; \
-	for stem in $(NEW_NAME_STEMS); do \
+	try() { \
+		stem=$$1; shift; \
 		expected=$$(cat tests/petta/$$stem.expected); \
-		for profile in "" "--profile extended"; do \
 		for threads in 1 4; do \
 		for way in "" CETTA_TRANSACTION_COPY_REFERENCE=1; do \
-			actual=$$(env $$way $(CETTA_BIN_INVOKE) --lang petta $$profile \
+			actual=$$(env $$way $(CETTA_BIN_INVOKE) --lang petta "$$@" \
 				--num-threads $$threads tests/petta/$$stem.metta 2>&1) || \
 				actual="$$actual (status $$?)"; \
 			if [ "$$actual" != "$$expected" ]; then \
-				echo "FAIL: $$stem ($$profile, $$threads threads, $$way)"; \
+				echo "FAIL: $$stem $$* ($$threads threads, $$way)"; \
 				diff -u tests/petta/$$stem.expected <(printf '%s\n' "$$actual"); \
 				exit 1; \
 			fi; \
-		done; done; done; \
+		done; done; \
+	}; \
+	for stem in $(NEW_NAME_STEMS); do \
+		try $$stem; try $$stem --profile extended; \
+	done; \
+	for stem in $(NEW_NAME_EXTENDED_STEMS); do \
+		try $$stem --profile extended; \
 	done; \
 	echo 'PASS: names made at run time do as names written in the file'
 

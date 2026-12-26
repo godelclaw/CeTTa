@@ -7311,7 +7311,8 @@ static int petta_plan_head_compare(const void *left, const void *right) {
 /* Collect heads whose callability was negative (no equations) when this plan
  * was built.  Under append-only growth (`prefix_epoch` unchanged and no
  * wildcard or `=e` alias changes), a positively admitted head remains
- * admitted, so only a negative head gaining an equation can change the plan. */
+ * admitted, so only a negative head gaining an equation can change the plan.
+ * False when they cannot all be named: then no stamp speaks for the plan. */
 static __attribute__((cold, noinline)) bool petta_plan_collect_negative_read_heads(
         const Atom *syntax, const PettaPlanNode *plan,
         SymbolId **heads_out, size_t *len_out, size_t *cap_out) {
@@ -7343,14 +7344,15 @@ static __attribute__((cold, noinline)) bool petta_plan_collect_negative_read_hea
         if (count && read.syntax->expr.elems[0]->kind == ATOM_SYMBOL &&
             !read.plan->relation_head_admitted) {
             SymbolId sym = atom_symbol_current_id(read.syntax->expr.elems[0]);
-            if (sym != SYMBOL_ID_NONE) {
-                if (!petta_program_reserve((void **)heads_out, cap_out,
-                                           *len_out + 1u, sizeof(**heads_out))) {
-                    free(reads);
-                    return false;
-                }
-                (*heads_out)[(*len_out)++] = sym;
+            /* A head that is only text so far can still get equations, and
+             * has no number to watch it by. */
+            if (sym == SYMBOL_ID_NONE ||
+                !petta_program_reserve((void **)heads_out, cap_out,
+                                       *len_out + 1u, sizeof(**heads_out))) {
+                free(reads);
+                return false;
             }
+            (*heads_out)[(*len_out)++] = sym;
         }
         if (!petta_program_reserve((void **)&reads, &rcap, rlen + count,
                                    sizeof(*reads))) {
