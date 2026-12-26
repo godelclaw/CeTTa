@@ -11753,25 +11753,16 @@ const CettaDenseRelation *space_dense_relation(const Space *s,
     return space_dense_form(s, head, &form) ? form.bits : NULL;
 }
 
-/* What a fact of HEAD costs as an occurrence: a deep fact's spine is records of
- * its own. */
-static uint64_t space_dense_occurrence_bytes(const SpaceDenseHead *head) {
-    uint64_t bytes = SPACE_DENSE_OCCURRENCE_BYTES;
-    for (uint32_t i = 1u; head->skeleton && i < head->skeleton->count; i++)
-        bytes += head->skeleton->nodes[i].len ? SPACE_DENSE_OCCURRENCE_BYTES / 2u : 0u;
-    return bytes;
-}
-
-/* Whether the relation costs less than its facts would as occurrences. */
-/* Only ordinary tuple/bit insertion calls this policy. PROOF attachment
+/* Whether the relation costs less than its facts would as occurrences.  Bits can cost
+ * more, where they are far apart.  A table has so much room for each fact and each value,
+ * and no pattern makes it more.
+ * Only ordinary tuple/bit insertion calls this policy. PROOF attachment
  * and settlement never enter the tuple producer. */
 static bool space_dense_worth(const SpaceDenseHead *head) {
-    bool bits = space_dense_bits(head);
-    uint64_t bytes = bits ? cetta_dense_relation_bytes(&head->bits)
-                          : cetta_tuple_table_bytes(&head->table);
-    uint64_t facts = bits ? cetta_dense_relation_pairs(&head->bits)
-                          : cetta_tuple_table_tuples(&head->table);
-    return bytes <= (facts + 64u) * space_dense_occurrence_bytes(head);
+    return !space_dense_bits(head) ||
+           cetta_dense_relation_bytes(&head->bits) <=
+               (cetta_dense_relation_pairs(&head->bits) + 64u) *
+                   SPACE_DENSE_OCCURRENCE_BYTES;
 }
 
 /* HEAD's facts go to its relation from now on, which holds its id.  Its
