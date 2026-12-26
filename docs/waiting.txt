@@ -10,7 +10,7 @@ is to happen.  A rule that cannot fire yet is left waiting at a space.  It needs
 thread, and is looked at again only when something has come or gone that may matter
 to it.
 
-    (await FIRING)        one firing: now, or as soon as it can happen
+    (await FIRING)        one firing, as soon as it can happen
     (whenever FIRING)     a firing each time it can happen
     (choose FIRING ...)   one firing now, of the first alternative that can happen
     (else FIRING BODY)    the same, or else BODY
@@ -243,13 +243,23 @@ yes, it is tried once more.  If it is spoilt again, the rule waits for news from
 What follows from a firing
 --------------------------
 
-It is evaluated after the step in which the rule fired.  An await that can fire at once
-answers what follows, and () where it has to wait.  Later nobody gets the answers.
+It is evaluated after the step in which the rule fired.  A transform by itself, choose and
+else fire now and hand on all that it answers: nothing, one answer, several, or an error.
+await and whenever answer () at once, always.  They fire in a turn of their own, and nobody
+gets the answers.  So let what follows make an atom or print: then it is the same whether
+the atoms were there already or came later.
 
-A rule is code, and a value bound around it becomes part of its text.  It is evaluated
-with the text: what looks like a call and is meant as data, as anything a stranger has
-sent, goes in as (quote $x).  The same holds for rules one looks at in HE, where every
-answer is evaluated: a rule in it is left once more.  There answer (quote $rule).
+    !(add-atom &phone (ring 8))
+    !(println! (await (transform &phone (take (ring $x)) (println! (rang $x)))))
+                                          ; prints () and then (rang 8)
+
+What a variable holds stays a value in PeTTa.  Where something that looks like a call has
+been bound around a rule, as anything a stranger has sent may, it is data in what follows,
+now and later, as it is in the body of a function; (eval $x) runs it.  In a rule that waits
+one can read which is which: (let $x (quote VALUE) ...) stands around what follows.  In HE
+such a value becomes part of the rule's text and is evaluated with it, so there it goes in
+as (quote $x).  The same holds for rules one looks at in HE, where every answer is
+evaluated: a rule in it is left once more.  There answer (quote $rule).
 
 These names are calls once the library is imported.  A program that does not import it
 keeps them for its own functions and data.
@@ -261,9 +271,8 @@ An error in a turn is an error of the program, as in a top-level expression.  A 
 ends with it; the prompt goes on, and so does a host's call, which answers the error in
 a group of its own.  What the firing took stays taken.
 
-An error in a question lets nothing fire.  In PeTTa it is raised.  In HE it is answered,
-and the rule goes on with its other choices.  An await that errs before it has waited
-leaves nothing.
+An error in a question lets nothing fire, and the rule still waits.  In PeTTa it is raised.
+In HE it is answered, and the rule goes on with its other choices.
 
 A PeTTa program that has to go on whatever it is sent catches errors in both places:
 
