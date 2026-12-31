@@ -27009,6 +27009,14 @@ static void *prepared_pure_native_space(const CettaPreparedPureProgram *program,
         ? program->native_spaces[at] : NULL;
 }
 
+/* A symbol's term word.  A name that the program makes while it runs has no
+ * number, only its spelling: the register code keeps it. */
+static bool prepared_pure_native_symbol_word(const Atom *symbol, uint64_t *word) {
+    const SymbolId id = atom_symbol_current_id(symbol);
+    *word = ppn_word_from_symbol(id);
+    return id != SYMBOL_ID_NONE;
+}
+
 /* A leaf atom's term word: an integer of 63 bits, a floating-point number, a symbol,
  * a truth value or a space. */
 static bool prepared_pure_native_leaf_word(CettaPreparedPureProgram *program, PpnHeap *heap,
@@ -27022,10 +27030,8 @@ static bool prepared_pure_native_leaf_word(CettaPreparedPureProgram *program, Pp
         *word = ppn_word_from_bool(truth);
         return true;
     }
-    if (atom->kind == ATOM_SYMBOL) {
-        *word = ppn_word_from_symbol(atom_symbol_current_id(atom));
-        return true;
-    }
+    if (atom->kind == ATOM_SYMBOL)
+        return prepared_pure_native_symbol_word(atom, word);
     return prepared_pure_is_space_node(atom, NULL) && atom->ground.ptr &&
         prepared_pure_native_space_word(program, atom->ground.ptr, word);
 }
@@ -27126,15 +27132,14 @@ static bool prepared_pure_native_literal(CettaPreparedPureProgram *program,
                             .value = prepared_pure_is_true(program, atom)};
         return true;
     }
-    if (atom && atom->kind == ATOM_SYMBOL) {
-        *out = (PpnOperand){.literal = true, .literal_type = PPN_TYPE_TERM,
-                            .value = (int64_t)ppn_word_from_symbol(atom_symbol_current_id(atom))};
-        return true;
-    }
     uint64_t word = 0u;
-    if (!atom || !prepared_pure_is_space_node(atom, NULL) || !atom->ground.ptr ||
-        !prepared_pure_native_space_word(program, atom->ground.ptr, &word))
+    if (atom && atom->kind == ATOM_SYMBOL) {
+        if (!prepared_pure_native_symbol_word(atom, &word))
+            return false;
+    } else if (!atom || !prepared_pure_is_space_node(atom, NULL) || !atom->ground.ptr ||
+               !prepared_pure_native_space_word(program, atom->ground.ptr, &word)) {
         return false;
+    }
     *out = (PpnOperand){.literal = true, .literal_type = PPN_TYPE_TERM, .value = (int64_t)word};
     return true;
 }

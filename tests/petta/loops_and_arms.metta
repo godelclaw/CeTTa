@@ -94,3 +94,10 @@
 !(steps 200 0)
 !(let $_ (remove-atom &self (= (step $x) (+ $x 1))) (let $_ (add-atom &self (= (step $x) (+ $x 2))) changed))
 !(steps 200 0)
+
+; A name that the program makes while it runs is passed on with its spelling.
+
+!(import! &self (library str))
+(= (names $n $l) (if (== $n 0) $l (names (- $n 1) (Cons (str:string->symbol (format-args "name-{}" ($n))) $l))))
+!(turned (names 3 Nil) Nil)
+!(== (turned (names 1 Nil) Nil) (turned (Cons (str:string->symbol "name-2") Nil) Nil))
