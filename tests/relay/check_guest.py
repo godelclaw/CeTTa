@@ -141,6 +141,71 @@ def workshop(binary):
       "(Outside judgment) (Outside open) (Pending budget) (Pending search) NotDerived)]"])
 
 
+def judgment_paths(binary):
+    # The computation cites a judgment by number. Its parent belongs to the proof.
+    mixed = """Module Mixed { Theory Rules() {
+      Types { T; }
+      Terms { T ::= "Begin" | "End"; }
+      Judgments { ready(T); }
+      Inferences { Here: ready((Begin)); }
+      Rewrites { Start: if ready(t) then t ~> End; }
+    } }"""
+    check(binary, PRELUDE + """
+!(bind! &mixed SOURCE)
+!(bind! &moved MOVED)
+!(let* (((Book $select) (guest:book &mixed))
+        ((Guest $id $_ $ask) ($select (Open "Rules")))
+        ((Guest $book $_1 $paths) ($select (Paths "Rules")))
+        ((Guest $direct $_2 $only) (guest:paths &mixed "Rules"))
+        ((Guest $scoped $_3 $guard) ($select (Scoped "Rules" ())))
+        ((Guest $_4 $_5 $changed) (guest:paths &moved "Rules"))
+        ($request (quote (Proof Find "T" Begin ~> End 60000)))
+        ((Proved $key $w) ($ask $request))
+        ($replay (quote (Proof (Replay $w) "T" Begin ~> End 60000)))
+        ($ready (quote (Query Check (ready Begin) 60000)))
+        ($root (index-atom $w (- (size-atom $w) 1))))
+   (Paths (== ($key $book $direct) ($id $id $id)) (car-atom $w)
+     (== ($ask $replay) (Checked $id))
+     (== ($paths $request) (Proved $id $w))
+     (== ($only $replay) (Checked $id))
+     (== ($guard $replay) (Checked $scoped))
+     (== ($ask $ready) (Checked $id)) ($only Ports) ($paths $ready)
+     ($only (quote (Proof (Replay $w) "T" End ~> Begin 60000)))
+     ($only (quote (Proof (Replay (derivation $root)) "T" Begin ~> End 60000)))
+     ($changed $replay)
+     ($only (quote (Proof (Replay $w) "T" Begin ~> End 1)))))
+""".replace("SOURCE", json.dumps(mixed)).replace("MOVED", json.dumps(mixed.replace("((Begin))", "((End))"))),
+          "(Paths True derivation True True True True True () (Outside judgment) "
+          "(Rejected witness) (Rejected witness) (Rejected witness) (Pending replay))")
+
+    # The endpoints are closed. Only the intermediate state violates Seal.
+    letters = """Module Letters { Theory Notes() {
+      Types { Term; }
+      Terms {
+        Ink . |- "ink" : Term;
+        Paper . |- "paper" : Term;
+        Abs . ^x.p:[Term -> Term] |- "abstract" p : Term;
+        Seal . p:Term |- "seal" p : Term;
+      }
+      Judgments { ready(Term); }
+      Inferences { Ready . |- ready("Ink"); }
+      Rewrites {
+        Start . | ready("Ink") |- "Ink" ~> "Abs"(^x."Seal"(x));
+        Finish . |- "Abs"(^x."Seal"(x)) ~> "Paper";
+      }
+    } }"""
+    check(binary, PRELUDE + """
+!(let* (((Book $select) (guest:book SOURCE))
+        ((Guest $id $_ $plain) ($select (Paths "Notes")))
+        ((Guest $scoped $_1 $guard) ($select (quote (Scoped "Notes" (("Seal" 0))))))
+        ($question (quote (Proof Find "Term" Ink ~>* Paper 60000)))
+        ((Proved $key $w) ($plain $question))
+        ($replay (quote (Proof (Replay $w) "Term" Ink ~>* Paper 60000))))
+   (Scope (== ($plain $replay) (Checked $id)) ($guard $replay) ($guard $question)))
+""".replace("SOURCE", json.dumps(letters)),
+          '(Scope True (Rejected (Scope Path 1 "Term")) (Pending alternatives))')
+
+
 def rewrites(binary):
     check(binary, BETA, "(Beta True (Rejected witness))")
     check(binary, BETA.split("!(let*", 1)[0] + """
@@ -574,6 +639,7 @@ def main():
     retries(binary)
     study(binary)
     simultaneous(binary)
+    judgment_paths(binary)
     rewrites(binary)
     ordinary(binary)
     workshop(binary)

@@ -211,7 +211,7 @@
 ; Languages, and CeTTa's libraries for other systems
 (module language relay_language (prefix lang))
 (module reader relay_language_reader)
-(module guest gslt_source relay_guest (exports book compile firings open scoped program equation invoke project readings replies frontier visit))
+(module guest gslt_source relay_guest (exports book compile firings open paths scoped program equation invoke project readings replies frontier visit))
 (module experiment relay_experiment (exports book))
 (module build relay_rebuild)
 (module metamath relay_metamath (prefix mm))

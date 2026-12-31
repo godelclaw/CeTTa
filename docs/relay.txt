@@ -6707,9 +6707,11 @@ parser is closed before the selector is returned.
 
 For rewrite proofs alone, use (guest:paths TEXT ENTRY) or select
 (Paths ENTRY) from a book. Its Guest has no public judgment ports.
-It checks the same declaration marks, endpoints and paths as Open.
-Judgment premises still run in the compiled program. A positional
-page can omit both programs for separate judgment proof requests.
+It checks the same program, endpoints and paths as Open. Judgment
+premises remain available to rewrites. When a path relies on them,
+the proof is a derivation including the supporting judgments. Hand
+the whole result to Replay. An isolated rewrite with a reference to
+a missing judgment cannot establish the step.
 
 ExperimentPlans has two entries. StrictLab and LenientLab differ only
 on the reply to a measurement at one. Both type both branches of a
@@ -6855,10 +6857,17 @@ that proof returns (Rejected (Scope Path 1 "Term")). The origin is 0;
 indices within a segment are local. Paths must keep the same sort.
 The checks do not extend to auxiliary premise derivations.
 
-Find tries another route after such a failure. The failed scope test
-rules out the offending sort and term, not every route through that
-position. No rule is removed. The next witness must still replay in
-the original theory. These exclusions last only for this search.
+For a contextual path, Find tries another route after such a failure.
+The failed scope test rules out the offending sort and term. Other
+routes through that position stay available. The next witness must
+still replay in the original theory. These exclusions last only for
+this search.
+
+For a derivation with judgment premises, Replay also checks the states
+in the root computation. If one fails the scope check, Replay rejects
+that proof. Find returns (Pending alternatives) because the judgment
+search cannot yet exclude a vertex. The scoped receiver never accepts
+the blocked path.
 
     !(ask (quote (Proof Explore "Term" Ink ~>* Paper 60000)))
 

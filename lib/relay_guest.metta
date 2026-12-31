@@ -1176,6 +1176,7 @@
          (guest:service (guest:build $env $scope $module $entry)
             (quote (Study $sort $from $rel $to))))
         ((Open $entry) (guest:service (guest:build $env $scope $module $entry) Open))
+        ((Paths $entry) (guest:service (guest:build $env $scope $module $entry) Paths))
         ((Scoped $entry $resets)
          (guest:service (guest:build $env $scope $module $entry) (Scoped $resets)))
         ($bad (Outside request))))))
@@ -1339,6 +1340,10 @@
    (case (guest:book $input)
      (((Book $select) ($select (quote (Open $entry))))
       ($bad $bad))))
+(= (guest:paths $input $entry)
+   (case (guest:book $input)
+     (((Book $select) ($select (quote (Paths $entry))))
+      ($bad $bad))))
 (= (guest:scoped $input $entry $resets)
    (case (guest:book $input)
      (((Book $select) ($select (quote (Scoped $entry $resets))))
@@ -1357,7 +1362,10 @@
           ($decls (filter-atom $forms $r
                     (or (== (car-atom $r) result-sort) (== (car-atom $r) congruence))))
           ($vocab (quote (Vocabulary $decls)))
-          ($modes (filter-atom $forms $r (== (car-atom $r) mode)))
+          ; Paths keeps the full program for judgment premises. Its
+          ; clients can request paths without a public judgment port.
+          ($modes (if (== $boundary Paths) ()
+                    (filter-atom $forms $r (== (car-atom $r) mode))))
           ($ports (map-atom $modes $row
              (Ports (index-atom $row 1) (- (size-atom (index-atom $row 2)) 1)
                                         (- (size-atom (index-atom $row 3)) 1)
@@ -1368,7 +1376,7 @@
           (let $id (GuestRules (sha256 $program))
             (if (== $boundary Prepare)
               (Prepared (fn job (guest:select $id $program $ports $vocab job)))
-              (guest:select $id $program $ports $vocab $boundary))))
+              (guest:select $id $program $ports $vocab (if (== $boundary Paths) Open $boundary)))))
          ($bad $bad))))))
 
 ; A prepared entry shares the immutable compiled theory and declaration
@@ -1524,7 +1532,17 @@
            (if (== $before Ok) (guest:state $verify $sort $next $i $budget) $before))
          (Outside path))))))
 
-(= (guest:checked-path $id $verify (prove $s $x $rel $y $w) $budget)
+; Read-proof checked the entire derivation, including each judgment
+; parent. Only its final computation describes the public path whose
+; intermediate states must satisfy the receiver's scope policy.
+(= (guest:checked-path $id $verify $reading $budget)
+   (if (== (car-atom $reading) derivation)
+     (case (index-atom $reading (- (size-atom $reading) 1))
+       (((computed $_sequent $_site $path $_parents) (guest:check-states $id $verify $path $budget))
+        ($bad (Outside reading))))
+     (guest:check-states $id $verify $reading $budget)))
+
+(= (guest:check-states $id $verify (prove $s $x $rel $y $w) $budget)
    (case (guest:state $verify $s $x 0 $budget)
      ((Ok
        (case (guest:states $verify $s $w $budget)
@@ -1536,7 +1554,7 @@
 
 (= (guest:recheck $id $program $verify $goal $w $budget)
    (if (not (and (== (get-metatype $w) Expression) (not (== $w ())))) (Outside witness)
-     (if (not (== (car-atom $w) witness)) (Outside witness)
+     (if (not (or (== (car-atom $w) witness) (== (car-atom $w) derivation))) (Outside witness)
        (let* (($full (union-atom $goal (cons-atom $w ())))
                ($cmd (if (== $verify Plain) check-proof read-proof)))
          (case (theory:run-command $program (quote ($cmd $full)) $budget)
@@ -1599,6 +1617,15 @@
              ($bad (Outside response)))))
         ($other (Outside response))))))
 
+; Transform supports avoiding a vertex on contextual paths. A mixed
+; derivation has no such search operation. Its rejection leaves the
+; existence of a different proof open, including after a policy change.
+(= (guest:exclude $id $program $verify $goal $w $budget $left $history $block $mode)
+   (if (== (car-atom $w) derivation)
+     (Search (Pending alternatives) $history (- $budget $left))
+     (guest:seek $id $program $verify $goal $budget $left
+       (union-atom $history (cons-atom $block ())) $mode)))
+
 (= (guest:seek $id $program $verify $goal $budget $left $history $mode)
    (if (== $left 0) (Search (Pending search) $history $budget)
      (let* (($cuts (map-atom $history (Blocked $i $s $x) (quote (at $s $x))))
@@ -1613,8 +1640,8 @@
                  (let $key (quote (at $sort $t))
                    (if (or (<= $n 0) (not (== (filter-atom $cuts $k (== $k $key)) ())))
                      (Search (Pending representation) $history $spent)
-                     (guest:seek $id $program $verify $goal $budget $rest
-                        (union-atom $history (quote ((Blocked $i $sort $t)))) $next))))
+                     (guest:exclude $id $program $verify $goal $w $budget $rest
+                        $history (quote (Blocked $i $sort $t)) $next))))
                 ($bad (Search $bad $history $spent))))))
           ((End $n) (Search (NotDerived $id) $history (+ (- $budget $left) $n)))
           ((Cut $n) (Search (Pending search) $history (+ (- $budget $left) $n)))
@@ -1661,8 +1688,8 @@
         (case (guest:recheck $id $program $verify $goal $w $budget)
           (((Checked $same) (quote (Search (Proved $id $w) $kept 0)))
            ((Blocked $i $sort $t)
-            (guest:seek $id $program $verify $goal $budget $budget
-               (union-atom $kept (quote ((Blocked $i $sort $t)))) $mode))
+            (guest:exclude $id $program $verify $goal $w $budget $budget
+               $kept (quote (Blocked $i $sort $t)) $mode))
            ($bad (Search $bad $kept 0)))))
       (None (guest:seek $id $program $verify $goal $budget $budget $kept $mode)))))
 
