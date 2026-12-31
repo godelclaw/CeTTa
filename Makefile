@@ -36279,6 +36279,12 @@ test-petta-tier-equation-cut: $(BIN)
 		printf '%s\n' "$$declined"; \
 		exit 1; \
 	fi; \
+	for reference in "" 1; do \
+		CETTA_OPEN_EQUATIONS_REFERENCE=$$reference $(CETTA_BIN_INVOKE) \
+			--lang petta --profile extended tests/petta/cut_after_change.metta 2>&1 | \
+			diff tests/petta/cut_after_change.expected - || \
+			{ echo "FAIL: a cut after the program changed"; exit 1; }; \
+	done; \
 	echo "PASS: an equation's cut commits its call as in SWI-PeTTa, on the tier and in the machine"
 
 .PHONY: test-petta-projection-grown-frames

@@ -1510,6 +1510,8 @@ typedef struct {
     /* The PeTTa program the equations come from, whose planner plans the
      * clauses the region adds (oem_fold_relation). */
     PettaProgram *petta;
+    /* It is the first of its relation: no equation has run before it. */
+    bool first;
     /* The equation is a named relation's, whose `(cut)` commits its call
      * to it.  A local relation's is a control's body, where PeTTa's cut
      * acts on the enclosing equation or stays inside the control. */
@@ -3334,6 +3336,10 @@ static bool oem_build_host_goal(OemCompile *compile, Atom *expr,
                                 uint32_t *out) {
     if (!plan || !oem_host_goal_admitted(compile, expr))
         return oem_reject(compile, reason);
+    /* A cut commits the equation that runs it.  A goal of the host's would
+     * cut the choices beneath it, where this run waits for its answer. */
+    if (plan->may_cut)
+        return oem_reject(compile, "cut inside a host goal");
     CettaOpenEquationProgram *program = compile->program;
     plan = oem_reached_plan(compile, expr, plan);
     if (!plan)
@@ -4309,6 +4315,9 @@ static bool oem_guard_native_node(OemCompile *compile, Atom *expr,
                                    const PettaPlanNode *plan, uint32_t depth,
                                    uint32_t *out) {
     CettaOpenEquationProgram *program = compile->program;
+    /* No equation of the program changes what `(cut)` is. */
+    if (compile->nodes[*out].kind == OEM_N_CUT)
+        return true;
     if (!oem_reserve((void **)&program->host_plans, &program->host_plan_cap,
                      program->host_plan_len + 1u,
                      sizeof(*program->host_plans)))
@@ -4561,6 +4570,8 @@ static bool oem_live_pattern(const Atom *pattern, const PettaPlanNode *plan,
 static bool oem_guard_pattern(OemCompile *compile, uint32_t source,
                               const PettaPlanNode *plan, OemNode *node) {
     CettaOpenEquationProgram *program = compile->program;
+    if (plan->may_cut)
+        return oem_reject(compile, "cut in an arm beside a pattern's data");
     if (!oem_reserve((void **)&program->host_plans, &program->host_plan_cap,
                      program->host_plan_len + 1u,
                      sizeof(*program->host_plans)))
@@ -4772,6 +4783,7 @@ static bool oem_build_builtin_entry(OemCompile *compile, Atom *expr,
                                     const PettaPlanNode *plan, uint32_t depth,
                                     bool tail, uint32_t *out) {
     Atom *body = NULL, *before = NULL;
+    const bool first = compile->first && compile->node_len == 0u;
     if (compile->host && compile->host->weight_unread && plan &&
         plan->role == PETTA_PLAN_STATIC_CALL && plan->child_count == 3u &&
         compile->host->weight_unread(expr, &body, &before))
@@ -4865,6 +4877,13 @@ static bool oem_build_builtin_entry(OemCompile *compile, Atom *expr,
     compile->in_live_data = enclosing_live;
     live = live || (built && !enclosing_live &&
                     oem_host_takes_data_values(compile, *out, expr, plan));
+    /* A changed program's source runs on the host, where a cut inside it
+     * would not commit this equation.  A construct stands while its name has
+     * no equation (oem_entry_still_decided), and its parts have guards of
+     * their own; data may have become a call, unless nothing has run yet. */
+    if (built && live && !first && plan->may_cut &&
+        plan->role != PETTA_PLAN_STATIC_CALL)
+        return oem_reject(compile, "cut inside data");
     return built &&
         (!(guarded || live) ||
          compile->nodes[*out].kind == OEM_N_BUILTIN_ENTRY ||
@@ -5826,6 +5845,11 @@ static bool oem_build_tail_native(OemCompile *compile, Atom *expr,
                               "HE checks the condition's written arguments");
         bool guarded = comparison &&
             oem_builtin_source(compile, test, test_plan);
+        /* The test's guard would hold the whole control, and with it a cut. */
+        if (guarded && plan->may_cut) {
+            comparison = false;
+            guarded = false;
+        }
         if (guarded && compile->host->builtin_equations(
                 compile->host->context, compile->program->space,
                 atom_symbol_current_id(test->expr.elems[0]), 2u)) {
@@ -7916,6 +7940,8 @@ static bool oem_compile_equation_version(CettaOpenEquationProgram *program,
     }
     OemCompile compile = {.program = program, .host = host, .petta = petta,
                           .named = named,
+                          .first = named && program->equation_len ==
+                              program->relations[owner - 1u].first_equation,
                           .lhs = lhs, .rhs = rhs,
                           .owner = owner, .result_known = result_known};
     OemEquation equation = {
@@ -9828,6 +9854,7 @@ static bool oem_compile_relation(CettaOpenEquationProgram *program,
     /* Equations of this arity, in declaration order. */
     uint32_t first = program->equation_len;
     uint32_t first_step = program->step_len;
+    program->relations[relation_index].first_equation = first;
     bool ok = true;
     for (size_t index = 0u; ok && index < candidate_count; index++) {
         if (candidates[index].activation_layout.binding != CETTA_RULE_BIND_UNIFY) {
@@ -19924,6 +19951,16 @@ static __attribute__((cold, noinline)) bool oem_entry_still_decided(
     const CettaOpenEquationProgram *program, const OemStep *step) {
     const PettaPlanNode *plan = step->relation < program->host_plan_len
         ? program->host_plans[step->relation] : NULL;
+    if (plan && plan->may_cut) {
+        const OemTemplate *source = &program->templates[step->value];
+        const Atom *head = source->kind == OEM_T_LITERAL
+            ? source->literal->expr.elems[0]
+            : program->templates[
+                  program->template_children[source->first]].literal;
+        return !space_rules_may_match_known_head(
+            program->space, atom_symbol_current_id(head),
+            CETTA_RULE_SYNTAX_ORDINARY | CETTA_RULE_SYNTAX_DIRECTIONAL);
+    }
     return plan && oem_template_data_heads_hold(program, step->value, plan, 0u);
 }
 
@@ -19932,6 +19969,11 @@ static __attribute__((cold, noinline)) OemRun oem_changed_entry_host(
     const CettaOpenEquationProgram *program, Atom **locals,
     uint32_t local_count, const OemCont *cont, uint32_t depth,
     const OemStep *step) {
+    const PettaPlanNode *plan = program->host_plans[step->relation];
+    if (plan && plan->may_cut) {
+        cursor->handoff = CETTA_OPEN_EQUATION_HANDOFF_UNSUPPORTED;
+        return OEM_RUN_HANDOFF;
+    }
     if (!oem_fill_source_slots(cursor, program, locals, step->value))
         return OEM_RUN_HANDOFF;
     Atom *goal = oem_instantiate(cursor, program, locals, step->value);
@@ -19971,48 +20013,38 @@ static inline __attribute__((always_inline)) OemRun oem_run_body_mode(
          * source occurrence runs on the host before any argument goal. */
         case OEM_S_BUILTIN_PRIM:
         case OEM_S_BUILTIN_TEST:
-            if (!oem_version_current(cursor, program) &&
-                !oem_entry_still_decided(program, step))
-                return oem_changed_entry_host(cursor, program, locals,
-                    local_count, cont, depth, step);
+            if (!oem_version_current(cursor, program))
+                goto changed_entry;
             pc += step->ready;
             step = &program->steps[pc];
             goto scalar_step;
         case OEM_S_BUILTIN_FAIL:
-            return oem_version_current(cursor, program) ||
-                    oem_entry_still_decided(program, step)
-                ? OEM_RUN_FAILED
-                : oem_changed_entry_host(cursor, program, locals,
-                    local_count, cont, depth, step);
+            if (!oem_version_current(cursor, program))
+                goto changed_entry;
+            return OEM_RUN_FAILED;
         case OEM_S_BUILTIN_HOST:
-            if (!oem_version_current(cursor, program) &&
-                !oem_entry_still_decided(program, step))
-                return oem_changed_entry_host(cursor, program, locals,
-                    local_count, cont, depth, step);
+            if (!oem_version_current(cursor, program))
+                goto changed_entry;
             pc += step->ready;
             step = &program->steps[pc];
             goto host_step;
         case OEM_S_BUILTIN_BIND:
-            if (!oem_version_current(cursor, program) &&
-                !oem_entry_still_decided(program, step))
-                return oem_changed_entry_host(cursor, program, locals,
-                    local_count, cont, depth, step);
+            if (!oem_version_current(cursor, program))
+                goto changed_entry;
             pc += step->ready;
             step = &program->steps[pc];
             goto bind_step;
         case OEM_S_BUILTIN_CALL:
-            /* A call kept under a changed program enters its callee's
-             * current version (call_step). */
             call_current = oem_version_current(cursor, program);
-            if (!call_current && !oem_entry_still_decided(program, step))
-                return oem_changed_entry_host(cursor, program, locals,
-                    local_count, cont, depth, step);
+            if (!call_current)
+                goto changed_entry;
             pc += step->ready;
             step = &program->steps[pc];
             goto call_step;
         case OEM_S_BUILTIN_ENTRY: {
-            bool current = oem_version_current(cursor, program);
-            if (current && step->first_arg &&
+            if (!oem_version_current(cursor, program))
+                goto changed_entry;
+            if (step->first_arg &&
                     cursor->runtime.source_output_constraints &&
                     (!step->store ||
                      locals[program->templates[step->pattern].slot])) {
@@ -20029,14 +20061,17 @@ static inline __attribute__((always_inline)) OemRun oem_run_body_mode(
                             ? OEM_RUN_FAILED : OEM_RUN_HANDOFF;
                 }
             }
-            if (current || oem_entry_still_decided(program, step)) {
-                pc += step->ready;
-                continue;
-            } else {
+            pc += step->ready;
+            continue;
+        }
+        changed_entry:
+            /* The occurrences inside it have entries of their own, which a
+             * current program's entry passes (`ready`). */
+            if (!oem_entry_still_decided(program, step))
                 return oem_changed_entry_host(cursor, program, locals,
                     local_count, cont, depth, step);
-            }
-        }
+            pc++;
+            continue;
         case OEM_S_ENTRY:
             /* A declaration can change the argument demands. Validate
              * before any producer runs, not when the old CALL is reached.
