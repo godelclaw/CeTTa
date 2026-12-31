@@ -305,6 +305,8 @@ typedef enum {
     CETTA_PREPARED_PURE_EXPRESSION_ASK,
     /* A symbol that names the space the program runs in, and stands for it. */
     CETTA_PREPARED_PURE_EXPRESSION_SELF,
+    /* The projected operand, for each answer of `before`, which is not read. */
+    CETTA_PREPARED_PURE_EXPRESSION_AFTER,
 } CettaPreparedPureExpressionViewState;
 /* What a match is asked for. */
 typedef enum {
@@ -329,6 +331,8 @@ typedef enum {
 } CettaPreparedPureProjectionMode;
 typedef struct {
     Atom *projected;
+    /* AFTER: the operand that is computed first, or NULL for a value. */
+    Atom *before;
     CettaPreparedPureProjectionMode projection_mode;
     CettaPreparedPureValueObservation observation;
     /* ASK: the match, and the children that lead to it from the expression;

@@ -46,6 +46,7 @@ int main(void) {
      * with numbers of their own add the interval of numbers they are in.  A
      * count of the changes of its theory adds itself and what it was in the
      * base of an overlay, and a load that can be undone adds its record.
+     * Rules with weights add the pointer to their own chains.
      * Every other allocation remains lazy and is counted below. */
     assert(sizeof(Space) <= 1192u + sizeof(SpaceOwner) +
            sizeof(((Space *)0)->read_stamp) +
@@ -60,7 +61,8 @@ int main(void) {
            sizeof(((Space *)0)->births) +
            sizeof(((Space *)0)->theory_revision) +
            sizeof(((Space *)0)->overlay_base_theory) +
-           sizeof(((Space *)0)->loads));
+           sizeof(((Space *)0)->loads) +
+           sizeof(((EqIndex *)0)->graded));
     assert(sizeof(EqIndex) < sizeof(EqBucket) * 8u);
     assert(sizeof(ExactAtomIndex) <= 16u * sizeof(void *));
 

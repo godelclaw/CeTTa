@@ -1719,7 +1719,11 @@ static bool question_defines(const Question *q) {
         (node->kind == ASK_EXPR &&
          (node->arity == 0u || node->known == 0u || q->nodes[1].kind != ASK_SYMBOL ||
           space_theory_classify_head_arity((SymbolId)q->nodes[1].value, node->arity) !=
-              SPACE_THEORY_ATOM_DATA));
+              SPACE_THEORY_ATOM_DATA ||
+          /* a rule with a weight */
+          ((node->arity == 4u || node->arity == 5u) &&
+           ((SymbolId)q->nodes[1].value == g_builtin_syms.equals ||
+            (SymbolId)q->nodes[1].value == space_weighted_rule_form()))));
 }
 
 bool space_look_question_defines(const void *question) {

@@ -395,6 +395,11 @@ struct TermUniverse {
     uint64_t record_hole_bytes;
     TermUniverseError last_error;
     TermUniverseStoreFormat store_format;
+    /* The language of these spaces has rules with a weight ... */
+    bool weighted_rules;
+    /* ... and reads such a rule as the ordinary rule it stands for, unless it
+     * asks for weights (space_plain_rule_id). */
+    bool weights_read_apart;
 #if CETTA_BUILD_WITH_TERM_UNIVERSE_DIAGNOSTICS
     CettaTermUniverseDiagnostics diagnostics;
     uint64_t diag_atom_id_capacity_override;

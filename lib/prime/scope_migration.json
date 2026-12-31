@@ -99,8 +99,8 @@
     {
       "source": "gslt_execution_contracts.metta",
       "output": "gslt_execution_contracts.metta",
-      "source_sha256": "4f8215c963dfa407c0f5993b145746f4b46a0599a734e3605c3851b8d2baa0ba",
-      "output_sha256": "42b809e577597304728e77d6a0236f6712d522845afbfdb8237be29dcc084af5",
+      "source_sha256": "f4c946dbb821594d27f05f59620f831410d959f086dac128e2a1f9d114e05932",
+      "output_sha256": "d920c89ef2d61e27edebe46a6b55837c326da171b01ebc081e26a0ca762ffb7c",
       "edits": 4,
       "code_diagnostics": 0
     },
@@ -209,7 +209,7 @@
     {
       "source": "lang.metta",
       "output": "lang.metta",
-      "source_sha256": "bed57412bb8df954106fb49446f63b637e332a41f28a5bdfea326a7be523f38d",
+      "source_sha256": "59c688d06e1d340a4edb9b77426cacd1a556d821a6f4f81d4f64d11444be66d6",
       "output_sha256": "c95cc94f088a4cbafd1eb2fd922e44300461eedebd9ca52b81cdf74316613bc6",
       "authored": true
     },
@@ -364,8 +364,8 @@
     {
       "source": "list.metta",
       "output": "list.metta",
-      "source_sha256": "a7a23201f13b16273f368e3d246951adf20364148abc3397ee8b012d54509a7b",
-      "output_sha256": "8cbfb71d44871def9d1af8b406d0fc45666b4b64f8fc285c5cde2183921814af",
+      "source_sha256": "7df9e83408ca9f0c67a773a459277238bd53545bb0e110e12788b430027e60bf",
+      "output_sha256": "fb17ba7a90cf4d86cd809be46f5248f080c580f849bf5665e2bf8166e5c8f8e9",
       "authored": true
     },
     {
@@ -666,6 +666,15 @@
       "output_sha256": "bb74c54b943cd7fed748eb7643666d175f408a982627deff1d09a2e7b3b7ebc8",
       "edits": 11,
       "code_diagnostics": 0
+    },
+    {
+      "source": "weights.metta",
+      "output": "weights.metta",
+      "source_sha256": "216b9090ae88c5b56b66a96950543a9275dd7947c68e64a65493c113d10a39d2",
+      "output_sha256": "2ac01879a0d2880ba5b28f14b12aee6707764d7cb105fe246f6863eee5258bf6",
+      "edits": 6,
+      "code_diagnostics": 0,
+      "dialect_replacements": 1
     }
   ],
   "delegated": [
@@ -832,7 +841,7 @@
     {
       "source": "tcalc.metta",
       "generator": "library_spelling.py",
-      "output_sha256": "b63e6c5531513d5efa862fe4479a76a11ff72be83b029687fe1b760b56d6792a"
+      "output_sha256": "5cd95940f7b7b70eb9738e44a99524c56e62a7fac96cbbe9a24f80d5c87de08c"
     },
     {
       "source": "toml.metta",

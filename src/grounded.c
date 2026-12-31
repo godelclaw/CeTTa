@@ -1534,6 +1534,58 @@ static bool grounded_current_language_is_petta(void) {
            eval_current_language_id() == CETTA_LANGUAGE_PETTA;
 }
 
+/* HE keys the table by value and compares values, so 1 and 1.0 are one
+ * element, and so are 1/2 and 0.5 outside he-compat, while a NaN is never a
+ * duplicate.  Outside PeTTa two atoms with variables are one element if they
+ * differ only in the variables' names. */
+CettaExprLen grounded_unique_elements(Arena *a, Atom *const *atoms, uint32_t count,
+                                      Atom **unique, uint32_t *places) {
+    bool he_lane = eval_current_language_id &&
+        eval_current_language_id() == CETTA_LANGUAGE_HE;
+    bool by_shape = !grounded_current_language_is_petta();
+    uint32_t table_cap = next_pow2_u32(count > 0u ? count * 2u : 1u);
+    uint32_t *ground_slots = arena_alloc(a, sizeof(uint32_t) * table_cap);
+    uint32_t *slot_hashes = arena_alloc(a, sizeof(uint32_t) * table_cap);
+    for (uint32_t i = 0u; i < table_cap; i++)
+        ground_slots[i] = UINT32_MAX;
+    uint32_t length = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        Atom *candidate = atoms[i];
+        uint32_t place = length;
+        if (by_shape && atom_has_vars(candidate)) {
+            for (uint32_t j = 0u; j < length && place == length; j++)
+                if (atom_alpha_eq(unique[j], candidate))
+                    place = j;
+        } else {
+            uint32_t mask = table_cap - 1u;
+            uint32_t hash = he_lane
+                ? atom_value_hash(candidate) : atom_hash(candidate);
+            uint32_t slot = hash & mask;
+            while (true) {
+                uint32_t existing = ground_slots[slot];
+                if (existing == UINT32_MAX)
+                    break;
+                if (slot_hashes[slot] == hash &&
+                    (he_lane ? atom_value_eq(unique[existing], candidate)
+                             : atom_eq(unique[existing], candidate))) {
+                    place = existing;
+                    break;
+                }
+                slot = (slot + 1u) & mask;
+            }
+            if (place == length) {
+                ground_slots[slot] = length;
+                slot_hashes[slot] = hash;
+            }
+        }
+        if (place == length)
+            unique[length++] = candidate;
+        if (places)
+            places[i] = place;
+    }
+    return length;
+}
+
 /* A scope record belongs to code already formed, including open binder
  * bodies. Projection keeps that syntax held; it does not activate its body.
  * This is the same role propagated from an explicitly held operand. */
@@ -2377,6 +2429,23 @@ bool grounded_try_plain_scalar_arithmetic(
     }
     Atom *value = grounded_dispatch(arena, head, args, nargs);
     if (!grounded_is_plain_number(value))
+        return false;
+    *value_out = value;
+    return true;
+}
+
+bool grounded_try_number_arithmetic(
+        Arena *arena, Atom *head, Atom **args, uint32_t nargs,
+        Atom **value_out) {
+    if (!arena || !head || head->kind != ATOM_SYMBOL || !args ||
+        !value_out || nargs != 2u ||
+        grounded_spelling_has_guest_owner(atom_symbol_current_id(head)) ||
+        !grounded_is_plain_scalar_arithmetic_operator(
+            atom_symbol_current_id(head), nargs) ||
+        !atom_is_number(args[0]) || !atom_is_number(args[1]))
+        return false;
+    Atom *value = grounded_dispatch(arena, head, args, nargs);
+    if (!value || !atom_is_number(value))
         return false;
     *value_out = value;
     return true;
@@ -5822,59 +5891,9 @@ static Atom *grounded_dispatch_open(Arena *a, Atom *head, Atom **args,
             eval_current_language_id() == CETTA_LANGUAGE_PETTA) {
             return petta_semantics_list_to_set(a, args[0]);
         }
-        /* HE keys the table by value and compares values, so 1 and 1.0 are
-         * one element, and so are 1/2 and 0.5 outside he-compat, while a NaN
-         * is never a duplicate. */
-        bool he_lane = eval_current_language_id &&
-            eval_current_language_id() == CETTA_LANGUAGE_HE;
-        bool value_keys = he_lane;
         Atom **uniq = arena_alloc(a, sizeof(Atom *) * args[0]->expr.len);
-        uint32_t table_cap = next_pow2_u32(args[0]->expr.len > 0
-            ? args[0]->expr.len * 2
-            : 1);
-        uint32_t *ground_slots = arena_alloc(a, sizeof(uint32_t) * table_cap);
-        uint32_t *slot_hashes = arena_alloc(a, sizeof(uint32_t) * table_cap);
-        for (uint32_t i = 0; i < table_cap; i++)
-            ground_slots[i] = UINT32_MAX;
-        CettaExprLen out_len = 0;
-        for (CettaExprIndex i = 0; i < args[0]->expr.len; i++) {
-            Atom *candidate = args[0]->expr.elems[i];
-            bool seen = false;
-            bool candidate_has_vars = atom_has_vars(candidate);
-            if (!candidate_has_vars) {
-                uint32_t mask = table_cap - 1;
-                uint32_t hash = value_keys
-                    ? atom_value_hash(candidate) : atom_hash(candidate);
-                uint32_t slot = hash & mask;
-                while (true) {
-                    uint32_t existing = ground_slots[slot];
-                    if (existing == UINT32_MAX)
-                        break;
-                    if (slot_hashes[slot] == hash &&
-                        (he_lane ? atom_value_eq(uniq[existing], candidate)
-                                 : atom_eq(uniq[existing], candidate))) {
-                        seen = true;
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
-                }
-                if (!seen) {
-                    uniq[out_len] = candidate;
-                    ground_slots[slot] = (uint32_t)out_len;
-                    slot_hashes[slot] = hash;
-                    out_len++;
-                }
-                continue;
-            }
-            for (CettaExprIndex j = 0; j < out_len; j++) {
-                if (atom_alpha_eq(uniq[j], candidate)) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen)
-                uniq[out_len++] = candidate;
-        }
+        CettaExprLen out_len = grounded_unique_elements(
+            a, args[0]->expr.elems, (uint32_t)args[0]->expr.len, uniq, NULL);
         return atom_expr(a, uniq, out_len);
     }
 

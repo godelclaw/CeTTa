@@ -54,7 +54,26 @@ typedef enum {
      * The machine uses READY_APPLICATION only when its current bindings
      * and delay service are unconstrained; otherwise equation search runs. */
     PETTA_MACHINE_HOST_READY_UNCONSTRAINED_REGION,
+    /* A form that gives or reads weights (host.weight_forms): the machine
+     * runs it itself, with the operands as they are written. */
+    PETTA_MACHINE_HOST_WEIGHT_FORM,
 } PettaMachineHostMode;
+
+/* The names of the forms that give and read weights, those of what a
+ * reading answers, and a number that no other weight has. */
+typedef struct {
+    SymbolId where;       /* (where BODY WEIGHT [(admit CHECK)]) */
+    SymbolId read;        /* (read ALGEBRA EXPRESSION) */
+    SymbolId exact;       /* (exact VALUE) */
+    SymbolId admit;
+    SymbolId algebra;     /* (algebra ZERO ONE PLUS TIMES) */
+    SymbolId weighted;    /* (weighted VALUE COEFFICIENT (provenance MET)) */
+    SymbolId provenance;
+    SymbolId factor;      /* (factor NUMBER SOURCE WEIGHT), one of MET */
+    SymbolId kept;        /* for ALGEBRA: answers with their weights as a list;
+                             no name that a program can write */
+    uint64_t (*number)(void);
+} PettaWeightForms;
 
 typedef enum {
     PETTA_MACHINE_BUILTIN_EQUATIONS_NONE = 0,
@@ -418,6 +437,10 @@ typedef struct {
      * and an Empty pattern matches an Empty value as data.  PeTTa's case
      * takes only a written Empty arm, for a key with no results. */
     bool case_switches_on_empty;
+    /* HE: a filter has an answer for every combination of the values of its
+     * tests, and keeps an element where its test's value is True.  PeTTa's
+     * keeps an element that has some true test. */
+    bool filter_takes_every_test;
     /* PeTTa's typed calls, whose failed checks only filter: a value that a
      * callee's own range check, or a trusted version, typed at a closed
      * type is not checked there again. */
@@ -771,6 +794,25 @@ typedef struct {
      * type and caller destination stay in the machine until an owned return
      * supplies a value and the completed branch environment. */
     bool (*owns_call)(void *context, const Atom *expression);
+    /* The host runs each collection of this machine as a computation of its
+     * own and returns the collected value: what the collection chooses, and
+     * the rules that it uses, are no part of this machine's paths. */
+    bool collections_apart;
+    /* The forms that give and read weights, where a run meets the weights of
+     * its rules only while it reads them.  The machine then keeps
+     * graded_equations by what it does now, and says so in *reads_weights,
+     * which the host's own questions about rules follow. */
+    const PettaWeightForms *weight_forms;
+    bool *reads_weights;
+    /* Whether a call of `head`, or what it calls, may meet a weight; or what
+     * `term` runs, where that is given. */
+    bool (*meets_weight)(void *context, Space *space, SymbolId head, Atom *term);
+    /* Whether the host, since it was last asked, used a rule with a weight
+     * where it could not write the weight down.  A run that declines_lost_weight
+     * is given back then, and its host starts it anew where weights are kept;
+     * in any other the call that lost the weight is an error. */
+    bool (*lost_weight)(void *context);
+    bool declines_lost_weight;
     /* Whether the operation `head` names makes a value built to be consumed
      * by later calls, such as a grounder's program: the machine then gives
      * apply_ready_values its old generation as the arena, so no collection
@@ -1347,6 +1389,10 @@ void petta_machine_set_answers_collected_whole(PettaMachine *machine);
  * as `select` does: a query that is one call may then take them from the
  * portfolio of depth-first search and iterative deepening. */
 void petta_machine_set_answer_limit(PettaMachine *machine, size_t limit);
+/* Before the first step: the query runs with its weights, and what becomes of
+ * them is only whether an answer had any. */
+bool petta_machine_notice_weights(PettaMachine *machine);
+bool petta_machine_noticed_weights(const PettaMachine *machine);
 /* Its answers are read as values alone (a query whose bindings no caller
  * keeps): its body's variables are its own, and a compound body may run on
  * the compiled open tier as a nullary equation's. A driver merging with
@@ -1381,6 +1427,37 @@ bool petta_machine_supply_he_source(PettaMachine *machine,
 Atom *petta_machine_pending_owned_call(const PettaMachine *machine, Atom **type);
 bool petta_machine_supply_owned_call(PettaMachine *machine,
     Atom *value, const Bindings *environment);
+
+/* A collection that a machine leaves to its host (host.collections_apart). */
+typedef enum {
+    PETTA_COLLECTION_BAG = 1,     /* its answers, the first `limit` or all */
+    PETTA_COLLECTION_COUNT,       /* their number */
+    PETTA_COLLECTION_COUNTED_BAG, /* a collection known by its number alone */
+    PETTA_COLLECTION_FOLD,        /* `state` after `step` with each of them */
+    PETTA_COLLECTION_NATIVE_FOLD, /* the same, `step` a builtin on values */
+} PettaCollectionKind;
+
+typedef struct {
+    PettaCollectionKind kind;
+    Atom *body;
+    const PettaPlanNode *plan;
+    size_t limit;
+    Atom *step;
+    Atom *state;
+} PettaCollection;
+
+/* Borrow the collection that stands next in a paused machine. */
+bool petta_machine_pending_collection(const PettaMachine *machine,
+    PettaCollection *collection);
+/* A machine whose one answer is the collected value.  HOST is that of the
+ * machine which left the collection; nothing of this run is left to it. */
+bool petta_machine_init_collection(
+    PettaMachine *machine, Space *space, Arena *answer_arena,
+    const PettaCollection *collection, const Bindings *base_environment,
+    const PettaMachineHost *host);
+/* Return the value, or the error that the collection raised. */
+bool petta_machine_supply_collection(PettaMachine *machine,
+    Atom *value, bool raised);
 /* Project an occurrence's output without entering its computation, using this
  * machine's source host and authored-builtin policy. The caller supplies its
  * captured occurrence plan, whose source and owners must still be live.

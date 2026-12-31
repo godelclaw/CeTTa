@@ -53,6 +53,12 @@ typedef struct {
     bool wrote;
 } CettaReadReport;
 
+/* A weight that a path met begins with this. */
+typedef struct CettaReadWeight {
+    const struct CettaReadWeight *before; /* on the same path */
+    uint64_t number;         /* larger than those of all met earlier */
+} CettaReadWeight;
+
 typedef struct {
     union {
         CettaReadReport *report; /* NULL when its observer left */
@@ -76,6 +82,9 @@ typedef struct {
                               * a join: the reports it takes in are those with
                               * this one and a smaller number, all for 0 */
     uint32_t depth : 29, join : 1, together : 1, choice : 1;
+    const CettaReadWeight *weight; /* the last that the path met, NULL for
+                              * none (cetta_read_log_weigh); never one that
+                              * only alternatives joined to it met */
 } CettaReadEntry;
 
 /* COUNT atoms equal to ATOM were met so far by the match whose reading is
@@ -165,6 +174,7 @@ static inline void cetta_read_log_append(CettaReadLog *log, CettaReadPath before
                           all[entry.from - 1u].seen);
     if (entry.join && entry.cut) entry.number = log->appended + 1u;
     entry.before = before;
+    if (!entry.weight) entry.weight = last->weight;
     entry.depth = last->depth + 1u;
     entry.jump = last->depth - leap->depth == leap->depth - all[leap->jump].depth
         ? leap->jump : before;
@@ -215,15 +225,38 @@ static inline bool cetta_read_log_made(const CettaReadLog *log,
     return report->place && cetta_read_log_find(log, report->place) == report->place;
 }
 
+/* The last weight that the present path met is WEIGHT from here on. */
+static inline void cetta_read_log_weigh(CettaReadLog *log, const CettaReadWeight *weight) {
+    if (log->entries[log->path].weight == weight) return;
+    cetta_read_log_append(log, log->path, (CettaReadEntry){0});
+    if (!log->failed) log->entries[log->path].weight = weight;
+}
+
+/* The present path for an answer that was found on PATH: it rests on all that
+ * was read here, and has met the weights of its own path. */
+static inline CettaReadPath cetta_read_log_here(CettaReadLog *log, CettaReadPath path) {
+    const CettaReadPath here = log->path;
+    if (path >= log->len) return here;
+    const CettaReadWeight *own_weight = log->entries[path].weight;
+    const CettaReadWeight *met = log->entries[here].weight;
+    while (own_weight && met && met->number > own_weight->number) met = met->before;
+    if (!own_weight || met == own_weight) return here;
+    cetta_read_log_weigh(log, own_weight);
+    const CettaReadPath own = log->path;
+    log->path = here;
+    log->parted = log->len;
+    return own;
+}
+
 /* The path of an answer that was found on PATH and is handed on here.  Right
  * after the join of the alternatives it is one of, it still has its own;
  * later it rests on what was read since as well. */
-static inline CettaReadPath cetta_read_log_hand_on(const CettaReadLog *log,
+static inline CettaReadPath cetta_read_log_hand_on(CettaReadLog *log,
                                                    CettaReadPath path) {
     if (path >= log->len) return log->path;
     const CettaReadEntry *last = &log->entries[log->path];
     if (last->join && !last->cut && last->from <= path) return path;
-    return cetta_read_log_covers(log, path) ? log->path : path;
+    return cetta_read_log_covers(log, path) ? cetta_read_log_here(log, path) : path;
 }
 
 static inline void cetta_read_log_report(CettaReadLog *log, CettaReadReport *report) {
@@ -344,6 +377,7 @@ static inline void cetta_read_log_graft(CettaReadLog *log, CettaReadPath after,
     const CettaReadPath begun = log->path;
     for (uint32_t i = 0u; i < len && !log->failed; ++i) {
         CettaReadEntry entry = log->entries[was[i]];
+        entry.weight = NULL;
         const uint64_t number = entry.number;
         if (entry.choice) {
             uint32_t at = i;
@@ -464,7 +498,7 @@ static inline void cetta_read_log_part(CettaReadLog *log, const CettaReadMark *m
         if (others || mark->left)
             cetta_read_log_append(log, mark->path, (CettaReadEntry){
                 .from = mark->first, .number = log->len - 1u - answer,
-                .join = 1u, .together = 1u});
+                .join = 1u, .together = 1u, .weight = all[answer].weight});
         else cetta_read_log_go(log, answer);
     } else {
         cetta_read_log_go(log, mark->path);
@@ -583,6 +617,9 @@ static inline void cetta_read_log_join(CettaReadLog *log, const CettaReadMark *m
         cetta_read_log_append(log, mark->path,
             (CettaReadEntry){.from = mark->first, .join = 1u, .together = together});
         log->parted = log->len;
+    } else if (together) {
+        /* What is made of the answers has not met the weights that they did. */
+        cetta_read_log_weigh(log, log->entries[mark->path].weight);
     }
 }
 
@@ -619,7 +656,8 @@ static inline void cetta_read_log_first(CettaReadLog *log, uint32_t since) {
         from = log->entries[from].before;
     }
     cetta_read_log_append(log, from, (CettaReadEntry){
-        .from = since, .number = log->len - 1u - last, .join = 1u, .together = 1u});
+        .from = since, .number = log->len - 1u - last, .join = 1u, .together = 1u,
+        .weight = log->entries[log->path].weight});
     log->parted = log->len;
 }
 

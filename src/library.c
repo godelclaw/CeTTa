@@ -830,6 +830,10 @@ static bool library_context_init_services(CettaLibraryContext *ctx,
     ctx->parser_cache = NULL;
     ctx->fixed_source_plan_anchor = 0;
     term_universe_init(&ctx->term_universe);
+    ctx->term_universe.weights_read_apart = profile &&
+        (profile->id == CETTA_PROFILE_PETTA_EXTENDED || profile->id == CETTA_PROFILE_HE_EXTENDED);
+    ctx->term_universe.weighted_rules = ctx->term_universe.weights_read_apart ||
+        language_id == CETTA_LANGUAGE_PRIME;
     ctx->owned_term_domain = NULL;
     if (refused) { errno = refused; return false; }
     ctx->active_mask = profile &&
@@ -1304,6 +1308,9 @@ bool cetta_library_context_set_term_domain(CettaLibraryContext *ctx, CettaTermDo
     if (legacy->len || legacy->persistent_arena || legacy->root_provider_len ||
         legacy->observer_len || legacy->resource_scope || legacy->collection_inhibit ||
         !cetta_term_domain_retain(domain)) return false;
+    /* A domain serves one session, whose reading of weights it takes over. */
+    cetta_term_domain_universe(domain)->weights_read_apart = legacy->weights_read_apart;
+    cetta_term_domain_universe(domain)->weighted_rules = legacy->weighted_rules;
     term_universe_free(legacy); /* Dispose empty registry/count allocations too. */
     ctx->owned_term_domain = domain;
     return true;
@@ -12894,7 +12901,8 @@ static bool import_as_push_symbol(ImportAsRename **pairs, uint32_t *len,
     return true;
 }
 
-static bool import_as_collect_defined_symbols_atom(const Atom *atom,
+static bool import_as_collect_defined_symbols_atom(const TermUniverse *universe,
+                                                   const Atom *atom,
                                                    ImportAsRename **pairs,
                                                    uint32_t *len,
                                                    uint32_t *cap) {
@@ -12905,6 +12913,8 @@ static bool import_as_collect_defined_symbols_atom(const Atom *atom,
         return true;
     SpaceTheoryAtomKind kind =
         space_theory_classify_head_arity(atom_symbol_current_id(form), atom->expr.len);
+    if (space_weighted_rule_row(universe, atom))
+        kind = SPACE_THEORY_ATOM_DEFINITION;
     if (kind == SPACE_THEORY_ATOM_DATA)
         return true;
     if (kind == SPACE_THEORY_ATOM_DEFINITION ||
@@ -12945,7 +12955,7 @@ static bool import_as_collect_defined_symbols(TermUniverse *universe, AtomId id,
                                               uint32_t *len, uint32_t *cap) {
     if (!tu_hdr(universe, id)) {
         Atom *atom = term_universe_get_atom(universe, id);
-        return import_as_collect_defined_symbols_atom(atom, pairs, len, cap);
+        return import_as_collect_defined_symbols_atom(universe, atom, pairs, len, cap);
     }
     if (tu_kind(universe, id) != ATOM_EXPR)
         return true;
@@ -12957,6 +12967,8 @@ static bool import_as_collect_defined_symbols(TermUniverse *universe, AtomId id,
         return true;
     SpaceTheoryAtomKind kind =
         space_theory_classify_head_arity(tu_sym(universe, form), arity);
+    if (universe->weighted_rules && space_graded_equation_id(universe, id))
+        kind = SPACE_THEORY_ATOM_DEFINITION;
     if (kind == SPACE_THEORY_ATOM_DATA)
         return true;
     if (kind == SPACE_THEORY_ATOM_DEFINITION ||
@@ -16204,6 +16216,8 @@ static bool library_register_petta_ids(CettaLibraryContext *ctx, Space *target,
 }
 
 static bool library_atom_id_is_pure_data(TermUniverse *u, AtomId id) {
+    if (u->weighted_rules && space_graded_equation_id(u, id))
+        return false;
     if (!tu_hdr(u, id)) {
         Atom *atom = term_universe_get_atom(u, id);
         if (!atom || atom->kind != ATOM_EXPR || atom->expr.len < 3u ||
@@ -16649,12 +16663,13 @@ static SymbolId import_as_given_symbol(const ImportAsRenames *given,
 /* The first name GIVEN gives among the names ATOM, a definition or a
  * declaration, defines; its other names are uses, which an importer may
  * write as it likes. */
-static SymbolId import_as_defined_given_symbol(const ImportAsRenames *given,
+static SymbolId import_as_defined_given_symbol(const TermUniverse *universe,
+                                               const ImportAsRenames *given,
                                                const Atom *atom,
                                                CettaExprLen *arity_out) {
     ImportAsRename *defs = NULL;
     uint32_t len = 0u, cap = 0u;
-    if (!import_as_collect_defined_symbols_atom(atom, &defs, &len, &cap)) {
+    if (!import_as_collect_defined_symbols_atom(universe, atom, &defs, &len, &cap)) {
         free(defs);
         return SYMBOL_ID_NONE;
     }
@@ -16688,11 +16703,12 @@ bool cetta_library_import_as_collision(const Space *importer, Atom *atom,
     if (!importer || !atom || !name_out || !arity_out)
         return false;
     CETTA_SCOPED_SPACE_READ(names_read, importer);
-    bool defines = atom->kind == ATOM_EXPR && atom->expr.len >= 3u &&
-        atom->expr.elems[0] && atom->expr.elems[0]->kind == ATOM_SYMBOL &&
-        space_theory_classify_head_arity(atom_symbol_current_id(atom->expr.elems[0]),
-                                         atom->expr.len) !=
-            SPACE_THEORY_ATOM_DATA;
+    bool defines = space_row_is_weighted_rule(importer, atom) ||
+        (atom->kind == ATOM_EXPR && atom->expr.len >= 3u &&
+         atom->expr.elems[0] && atom->expr.elems[0]->kind == ATOM_SYMBOL &&
+         space_theory_classify_head_arity(atom_symbol_current_id(atom->expr.elems[0]),
+                                          atom->expr.len) !=
+             SPACE_THEORY_ATOM_DATA);
     uint32_t linked = space_dependency_count(importer);
     for (uint32_t d = 0u; d < linked; d++) {
         const CettaImportAsView *record =
@@ -16701,7 +16717,7 @@ bool cetta_library_import_as_collision(const Space *importer, Atom *atom,
             continue;
         ImportAsRenames given = import_as_view_given_names(record);
         SymbolId name = defines
-            ? import_as_defined_given_symbol(&given, atom, arity_out)
+            ? import_as_defined_given_symbol(importer->native.universe, &given, atom, arity_out)
             : import_as_given_symbol(&given, atom, 0u, arity_out);
         if (name != SYMBOL_ID_NONE) {
             *name_out = name;
@@ -18136,6 +18152,7 @@ static bool library_call_native(CettaLibraryContext *ctx, Space *space,
         return true;
     }
     if (ctx && cetta_group_sum_call(a, head, args, nargs, out)) return true;
+    if (ctx && cetta_list_gather_call(a, head, args, nargs, out)) return true;
     if (ctx && nargs == 3 && atom_is_symbol(head, "__cetta_lib_receive") &&
         library_receiver_enabled(ctx)) {
         *out = library_receive(ctx, a, args[0], args[1], args[2]);

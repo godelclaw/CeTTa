@@ -134,6 +134,8 @@ typedef struct {
     /* Allocated on the first `=%` occurrence. Ordinary readers need only
      * the unifying equation projection. */
     SpaceHeadChains *directional;
+    /* Allocated on the first weighted rule, for readers that ask for them. */
+    SpaceHeadChains *graded;
     bool directional_present;
     uint32_t retired; /* coordinate retirements since the last complete build */
 } EqIndex;
@@ -1987,7 +1989,8 @@ bool space_rule_single_candidate(Space *s, Atom *call, unsigned admitted_forms,
  * Revision-pinned, declaration-order cursor over equations whose left-hand
  * side may match a known call head.  Native spaces merge the exact-head and
  * wildcard index streams by logical occurrence index, preserving duplicate
- * equations and source order without scanning unrelated heads.  Overlay spaces
+ * equations and source order without scanning unrelated heads.  Weighted rules,
+ * read on request, have a stream of their own.  Overlay spaces
  * use the complete logical view as the correctness fallback.
  */
 typedef struct SpaceEquationCursor {
@@ -2004,6 +2007,8 @@ typedef struct SpaceEquationCursor {
     CettaIndex wildcard_position;
     uint32_t directional_position;
     uint32_t directional_wildcard_position;
+    uint32_t graded_position;
+    uint32_t graded_wildcard_position;
     CettaIndex overlay_position;
     bool overlay;
     bool incomplete;
@@ -2028,11 +2033,40 @@ bool space_equation_view(Atom *row, bool include_graded,
                          Atom **lhs, Atom **rhs, Atom **grade);
 /* Whether the stored row ID is an equation with a grade, read from its record. */
 bool space_graded_equation_id(const TermUniverse *universe, AtomId id);
+/* Whether the language of S has rules with weights. */
+static inline bool space_has_weighted_rules(const Space *s) {
+    return s && s->native.universe && s->native.universe->weighted_rules;
+}
+/* Whether ROW is a rule with a weight in the language of UNIVERSE, or of S. */
+bool space_weighted_rule_row(const TermUniverse *universe, const Atom *row);
+bool space_row_is_weighted_rule(const Space *s, const Atom *row);
+/* The first word of `(=w head body weight)`. */
+SymbolId space_weighted_rule_form(void);
 Atom *space_equation_execution_view(Arena *arena, Atom *row);
+/* Whether a weighted rule of S is the ordinary rule it stands for to every
+ * reader that does not ask for weights (include_graded). */
+static inline bool space_reads_weights_apart(const Space *s) {
+    return s && s->native.universe && s->native.universe->weights_read_apart;
+}
+/* ROW as a reader of ordinary rules has it: there, the ordinary rule that a
+ * weighted ROW stands for, and any other row as it is. NULL when that rule
+ * could not be stored. */
+Atom *space_ordinary_rule(Space *s, Atom *row);
+/* The body of the weighted rule that RHS stands for, in either of the two
+ * forms that evaluate its weight first, or NULL. */
+Atom *space_weighted_body(const Atom *rhs);
+/* The rule with its weight that a reader of weights runs for the weighted ROW,
+ * where PLAIN is what the ordinary rule it stands for has been translated to.
+ * NULL when PLAIN is no longer in one of the forms such a rule has. */
+Atom *space_weighted_rule_as(Arena *arena, Atom *row, Atom *plain);
 Atom *space_match_where_grade(const Atom *call);
 Atom *space_grade_admission_predicate(const Atom *descriptor);
 Atom *space_match_execution_view(Arena *arena, Atom *call);
+/* The expression that a form (weight:where EXPRESSION WEIGHT ...) gives a
+ * weight to, and any other atom as it is. */
+Atom *space_unweighted(Atom *atom);
 bool space_has_graded_equations(Space *space);
+bool space_may_grade_head(Space *space, SymbolId head);
 bool space_equation_head_arity_bounds_view(Space *space, SymbolId head,
     CettaExprLen *minimum, CettaExprLen *maximum, bool *has_exact,
     CettaExprLen query_arity);
@@ -2803,6 +2837,14 @@ void query_results_init(QueryResults *qr);
 bool query_results_push(QueryResults *qr, Atom *result, Bindings *b);
 bool query_results_push_move(QueryResults *qr, Atom *result, Bindings *b);
 void query_results_diag_set_capacity_limit_override(CettaCount limit);
+/* As query_equations_visit, for a reader of weights.  A weighted rule answers
+ * as the ordinary rule it stands for, after MEET was told its weight; a weight
+ * that is code comes with the body, which is then (weight:where BODY WEIGHT
+ * ...).  Both are given CTX; false from MEET ends the visit. */
+typedef bool (*QueryWeightMeet)(void *ctx, const Atom *weight);
+CettaCount query_equations_visit_weighted(Space *s, Atom *query, Arena *a,
+                                          QueryWeightMeet meet,
+                                          QueryResultVisitor visitor, void *ctx);
 CettaCount query_equations_visit(Space *s, Atom *query, Arena *a,
                                  QueryResultVisitor visitor, void *ctx);
 CettaCount query_equations_visit_planned(
@@ -2911,6 +2953,21 @@ CettaGsltQueryEffect space_query_effect_for_head(
 CettaGsltQueryEffect space_query_static_effect_for_head(
     Space *s, SymbolId head, unsigned admitted_forms,
     bool *out_defined, bool *out_dynamic);
+/* The weights that a call of HEAD can meet, by the same analysis: none, those
+ * of what it calls by a name that it learns only when it runs, or that of a
+ * rule or a body that it reaches. Where weights are read, only a call that
+ * can meet one has to run rule by rule. The second asks for a term that is
+ * run. */
+typedef enum {
+    SPACE_MEETS_NO_WEIGHT = 0,
+    SPACE_MEETS_WEIGHT_BY_NAME,
+    SPACE_MEETS_WEIGHT,
+} SpaceMeetsWeight;
+SpaceMeetsWeight space_head_meets_weight(Space *s, SymbolId head, unsigned admitted_forms);
+SpaceMeetsWeight space_term_meets_weight(Space *s, Atom *term, unsigned admitted_forms);
+/* Whether a text has spelled one of the words that give a weight.  Each rule
+ * and each form that has one holds such a word. */
+bool space_weights_are_spelled(void);
 /* Admission only. A reachable write settles this inquiry immediately.
  * Otherwise report the complete static read effect. Full effect and
  * dynamic-call observers use the queries above. */

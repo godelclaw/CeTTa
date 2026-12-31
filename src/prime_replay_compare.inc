@@ -253,7 +253,7 @@ static bool prime_replay_compare_frame(const PrimeEvalStackFrame *a,const PrimeE
     RF(control_pending);RF(control_sequence);RF(control_queued);RF(control_closed);RF(control_notified);
     RF(control_changed);RF(control_retired);RF(control_advisory);RF(control_force_stream);RF(control_force_detached);
     RF(control_nested_budget);RF(control_nested_retained);RF(control_nested_parked);RF(control_scoring);
-    RF(control_generation);RF(dialect_source_success);RF(dialect_source_is_call);RF(dialect_error_index);
+    RF(control_generation);RF(dialect_source_success);RF(dialect_source_is_call);RF(dialect_source_raised);RF(dialect_error_index);
     RF(kind);RF(pure_authority);RF(state);RF(fuel);RF(preserve_bindings);RF(env_initialized);RF(child_initialized);
     RF(force_pending_initialized);RF(force_pending_observed);RF(force_published);RF(force_retry_pending);
     RF(return_retry_pending);
@@ -702,7 +702,7 @@ static bool prime_replay_compare_prepared_cache(const PreparedPureProgramCache *
             RC_A("prepared.replay.body",p->entries[i].body,q->entries[i].body);
             RC_P("prepared.replay.profile",p->entries[i].profile,q->entries[i].profile);
 #define PR(f) RC_FIELDS("prepared.replay",&p->entries[i],&q->entries[i],f)
-            PR(language);PR(library_mask);PR(safe);
+            PR(language);PR(library_mask);PR(reads_weights);PR(safe);
 #undef PR
         }
     }

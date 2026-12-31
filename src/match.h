@@ -699,6 +699,11 @@ bool      bindings_copy_owned_atoms_with_session(
     Bindings *bindings, Arena *dst, AtomDeepCopySession *session);
 bool      bindings_promote_logical_atoms_to_arena(Bindings *bindings,
                                                    Arena *dst);
+/* The other half: Prime's own records in the bindings (its cells, branch
+ * state, weights and receipt). An answer that is moved on takes only its
+ * logical atoms along, so these records belong where Prime keeps them for the
+ * whole evaluation. */
+bool      bindings_promote_prime_to_arena(Bindings *bindings, Arena *dst);
 /* Promote an unpublished match result, preserving unchanged bindings and
  * frame values from BASE by identity. The caller retains BASE's borrowed
  * syntax under the same lifetime as an ordinary seeded match. Failure may

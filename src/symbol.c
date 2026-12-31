@@ -285,6 +285,14 @@ static void symbol_pin_entry(SymbolTable *st, SymbolEntry *entry) {
     st->stats.promotions++;
 }
 
+/* A text spells the name of ENTRY. */
+static inline void symbol_spell_entry(SymbolEntry *entry) {
+    if (__builtin_expect(atomic_load_explicit(&entry->flags, memory_order_relaxed) &
+                         CETTA_SYMBOL_FLAG_UNSPELLED, 0))
+        atomic_fetch_and_explicit(&entry->flags, ~CETTA_SYMBOL_FLAG_UNSPELLED,
+                                 memory_order_relaxed);
+}
+
 void symbol_table_add_flags(SymbolTable *st, SymbolId id,
                             uint32_t flags) {
     if (!st || id == SYMBOL_ID_NONE || flags == 0u)
@@ -447,11 +455,14 @@ void symbol_table_free(SymbolTable *st) {
  * concatenation, Prolog's ''): a span of length 0 may come without bytes. */
 static const uint8_t symbol_empty_bytes[1] = {0};
 
+/* BIRTH is the flag that a new entry starts with: of a name in runtime data,
+ * of one that the engine asks for itself, or none. */
 static SymbolId symbol_intern_span_hashed_unlocked(SymbolTable *st,
                                                    const uint8_t *bytes,
                                                    uint32_t len,
                                                    uint64_t hash,
-                                                   bool runtime_data) {
+                                                   uint32_t birth) {
+    const bool runtime_data = birth == CETTA_SYMBOL_FLAG_RUNTIME_DATA;
     uint32_t entry_len;
 
     if (!st || (!bytes && len)) return SYMBOL_ID_NONE;
@@ -510,8 +521,7 @@ static SymbolId symbol_intern_span_hashed_unlocked(SymbolTable *st,
                                                       memory_order_relaxed) == UINT32_MAX)
                     atomic_store_explicit(&st->first_library_form, id, memory_order_relaxed);
             }
-            atomic_init(&sym->flags,
-                        runtime_data ? CETTA_SYMBOL_FLAG_RUNTIME_DATA : 0u);
+            atomic_init(&sym->flags, birth);
             sym->builtin_policy = 0;
             atomic_init(&sym->canonical_atom, NULL);
 
@@ -552,6 +562,8 @@ static SymbolId symbol_intern_span_hashed_unlocked(SymbolTable *st,
             if (symbol_entry_matches(sym, bytes, len, hash)) {
                 if (!runtime_data)
                     symbol_pin_entry(st, sym);
+                if (birth != CETTA_SYMBOL_FLAG_UNSPELLED)
+                    symbol_spell_entry(sym);
                 return entry->id;
             }
         }
@@ -564,7 +576,7 @@ SymbolId symbol_try_intern_span_hashed(SymbolTable *st, const uint8_t *bytes,
     SymbolId id;
     if (!st || (!bytes && len)) { errno = EINVAL; return SYMBOL_ID_NONE; }
     pthread_mutex_lock(&st->write_mutex);
-    id = symbol_intern_span_hashed_unlocked(st, bytes, len, hash, false);
+    id = symbol_intern_span_hashed_unlocked(st, bytes, len, hash, 0u);
     pthread_mutex_unlock(&st->write_mutex);
     return id;
 }
@@ -655,6 +667,19 @@ SymbolId symbol_intern_cstr(SymbolTable *st, const char *text) {
     return symbol_intern_bytes(st, (const uint8_t *)text, (uint32_t)strlen(text));
 }
 
+SymbolId symbol_intern_own(SymbolTable *st, const char *text) {
+    if (!st || !text || !*text) return SYMBOL_ID_NONE;
+    const uint8_t *bytes = (const uint8_t *)text;
+    const uint32_t len = (uint32_t)strlen(text);
+    pthread_mutex_lock(&st->write_mutex);
+    SymbolId id = symbol_intern_span_hashed_unlocked(st, bytes, len,
+        symbol_hash_bytes(bytes, len), CETTA_SYMBOL_FLAG_UNSPELLED);
+    pthread_mutex_unlock(&st->write_mutex);
+    if (!id && !(cetta_native_memory_recover && cetta_native_memory_recover()))
+        symbol_fatal("symbol interning");
+    return id;
+}
+
 SymbolId symbol_try_intern_bytes(SymbolTable *st, const uint8_t *bytes, size_t length) {
     if (!st || (!bytes && length)) { errno = EINVAL; return SYMBOL_ID_NONE; }
     if (length > UINT32_MAX) { errno = EOVERFLOW; return SYMBOL_ID_NONE; }
@@ -674,7 +699,8 @@ SymbolId symbol_intern_data_bytes(SymbolTable *st, const uint8_t *bytes,
         return SYMBOL_ID_NONE;
     uint64_t hash = symbol_hash_bytes(bytes, len);
     pthread_mutex_lock(&st->write_mutex);
-    SymbolId id = symbol_intern_span_hashed_unlocked(st, bytes, len, hash, true);
+    SymbolId id = symbol_intern_span_hashed_unlocked(st, bytes, len, hash,
+                                                     CETTA_SYMBOL_FLAG_RUNTIME_DATA);
     pthread_mutex_unlock(&st->write_mutex);
     if (!id && !(cetta_native_memory_recover && cetta_native_memory_recover()))
         symbol_fatal("symbol interning");
@@ -807,6 +833,7 @@ SymbolId symbol_lookup_span_hashed(SymbolTable *st, const uint8_t *bytes,
                 symbol_entry_matches(symbol_table_entry_ref(st, entry->id),
                                      bytes, len, hash)) {
                 found = entry->id;
+                symbol_spell_entry(symbol_table_entry_mut(st, found));
                 break;
             }
             slot = (slot + 1u) & (st->slot_cap - 1u);
@@ -1013,7 +1040,7 @@ bool symbol_table_try_init_builtins(SymbolTable *st, BuiltinSyms *builtins) {
     builtins->field = symbol_intern_span_hashed_unlocked(st, \
         (const uint8_t *)(text), (uint32_t)(sizeof(text) - 1u), \
         symbol_hash_bytes((const uint8_t *)(text), (uint32_t)(sizeof(text) - 1u)), \
-        false); \
+        0u); \
     if (!builtins->field) goto failed; \
 } while (0);
     CETTA_BUILTIN_SYMBOLS(CETTA_INIT_BUILTIN)
@@ -1092,7 +1119,7 @@ bool symbol_table_try_init_builtins(SymbolTable *st, BuiltinSyms *builtins) {
     for (size_t i=0;i<sizeof(math_heads)/sizeof(*math_heads);++i) {
         uint32_t length=(uint32_t)strlen(math_heads[i]);
         SymbolId id=symbol_intern_span_hashed_unlocked(st,(const uint8_t *)math_heads[i],
-            length,symbol_hash_bytes((const uint8_t *)math_heads[i],length),false);
+            length,symbol_hash_bytes((const uint8_t *)math_heads[i],length),0u);
         if (!id) goto failed;
         symbol_table_add_flags(st,id,CETTA_SYMBOL_FLAG_STATIC_GROUNDED_OP |
             CETTA_SYMBOL_FLAG_LIBRARY_NATIVE_OP | CETTA_SYMBOL_FLAG_TYPE_PURE_GROUNDED_OP |

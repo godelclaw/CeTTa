@@ -866,7 +866,7 @@ PeTTaNamedArity petta_semantics_weighted_named_arity(
     CettaExprLen minimum = 0u;
     CettaExprLen maximum = 0u;
     bool exact = false;
-    if (!space_has_graded_equations(space) ||
+    if (!space_may_grade_head(space, head) ||
         !space_equation_head_arity_bounds_view(
             space, head, &minimum, &maximum, &exact, supplied))
         return (PeTTaNamedArity){0};
@@ -1345,12 +1345,15 @@ Atom *petta_semantics_instantiation_error(
         petta_semantics_predicate_context(arena, module, name, arity));
 }
 
-Atom *petta_semantics_remove_pattern_error(Arena *arena, Atom *pattern) {
+Atom *petta_semantics_remove_pattern_error(Arena *arena, Atom *pattern,
+                                           bool weighted_rules) {
     if (!arena || !pattern)
         return NULL;
     bool unbound = pattern->kind == ATOM_VAR;
-    if (pattern->kind == ATOM_EXPR && pattern->expr.len == 3u &&
-        atom_is_symbol_id(pattern->expr.elems[0], g_builtin_syms.equals)) {
+    if (pattern->kind == ATOM_EXPR &&
+        ((pattern->expr.len == 3u &&
+          atom_is_symbol_id(pattern->expr.elems[0], g_builtin_syms.equals)) ||
+         (weighted_rules && space_atom_may_be_weighted_rule(pattern)))) {
         Atom *left = pattern->expr.elems[1];
         PeTTaLogicalListCursor cursor;
         petta_semantics_logical_list_cursor_init(&cursor, left);
@@ -1414,13 +1417,14 @@ Atom *petta_semantics_space_atom_error(Arena *arena, Atom *location,
 }
 
 Atom *petta_semantics_space_write_error(Arena *arena, Atom *location,
-                                        Atom *atom, bool removal) {
+                                        Atom *atom, bool removal,
+                                        bool weighted_rules) {
     if (!arena || !location || !atom)
         return NULL;
     if (atom->kind == ATOM_VAR)
         return petta_semantics_unbound_atom_error(arena);
     Atom *refused = removal
-        ? petta_semantics_remove_pattern_error(arena, atom) : NULL;
+        ? petta_semantics_remove_pattern_error(arena, atom, weighted_rules) : NULL;
     return refused ? refused
                    : petta_semantics_space_atom_error(arena, location, atom);
 }

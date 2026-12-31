@@ -34,5 +34,49 @@ Module CollectionTheories {
       (Append x x) == x;
     }
   }
+  -- What an element may weigh: weights of ways to the same element are added,
+  -- weights met on one way are multiplied in their order.
+  Theory Weights() {
+    Types { Weight; }
+    Terms {
+      Zero . |- "zero" : Weight;
+      One . |- "one" : Weight;
+      Plus . v:Weight, w:Weight |- "(" v "+" w ")" : Weight;
+      Times . v:Weight, w:Weight |- "(" v "*" w ")" : Weight;
+    }
+    Equations {
+      (Plus (Plus u v) w) == (Plus u (Plus v w));
+      (Plus v w) == (Plus w v);
+      (Plus (Zero) w) == w;
+      (Times (Times u v) w) == (Times u (Times v w));
+      (Times (One) w) == w;
+      (Times w (One)) == w;
+      (Times (Zero) w) == (Zero);
+      (Times w (Zero)) == (Zero);
+      (Times u (Plus v w)) == (Plus (Times u v) (Times u w));
+      (Times (Plus u v) w) == (Plus (Times u w) (Times v w));
+    }
+  }
+  -- A bag whose elements have weights: every way to an element by itself.
+  Theory Ways(b: Bags, k: Weights) {
+    { b \/ k }
+    Terms {
+      Scale . w:Weight, x:Seq |- "(" w "." x ")" : Seq;
+    }
+    Equations {
+      (Scale (One) x) == x;
+      (Scale v (Scale w x)) == (Scale (Times v w) x);
+      (Scale w (Append x y)) == (Append (Scale w x) (Scale w y));
+      (Scale w (Empty)) == (Empty);
+    }
+  }
+  -- Equal elements added up. With counting numbers for weights this is a bag;
+  -- where one + one is one, it is a set.
+  Theory Sums(w: Ways) {
+    w Equations {
+      (Append (Scale v x) (Scale w x)) == (Scale (Plus v w) x);
+      (Scale (Zero) x) == (Empty);
+    }
+  }
   theory Sets(Bags(Sequences()))
 }

@@ -6,6 +6,7 @@
 #include "generated/petta_reader_direct_v1.generated.h"
 #include "gslt_direct_reader_v1.h"
 #include "petta_numeric.h"
+#include "space.h"
 #include "symbol.h"
 #include "var_index.h"
 
@@ -632,6 +633,7 @@ static bool petta_scan_builds(PeTTaScanContextV1 *scan, const uint8_t *bytes,
     if (scan->mode == PETTA_SCAN_UNDECIDED)
         scan->mode = bytes &&
                 (petta_scan_spells(bytes, len, g_builtin_syms.equals) ||
+                 petta_scan_spells(bytes, len, space_weighted_rule_form()) ||
                  petta_scan_spells(bytes, len, g_builtin_syms.equals_percent) ||
                  petta_scan_spells(bytes, len, g_builtin_syms.colon))
             ? PETTA_SCAN_BUILD : PETTA_SCAN_SKIP;

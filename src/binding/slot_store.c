@@ -1331,6 +1331,9 @@ bool bindings_frame_index_mark_activation_boundary_ref(
     return true;
 }
 
+static BindingsFrameSchema *bindings_frame_positional_schema(
+        const BindingsFrameIndexEntry *frame);
+
 bool bindings_frame_index_register_kind(
         Bindings *bindings, const VarId *source_ids,
         uint32_t source_len, CettaFrameIdentity epoch, bool schema_complete,
@@ -1386,8 +1389,16 @@ bool bindings_frame_index_register_kind(
                 existing, source_ids, source_len)) {
             /* An activation with manufactured slots has a fixed inventory.
              * Adding a source-name schema here would renumber live slots.
-             * Runtime extension and transport use grow_slots instead. */
-            return false;
+             * Runtime extension and transport use grow_slots instead. An
+             * identifier too large to be a slot's position cannot come that
+             * way: each position gets its name, and it goes behind them. */
+            BindingsFrameSchema *positions = existing->schema_complete ||
+                    source_ids[source_len - 1u].base <= UINT32_MAX
+                ? NULL : bindings_frame_positional_schema(existing);
+            if (!positions)
+                return false;
+            bindings_frame_schema_release(existing->schema);
+            existing->schema = positions;
         }
         if (bindings_frame_index_contains_sources(
                 existing, source_ids, source_len)) {
@@ -2020,7 +2031,8 @@ bool bindings_frame_index_ensure_id(
     if (cetta_frame_identity_is_none(epoch) || bindings_frame_index_owns_id(bindings, id))
         return true;
     VarId source_id = var_source_id(id);
-    if (bindings_frame_index_grow_slots(bindings, epoch, (uint32_t)source_id.base))
+    if (source_id.base <= UINT32_MAX &&
+        bindings_frame_index_grow_slots(bindings, epoch, (uint32_t)source_id.base))
         return true;
     return bindings_frame_index_register(
         bindings, &source_id, 1u, epoch);
@@ -2043,7 +2055,8 @@ bool bindings_builder_frame_index_ensure_id(
     uint32_t extent = 0u;
     bool issued = cetta_frame_identity_slot_count(epoch, &extent) &&
         source_id.base <= extent;
-    if (bindings_frame_index_grow_slots(&builder->current, epoch,
+    if (source_id.base <= UINT32_MAX &&
+        bindings_frame_index_grow_slots(&builder->current, epoch,
             issued ? extent : (uint32_t)source_id.base))
         return true;
     if (issued) {

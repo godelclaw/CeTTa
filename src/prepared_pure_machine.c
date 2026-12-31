@@ -7671,6 +7671,14 @@ static bool prepared_pure_try_inline_syntax_consumer(
     if (syntax_index == arity ||
         !prepared_pure_head_takes_values(program->space, head, arity))
         return true;
+    /* An argument that the dialect leaves to its canonical evaluator is not
+     * expanded here either. */
+    CettaPreparedPureExpressionView argument_view = {0};
+    if (program->expression_view &&
+        prepared_pure_describe_expression(
+            program, call->expr.elems[syntax_index + 1u], NULL,
+            &argument_view) == CETTA_PREPARED_PURE_EXPRESSION_CANONICAL_ONLY)
+        return true;
     Atom *equation = space_single_linear_equation(program->space, head);
     Arena *arena = prepared_pure_syntax_arena(program);
     Atom *fresh = equation && arena
@@ -7976,6 +7984,35 @@ static bool prepared_pure_add_selection(
         .kind = PREPARED_PURE_CASE, .auxiliary = pattern,
         .absent_is_value = absence == PREPARED_PURE_ABSENCE_WORD},
         children, 3u, node_out);
+}
+
+/* The operand that VIEW projects from SOURCE, for each answer of the one
+ * before it: a let of a variable that nothing reads. */
+static bool prepared_pure_compile_after(
+        CettaPreparedPureProgram *program, PreparedPureCompileContext *context,
+        Atom *source, const void *source_view,
+        const CettaPreparedPureExpressionView *view, uint32_t depth,
+        uint32_t *node_out) {
+    const void *projected = prepared_pure_projected_source_child(
+        program, source, source_view, view->projected);
+    if (!view->before)
+        return prepared_pure_compile_eval(program, context, view->projected,
+                                          projected, depth + 1u, node_out);
+    Arena *syntax = prepared_pure_syntax_arena(program);
+    Atom *unread = syntax ? atom_var_with_id(syntax, "__unread", fresh_var_id()) : NULL;
+    uint32_t first = 0u, pattern = 0u, body = 0u;
+    if (!unread || !prepared_pure_compile_eval(program, context, view->before,
+            prepared_pure_projected_source_child(
+                program, source, source_view, view->before),
+            depth + 1u, &first))
+        return prepared_pure_reject(
+            program, "what is computed first is outside the fragment", source);
+    size_t bindings = context->len;
+    bool ok = prepared_pure_compile_bind_pattern(program, context, unread, &pattern) &&
+        prepared_pure_compile_eval(program, context, view->projected, projected,
+                                   depth + 1u, &body);
+    prepared_pure_context_end_scope(context, bindings);
+    return ok && prepared_pure_compile_source_bind(program, pattern, first, body, node_out);
 }
 
 /* A committed first-match selection (CETTA_PREPARED_PURE_EXPRESSION_SELECT):
@@ -9289,6 +9326,10 @@ static bool prepared_pure_compile_eval_with_role_in_source(
             CETTA_PREPARED_PURE_EXPRESSION_SELECT)
             return prepared_pure_compile_select(
                 program, context, source, source_view, depth, node_out);
+        if (expression_view_state == CETTA_PREPARED_PURE_EXPRESSION_AFTER)
+            return prepared_pure_compile_after(
+                program, context, source, source_view, &expression_view,
+                depth, node_out);
         if (expression_view_state == CETTA_PREPARED_PURE_EXPRESSION_ASK)
             return prepared_pure_compile_question(
                 program, context, source, source_view, &expression_view, depth,
@@ -21333,8 +21374,8 @@ bool cetta_prepared_pure_program_refresh(
                 return false;
             SymbolId head = SYMBOL_ID_NONE;
             bool compound_subject = false;
-            SpaceTheoryAtomKind kind = space_theory_classify_atom(
-                atom, &head, &compound_subject);
+            SpaceTheoryAtomKind kind = space_theory_classify_row(
+                space, atom, &head, &compound_subject);
             switch (kind) {
             case SPACE_THEORY_ATOM_DATA:
                 continue;
@@ -28876,8 +28917,13 @@ static bool PREPARED_PURE_HOT prepared_pure_program_execute_retained(
                         program->frame_len--;
                         continue;
                     }
+                    if (state == CETTA_PREPARED_PURE_EXPRESSION_AFTER && !view.before) {
+                        program->frame_atoms[program->frame_len - 1u] = view.projected;
+                        continue;
+                    }
                     if (state ==
                             CETTA_PREPARED_PURE_EXPRESSION_CANONICAL_ONLY ||
+                        state == CETTA_PREPARED_PURE_EXPRESSION_AFTER ||
                         state == CETTA_PREPARED_PURE_EXPRESSION_ZERO ||
                         state == CETTA_PREPARED_PURE_EXPRESSION_ASK ||
                         state ==

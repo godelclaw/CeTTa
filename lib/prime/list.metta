@@ -39,14 +39,21 @@
           ($other (let $fallback-rows (list:group-sums-number-reference $items)
                     (return $fallback-rows)){$fallback-rows}))){$rows $other}){$items}))
 (= (list:group-sums-number-reference $entries)
-   (let* (($all-keys (map-atom $entries $row (car-atom $row)))
-          ($keys (unique-atom $all-keys)))
-     (map-atom $keys $key
-       (new ($row $row-key) (let* (($rows (filter-atom $entries $row
-                        (let $row-key (car-atom $row) (== $row-key $key)){$row-key}){$row})
-              ($amount (foldl-atom $rows 0 $total $row
-                         (let $value (index-atom $row 1) (+ $total $value)))))
-         ($key $amount))))))
+   (let* (($groups (list:gather $entries 0 1))
+          ($sums (map-atom $groups $group
+                   (let* (((List:Group $key $values) $group)
+                          ($amount (foldl-atom $values 0 $total $value (+ $total $value))))
+                     ($key $amount)))))
+     $sums))
+
+; What belongs to equal keys.  KEY and VALUE are the places, counted from 0,
+; of the key and the value in each of the entries.  The answer has every
+; different key once, as unique-atom finds them and in the order they first
+; come, with the values of its entries in theirs:
+; ((List:Group KEY (VALUE ...)) ...).
+(: __cetta_lib_list_gather (-> Atom Atom Atom Atom))
+(= (list:gather $entries $key $value)
+   (__cetta_lib_list_gather $entries $key $value))
 
 ; Stable first-matching-key encoding. Codes retain every occurrence; keys
 ; follow first introduction, and firsts records each key's source position.

@@ -1733,6 +1733,10 @@ bool    fresh_var_ids_try(uint32_t count, VarId *first);
 /* A base no fresh variable this thread minted so far has, and no base it
  * mints from now on is below: those minted later have bases >= it. */
 uint64_t fresh_var_base_watermark(void);
+/* No fresh variable has a base from here on: at a billion mints a second the
+ * counter takes centuries to reach it. A variable that the engine adds to a
+ * stored term by a fixed rule has its base here, the same one each time. */
+#define VAR_BASE_ADDED (UINT64_C(1) << 63)
 
 /* A VarId's stable source identity and its activation epoch.  These
  * accessors are inline because matching and substitution consult the

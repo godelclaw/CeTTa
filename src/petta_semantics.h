@@ -656,8 +656,11 @@ Atom *petta_semantics_state_name_error(Arena *arena, Atom *name, bool write);
 Atom *petta_semantics_instantiation_error(
     Arena *arena, const char *module, const char *name, int64_t arity);
 /* Public removal needs a bound atom and, for an equation, a bound function
- * name. Other variables in a removal pattern remain valid selectors. */
-Atom *petta_semantics_remove_pattern_error(Arena *arena, Atom *pattern);
+ * name. Other variables in a removal pattern remain valid selectors. A rule
+ * with a weight is an equation where WEIGHTED_RULES says that the language
+ * has them. */
+Atom *petta_semantics_remove_pattern_error(Arena *arena, Atom *pattern,
+                                           bool weighted_rules);
 /* instantiation_error with no context: the reference's refusal of an
  * unbound atom to add or remove, before it reads the space (add_sexp/2,
  * remove_sexp/3). */
@@ -687,7 +690,8 @@ Atom *petta_semantics_space_name_error(Arena *arena, Atom *location,
  * petta_semantics_remove_pattern_error); any other atom raises its
  * petta_semantics_space_atom_error. */
 Atom *petta_semantics_space_write_error(Arena *arena, Atom *location,
-                                        Atom *atom, bool removal);
+                                        Atom *atom, bool removal,
+                                        bool weighted_rules);
 /* get-atoms': the reference finds a space's predicates with
  * current_predicate/1, which refuses LOCATION/Arity as a predicate
  * indicator: (type_error predicate_indicator (/ LOCATION _)) in its context.

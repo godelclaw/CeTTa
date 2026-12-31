@@ -612,7 +612,8 @@ static bool he_execution_condition_head(SymbolId head) {
 static bool he_execution_effect_atom_plain(Atom *atom) {
     SymbolId head = atom_head_symbol_id(atom);
     return atom && atom->kind == ATOM_EXPR && head != SYMBOL_ID_NONE &&
-        !space_theory_is_theory_head(head);
+        !space_theory_is_theory_head(head) &&
+        !space_equation_view(atom, true, NULL, NULL, NULL);
 }
 
 static bool he_execution_push(HeExecutionAdmission *admission, Atom *term) {
@@ -778,6 +779,7 @@ static bool he_binding_order_holds(HeExecutionAdmission *admission,
 static bool he_equation_introduces_variables(const Atom *lhs,
                                              const Atom *rhs);
 static bool he_match_bindings_escape(const Atom *lhs, const Atom *rhs);
+static Atom *he_rule_body_as_plain(Arena *arena, Atom *body);
 static bool he_term_collects(const Atom *term, uint32_t depth);
 static void he_raw_flow_body(Space *space, const Atom *body, bool tail,
                              HeRawFlowFlags *out);
@@ -1848,6 +1850,13 @@ static Atom *he_return_payload(const Atom *body) {
 
 static bool he_equation_body_view(Space *space, const Atom *lhs, const Atom *source,
                                    Atom **body, const PettaPlanNode **plan) {
+    /* What a function returns is evaluated once more, behind a weight as
+     * well.  The machine does not see that, HE's own evaluator does. */
+    if (__builtin_expect(eval_run_reads_weights(), 0) &&
+        atom_head_symbol_id(space_weighted_body(source)) == g_builtin_syms.function) {
+        eval_run_lost_weight();
+        return false;
+    }
     Atom *value = he_return_payload(source);
     if (!value || space_head_declares_type(space, atom_head_symbol_id(lhs)))
         return false;
@@ -2094,7 +2103,8 @@ static bool he_execution_source_admitted(HeExecutionAdmission *admission,
          * Check callable symbol values through the same source view. */
         Atom head_call = {.kind = ATOM_EXPR,
             .expr = {.elems = &term, .len = 1u}};
-        if (prepared_pure_requires_native_handler(admission->space,
+        if (native_weight_form(term) ||
+            prepared_pure_requires_native_handler(admission->space,
                 expression ? term : &head_call))
             return false;
         SymbolId head = expression ? atom_head_symbol_id(term) : atom_symbol_current_id(term);
@@ -2266,6 +2276,7 @@ static bool he_execution_source_admitted(HeExecutionAdmission *admission,
                     if (step != SPACE_EQUATION_CURSOR_ITEM ||
                         !space_rule_occurrence_resolve(id, eval_admitted_rule_forms(), &occurrence))
                         return false;
+                    occurrence.rhs = he_rule_body_as_plain(admission->arena, occurrence.rhs);
                     Atom *test = admission->stream ? NULL : he_return_payload(occurrence.rhs);
                     if (test) {
                         if (space_head_declares_type(admission->space, head) ||
@@ -2859,7 +2870,7 @@ static bool he_return_quote(HeReturnAnalysis *analysis, const Atom *call,
     if (!analysis->marks_roots ||
         active_profile_uses_rust_he_compat_semantics())
         return false;
-    Atom *equation = space_single_linear_equation(
+    Atom *equation = eval_single_rule_of_head(
         analysis->space, atom_symbol_current_id(call->expr.elems[0]));
     if (!equation || equation->kind != ATOM_EXPR || equation->expr.len != 3u ||
         !atom_is_symbol_id(equation->expr.elems[2],
@@ -3432,12 +3443,12 @@ static HeMinimalFold he_return_fold_step(HeReturnAnalysis *analysis,
     SymbolId head = atom_head_symbol_id(call);
     bool defined = false;
     if (head == SYMBOL_ID_NONE || call->kind != ATOM_EXPR ||
-        space_query_effect_for_head(analysis->space, head, eval_admitted_rule_forms(), &defined) !=
+        eval_effect_of_head(analysis->space, head, &defined) !=
             CETTA_GSLT_QUERY_EFFECT_PURE ||
         !defined)
         return HE_MINIMAL_FOLD_DYNAMIC;
     SpaceEquationCursor cursor;
-    if (!space_equation_cursor_init(analysis->space, head, &cursor))
+    if (!eval_rules_of_head(analysis->space, head, &cursor))
         return HE_MINIMAL_FOLD_DYNAMIC;
     HeReturnFoldScope scope = {analysis, env};
     Atom *selected = NULL;
@@ -3798,7 +3809,7 @@ static bool he_return_consumer(HeReturnAnalysis *analysis, const Atom *call,
         return false;
     CettaExprLen arity = call->expr.len - 1u;
     SymbolId head = atom_symbol_current_id(call->expr.elems[0]);
-    Atom *equation = space_single_linear_equation(analysis->space, head);
+    Atom *equation = eval_single_rule_of_head(analysis->space, head);
     if (!equation ||
         !cetta_prepared_pure_head_takes_values(analysis->space, head, arity))
         return false;
@@ -4023,6 +4034,8 @@ static HeReturnProvenance he_return_call_read(HeReturnAnalysis *analysis,
                 continue;
             }
             total |= general;
+            occurrence.rhs = he_rule_body_as_plain(
+                he_return_syntax_arena(analysis), occurrence.rhs);
             if (!analysis->prepared && !declared) {
                 Atom *test = he_return_payload(occurrence.rhs);
                 if (test) {
@@ -4161,7 +4174,7 @@ static bool he_follows_comparison(Space *space, const Atom *key, size_t *steps,
             (space_head_declares_type(space, head) &&
              !cetta_prepared_pure_he_predicate(space, head, key->expr.len - 1u)))
             return false;
-        Atom *eq = space_single_linear_equation(space, head);
+        Atom *eq = eval_single_rule_of_head(space, head);
         if (!eq) return false;
         Atom *lhs = eq->expr.elems[1];
         if (lhs->kind != ATOM_EXPR || lhs->expr.len != key->expr.len)
@@ -5045,8 +5058,8 @@ static HeExpectedCast he_cast_head(HeCastAnalysis *analysis, SymbolId head,
                 lhs->expr.len != (CettaExprLen)(arity + 1u))
                 continue;
             any = true;
-            result = he_cast_join(result,
-                he_cast_body(analysis, occurrence.rhs, depth + 1u));
+            result = he_cast_join(result, he_cast_body(analysis,
+                he_rule_body_as_plain(analysis->arena, occurrence.rhs), depth + 1u));
             if (result == HE_CAST_DECLINE) break;
         }
     }
@@ -5070,7 +5083,7 @@ static Atom *he_known_state_reference(Space *space, Atom *ref) {
         HeHeadFacts facts = he_head_facts(space, head);
         if (facts.declares_type || !facts.no_expression_rows)
             return NULL;
-        Atom *eq = space_single_linear_equation(space, head);
+        Atom *eq = eval_single_rule_of_head(space, head);
         if (!eq || !atom_eq(eq->expr.elems[1], ref))
             return NULL;
         ref = eq->expr.elems[2];
@@ -6277,7 +6290,7 @@ static HeWrittenType he_written_type(Space *space, Atom *argument,
         if (argument->expr.len == 0u)
             return HE_WRITTEN_UNDEFINED;
         SymbolId head = atom_head_symbol_id(argument);
-        if (head == SYMBOL_ID_NONE)
+        if (head == SYMBOL_ID_NONE || native_weight_form(argument))
             return HE_WRITTEN_UNKNOWN;
         HeHeadFacts facts = he_head_facts(space, head);
         if (facts.value_typed || !facts.no_expression_rows)
@@ -8936,9 +8949,9 @@ static bool he_execution_holds_evaluated(const Atom *call, uint32_t depth) {
     return false;
 }
 
-/* The checks that need no read window: the language, the switches, the
- * evaluation's context, and the source's head. */
-static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
+/* The checks that need no read window: the language, the switches and the
+ * evaluation's context. */
+static inline __attribute__((always_inline)) bool he_shared_execution_allowed(
     Space *space, Atom *source, Atom *type, int fuel, bool observe_boundaries) {
     /* This realization currently transports visible values, not the
      * experiment's raised-occurrence channel. Keep its canonical adapter. */
@@ -8947,22 +8960,28 @@ static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
         return false;
     /* A completed scalar is interpreted by HE's value/cast boundary. Only
      * expression calls can acquire a compiled computation owner. */
-    if (!source || source->kind != ATOM_EXPR ||
-        !he_shared_execution_enabled() || g_he_shared_execution ||
-        cetta_parallel_worker_active() ||
-        !g_library_context || fuel >= 0 ||
-        (type && !atom_is_symbol_id(type, g_builtin_syms.undefined_type)) ||
+    return source && source->kind == ATOM_EXPR &&
+        he_shared_execution_enabled() && !g_he_shared_execution &&
+        !cetta_parallel_worker_active() &&
+        g_library_context && fuel < 0 &&
+        (!type || atom_is_symbol_id(type, g_builtin_syms.undefined_type)) &&
         /* An overlay reads its atoms through its base; the shared program
          * and the machine's queries read a space's own atoms. */
-        space->overlay_base ||
-        space_has_dependencies(space) || g_active_search_controller_requested ||
-        g_active_search_controller_auto || observe_boundaries ||
-        petta_eval_machine_diagnostic_transition_limit())
+        !space->overlay_base &&
+        !space_has_dependencies(space) && !g_active_search_controller_requested &&
+        !g_active_search_controller_auto && !observe_boundaries &&
+        !petta_eval_machine_diagnostic_transition_limit();
+}
+
+/* Whether SOURCE may gain on the machine: the checks above, and its head. */
+static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
+    Space *space, Atom *source, Atom *type, int fuel, bool observe_boundaries) {
+    if (!he_shared_execution_allowed(space, source, type, fuel, observe_boundaries))
         return false;
     /* Intrinsic controls retain the canonical demand adapter; their ordinary
      * children may select a compiled realization at their own call boundary. */
     SymbolId source_head = atom_head_symbol_id(source);
-    if (he_execution_intrinsic(source_head))
+    if (he_execution_intrinsic(source_head) || native_weight_form(source))
         return false;
     /* A grounded or builtin operation never owns a compiled computation; the
      * admission walk would refuse it at its first term. A match and the
@@ -8972,6 +8991,9 @@ static inline __attribute__((always_inline)) bool he_shared_execution_candidate(
     if (!structural && source_head != SYMBOL_ID_NONE &&
         (is_grounded_op(source_head) ||
          symbol_id_is_builtin_for(source_head, eval_current_language_id())))
+        return false;
+    /* Inside a reading, the answers alone are not enough. */
+    if (eval_run_weighs_term(space, source))
         return false;
     /* A call that holds a value HE has evaluated already is refused by the
      * reading of its marks (he_return_body).  The value's mark says so
@@ -9197,6 +9219,124 @@ static void he_prepared_completion_finish(Arena *arena, OutcomeSet *outcomes,
     }
 }
 
+/* Whether an admitted run of SOURCE may perform its effects itself. */
+static bool he_shared_execution_effects_allowed(
+    const HeSharedExecutionPlan *plan, const Atom *source) {
+    /* The machine performs a closure's effects itself. Where effects are
+     * refused, the canonical owner refuses each at its call.
+     * A call of a bounded run (see he_canonical_call) whose answers are taken
+     * one at a time. The machine completes an effectful closure before it
+     * delivers an answer, so it would perform the effects of the
+     * alternatives the selection skips: the canonical owner runs it.
+     * It also runs what would write into SPACE where guards are taken, as in
+     * a waiting transform's turn: the read window stays open to the end. */
+    return !plan->effects ||
+        !(eval_speculative_active() || CETTA_COORDINATION_ACTIVE() ||
+          (g_he_answer_bound.root && source == g_he_answer_bound.root));
+}
+
+/* Runs SOURCE, which PLAN admits, on the shared machine. */
+static bool he_shared_execution_run(Space *space, Arena *arena, Atom *source,
+    Atom *type, int fuel, const Bindings *environment, bool preserve_bindings,
+    const HeSharedExecutionPlan *plan, OutcomeSet *outcomes) {
+    if (!g_library_context->petta_program)
+        g_library_context->petta_program = petta_program_new_with_rules(eval_admitted_rule_forms());
+    if (!g_library_context->petta_program ||
+        !petta_program_synchronize_space(g_library_context->petta_program, space))
+        return false;
+    bool enclosing_active = g_active_petta_search_machine;
+    bool enclosing_resource_operations = g_he_shared_execution_native_resource_operations;
+    g_he_shared_execution = true;
+    g_he_shared_execution_native_resource_operations = plan->native_resource_operations;
+    g_he_shared_execution_effect_free = !plan->effects;
+    g_he_shared_execution_rereads = plan->rereads;
+    bool enclosing_typed_dispatch = g_he_shared_execution_typed_dispatch;
+    g_he_shared_execution_typed_dispatch = plan->typed_dispatch;
+    g_active_petta_search_machine = true;
+    bool complete = petta_eval_machine_run(space, arena, source, type, fuel,
+        environment, preserve_bindings, outcomes, PETTA_RELATION_SAFETY_STATIC,
+        CETTA_SEARCH_CONTROLLER_INLINE_DEPTH_FIRST, false, false);
+    g_active_petta_search_machine = enclosing_active;
+    g_he_shared_execution_typed_dispatch = enclosing_typed_dispatch;
+    g_he_shared_execution = false;
+    g_he_shared_execution_native_resource_operations = enclosing_resource_operations;
+    return complete;
+}
+
+/* TERM in plain code, for the admission alone: a weight is computed and
+ * dropped before the body that it stands at, and a reading is the expression
+ * that it reads after a product of its algebra.  NULL where TERM is nested
+ * too deeply, or an algebra is not written out.  Of a rule's BODY the
+ * machine takes weights alone: a check and a reading stay as they are. */
+static Atom *he_weights_as_plain(Arena *arena, Atom *term, bool body_of_rule,
+                                 uint32_t depth) {
+    if (!term || term->kind != ATOM_EXPR)
+        return term;
+    if (depth == 64u)
+        return NULL;
+    const PettaWeightForms *forms = eval_weight_forms();
+    SymbolId head = atom_head_symbol_id(term);
+    Atom *weight = NULL, *check = NULL, *body = NULL;
+    if (!native_weight_form(term) && !space_match_where_grade(term)) {
+        /* Its parts may hold some. */
+    } else if (body_of_rule && (head != forms->where || term->expr.len != 3u)) {
+        return NULL;
+    } else if (space_match_where_grade(term)) {
+        term = space_match_execution_view(arena, term);
+        if (!term) return NULL;
+    } else if (head == forms->where) {
+        body = term->expr.elems[1];
+        weight = term->expr.elems[2];
+        check = term->expr.len == 4u
+            ? space_grade_admission_predicate(term->expr.elems[3]) : NULL;
+    } else if (head == forms->read) {
+        Atom *algebra = term->expr.elems[1];
+        body = term->expr.elems[2];
+        if (algebra->kind != ATOM_EXPR || algebra->expr.len != 5u ||
+            !atom_is_symbol_id(algebra->expr.elems[0], forms->algebra))
+            return NULL;
+        Atom *one = algebra->expr.elems[2];
+        weight = atom_expr3(arena, algebra->expr.elems[4], one, one);
+    }
+    if (body) {
+        weight = he_weights_as_plain(arena, weight, body_of_rule, depth + 1u);
+        body = he_weights_as_plain(arena, body, body_of_rule, depth + 1u);
+        if (!weight || !body) return NULL;
+        if (weight->kind == ATOM_GROUNDED && !check)
+            return body;
+        Atom *let = atom_symbol_id(arena, g_builtin_syms.let);
+        Atom *value = atom_var_with_id(arena, "%weight", fresh_var_id());
+        if (check)
+            body = atom_expr(arena, (Atom *[]){let,
+                atom_symbol_id(arena, g_builtin_syms.true_text),
+                atom_expr2(arena, check, value), body}, 4u);
+        return atom_expr(arena, (Atom *[]){let, value, weight, body}, 4u);
+    }
+    Atom **parts = NULL;
+    for (CettaExprIndex index = 0u; index < term->expr.len; index++) {
+        Atom *part = he_weights_as_plain(arena, term->expr.elems[index],
+                                         body_of_rule, depth + 1u);
+        if (!part) return NULL;
+        if (part == term->expr.elems[index]) continue;
+        if (!parts) {
+            parts = arena_alloc(arena, sizeof(*parts) * (size_t)term->expr.len);
+            memcpy(parts, term->expr.elems, sizeof(*parts) * (size_t)term->expr.len);
+        }
+        parts[index] = part;
+    }
+    return parts ? atom_expr(arena, parts, term->expr.len) : term;
+}
+
+/* BODY as an analysis of the rules reads it: the machine runs a weight that
+ * stands in it, and nothing else that has to do with weights. */
+static Atom *he_rule_body_as_plain(Arena *arena, Atom *body) {
+    if (!body || !space_weights_are_spelled() || !eval_reads_weights_apart() ||
+        !native_control_profile_active())
+        return body;
+    Atom *plain = he_weights_as_plain(arena, body, true, 0u);
+    return plain ? plain : body;
+}
+
 /* This entry can only forward existing data. The usual projection check
  * excludes calls, type declarations, open syntax and control forms. A
  * foreign call or a Transform in a field must also keep its evaluator. */
@@ -9246,6 +9386,7 @@ static Atom *he_rigid_value(Space *space, Arena *arena, Atom *call, int fuel,
     Atom *name = call->expr.elems[0];
     SymbolId head = atom_symbol_current_id(name);
     if (active_profile_uses_rust_he_compat_semantics() ||
+        eval_run_weighs_head(space, head) ||
         prepared_pure_reference_enabled() ||
         !cetta_eval_episode_allows_unmetered(g_eval_completion_tracker, fuel) ||
         prime_need_receipt_observer_requested() ||
@@ -9329,18 +9470,7 @@ static inline __attribute__((always_inline)) bool he_shared_execution_try_kernel
     if (!he_shared_execution_admit_environment(space, arena, source, preserve_bindings,
                                                environment, &plan))
         return false;
-    /* The machine performs a closure's effects itself. Where effects are
-     * refused, the canonical owner refuses each at its call. */
-    if (plan.effects && eval_speculative_active())
-        return false;
-    /* A call of a bounded run (see he_canonical_call) whose answers are taken
-     * one at a time. The machine completes an effectful closure before it
-     * delivers an answer, so it would perform the effects of the
-     * alternatives the selection skips: the canonical owner runs it.
-     * It also runs what would write into SPACE where guards are taken, as in
-     * a waiting transform's turn: the read window above stays open to the end. */
-    if (plan.effects && (CETTA_COORDINATION_ACTIVE() ||
-                         (g_he_answer_bound.root && source == g_he_answer_bound.root)))
+    if (!he_shared_execution_effects_allowed(&plan, source))
         return false;
     CettaCount result_start = outcomes->len;
     /* HE's closed collapse consumes the complete, ordered bag. Try the
@@ -9391,27 +9521,8 @@ static inline __attribute__((always_inline)) bool he_shared_execution_try_kernel
             return true;
         }
     }
-    if (!g_library_context->petta_program)
-        g_library_context->petta_program = petta_program_new_with_rules(eval_admitted_rule_forms());
-    if (!g_library_context->petta_program ||
-        !petta_program_synchronize_space(g_library_context->petta_program, space))
-        return false;
-    bool enclosing_active = g_active_petta_search_machine;
-    bool enclosing_resource_operations = g_he_shared_execution_native_resource_operations;
-    g_he_shared_execution = true;
-    g_he_shared_execution_native_resource_operations = plan.native_resource_operations;
-    g_he_shared_execution_effect_free = !plan.effects;
-    g_he_shared_execution_rereads = plan.rereads;
-    bool enclosing_typed_dispatch = g_he_shared_execution_typed_dispatch;
-    g_he_shared_execution_typed_dispatch = plan.typed_dispatch;
-    g_active_petta_search_machine = true;
-    bool complete = petta_eval_machine_run(space, arena, source, type, fuel,
-        environment, preserve_bindings, outcomes, PETTA_RELATION_SAFETY_STATIC,
-        CETTA_SEARCH_CONTROLLER_INLINE_DEPTH_FIRST, false, false);
-    g_active_petta_search_machine = enclosing_active;
-    g_he_shared_execution_typed_dispatch = enclosing_typed_dispatch;
-    g_he_shared_execution = false;
-    g_he_shared_execution_native_resource_operations = enclosing_resource_operations;
+    bool complete = he_shared_execution_run(space, arena, source, type, fuel,
+        environment, preserve_bindings, &plan, outcomes);
     he_shared_complete_returns(arena, outcomes, result_start, plan.result_provenance);
     return complete;
 }
@@ -9421,3 +9532,50 @@ CETTA_PREPARED_ENTRY(bool, he_shared_execution_try,
     Atom *type, int fuel, const Bindings *environment, bool preserve_bindings,
     OutcomeSet *outcomes),
     (space, arena, source, type, fuel, environment, preserve_bindings, outcomes))
+
+/* A reading runs like the expression that it reads: on the machine, where
+ * the closure of that expression keeps HE's rules there, and the machine
+ * also writes the weights down.  False leaves READING to the caller, and
+ * nothing of it has run. */
+static bool he_shared_execution_read(Space *space, Arena *arena, Atom *reading,
+    Atom *type, int fuel, const Bindings *environment, bool preserve_bindings,
+    OutcomeSet *outcomes) {
+    if (!he_shared_execution_allowed(space, reading, type, fuel,
+            he_shared_execution_try_selected == he_shared_execution_try_observed))
+        return false;
+    CETTA_SCOPED_SPACE_DEFINITIONS(he_execution_observation, space);
+    HeSharedExecutionPlan plan;
+    Atom *plain = he_weights_as_plain(arena, reading, false, 0u);
+    if (!plain || !he_shared_execution_admit_environment(space, arena, plain,
+            preserve_bindings, environment, &plan) ||
+        !he_shared_execution_effects_allowed(&plan, reading))
+        return false;
+    /* This run is given back when the host uses a rule with a weight, and
+     * the expression then starts anew: nothing in it may be an effect. */
+    if (plan.effects)
+        return false;
+    CettaCount start = outcomes->len;
+    if (!he_shared_execution_run(space, arena, reading, type, fuel, environment,
+            preserve_bindings, &plan, outcomes))
+        return false;
+    /* The value in an answer is as complete as the expression's own answer
+     * would be; the answer around it is data. */
+    if (!(plan.result_provenance & (HE_RETURN_COMPLETED | HE_RETURN_COLLECTED)) ||
+        active_profile_uses_rust_he_compat_semantics())
+        return true;
+    for (CettaCount i = start; i < outcomes->len; i++) {
+        Atom *answer = outcome_atom_materialize(arena, &outcomes->items[i]);
+        if (!answer || !expr_head_is_id(answer, eval_weight_forms()->weighted) ||
+            answer->expr.len != 4u)
+            continue;
+        Atom *value = (plan.result_provenance & HE_RETURN_COLLECTED)
+            ? he_collected_value(arena, answer->expr.elems[1])
+            : he_completed_value(arena, answer->expr.elems[1]);
+        if (!value || value == answer->expr.elems[1]) continue;
+        answer = atom_expr(arena, (Atom *[]){answer->expr.elems[0], value,
+            answer->expr.elems[2], answer->expr.elems[3]}, 4u);
+        outcomes->items[i].atom = answer;
+        outcomes->items[i].materialized_atom = answer;
+    }
+    return true;
+}

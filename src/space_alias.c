@@ -2030,7 +2030,7 @@ bool space_alias_collect_head_rules(Space *s, SymbolId head,
     for (CettaIndex i = 0u; i < total; i++) {
         if (!space_view_occurrence_may_be_rule(s, i))
             continue;
-        Atom *atom = space_view_get_at64(s, i);
+        Atom *atom = space_ordinary_rule(s, space_view_get_at64(s, i));
         CettaRuleDescriptor rule;
         if (!cetta_rule_view(atom, admitted_forms, &rule))
             continue;

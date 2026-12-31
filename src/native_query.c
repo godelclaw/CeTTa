@@ -2266,7 +2266,9 @@ static bool native_query_visit(void *context, const AtomId *values,
              * none. */
             const CettaTermHdr *hdr = tu_hdr(run->universe, id);
             if (!hdr || (hdr->tag == ATOM_EXPR &&
-                         space_theory_is_theory_head(hdr->sym_or_head)))
+                         space_theory_is_theory_head(hdr->sym_or_head)) ||
+                (run->universe->weighted_rules &&
+                 space_graded_equation_id(run->universe, id)))
                 return false;
         }
         cetta_runtime_stats_inc(CETTA_RUNTIME_COUNTER_NATIVE_QUERY_EFFECT_INSTANCE);

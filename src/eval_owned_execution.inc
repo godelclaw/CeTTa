@@ -219,7 +219,7 @@ static bool eval_owned_application_shape(EvalOwnedAdmission *admission, Atom *te
     admission->heads[admission->len++] = (EvalOwnedHead){
         head, arity, shape, numeric_arguments, boolean_arguments};
     SpaceEquationCursor cursor;
-    if (!space_equation_cursor_init(admission->space, head, &cursor))
+    if (!eval_rules_of_head(admission->space, head, &cursor))
         return false;
     bool found = false;
     for (;;) {

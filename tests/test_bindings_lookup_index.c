@@ -601,6 +601,65 @@ static void test_sparse_frame_write_context_growth(Arena *arena) {
     bindings_builder_free(&builder);
 }
 
+/* A frame names its first slots by position. An identifier of more than
+ * 32 bits is no position, before the frame has grown as well as after it. */
+static void test_identifier_beyond_positions(Arena *arena) {
+    CETTA_FRAME_IDENTITY_SCOPE(identities);
+    const uint64_t far_bases[] = {(UINT64_C(1) << 32u) + 2u, VAR_BASE_ADDED + 3u};
+    for (uint32_t grown = 1u; grown <= 3u; grown += 2u) {
+        CettaFrameIdentity epoch = cetta_frame_identity_scope_fresh(&identities);
+        BindingsBuilder builder;
+        if (!bindings_builder_init(&builder, NULL)) {
+            CHECK(false, "beyond-position fixture initializes");
+            return;
+        }
+        bool near = true;
+        for (uint32_t base = 1u; base <= grown; base++)
+            near = near && bindings_builder_add_id_fresh(
+                &builder, var_epoch_id(var_id_from_base(base), epoch),
+                SYMBOL_ID_NONE, atom_int(arena, (int64_t)base));
+        uint32_t mark = bindings_builder_save(&builder);
+        bool far = near;
+        for (uint32_t k = 0u; k < 2u; k++)
+            far = far && bindings_builder_add_id_fresh(
+                &builder, var_epoch_id(var_id_from_base(far_bases[k]), epoch),
+                SYMBOL_ID_NONE, atom_int(arena, 10 + (int64_t)k));
+        bool kept = far;
+        for (uint32_t base = 1u; base <= grown; base++)
+            kept = kept && binding_is_int(&builder.current,
+                var_epoch_id(var_id_from_base(base), epoch), (int64_t)base);
+        CHECK(kept && binding_is_int(&builder.current,
+                  var_epoch_id(var_id_from_base(far_bases[0]), epoch), 10) &&
+                  binding_is_int(&builder.current,
+                  var_epoch_id(var_id_from_base(far_bases[1]), epoch), 11),
+              "an identifier beyond 32 bits has a slot of its own behind the positions");
+        CHECK(far && bindings_builder_add_id_fresh(&builder,
+                  var_epoch_id(var_id_from_base(grown + 1u), epoch),
+                  SYMBOL_ID_NONE, atom_int(arena, 20)) &&
+                  binding_is_int(&builder.current,
+                  var_epoch_id(var_id_from_base(far_bases[0]), epoch), 10) &&
+                  binding_is_int(&builder.current,
+                  var_epoch_id(var_id_from_base(1u), epoch), 1),
+              "a later position joins them without moving a value");
+        Bindings copied;
+        bindings_init(&copied);
+        CHECK(far && bindings_frame_index_merge_schemas(&copied, &builder.current) &&
+                  bindings_frame_index_ensure_id(&copied,
+                  var_epoch_id(var_id_from_base(far_bases[1]), epoch)),
+              "another store takes the frame with both kinds of identifiers");
+        bindings_free(&copied);
+        bindings_builder_rollback(&builder, mark);
+        kept = near;
+        for (uint32_t base = 1u; base <= grown; base++)
+            kept = kept && binding_is_int(&builder.current,
+                var_epoch_id(var_id_from_base(base), epoch), (int64_t)base);
+        CHECK(kept && !bindings_lookup_value_id(&builder.current,
+                  var_epoch_id(var_id_from_base(far_bases[0]), epoch)).skeleton,
+              "rollback leaves the positions and their values");
+        bindings_builder_free(&builder);
+    }
+}
+
 static void test_resolved_frame_write_boundaries(Arena *arena) {
     CETTA_FRAME_IDENTITY_SCOPE(identities);
     CettaFrameIdentity epoch = cetta_frame_identity_scope_fresh(&identities);
@@ -6845,6 +6904,7 @@ int main(void) {
     test_wide_occurs_refusals(&arena);
     test_ranked_frame_positions(&arena);
     test_sparse_frame_write_context_growth(&arena);
+    test_identifier_beyond_positions(&arena);
     test_resolved_frame_write_boundaries(&arena);
 
     test_borrowed_root_identity(&arena);

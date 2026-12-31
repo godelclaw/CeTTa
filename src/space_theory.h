@@ -366,19 +366,27 @@ static inline bool space_theory_atom_kind_is_program(SpaceTheoryAtomKind kind) {
     return kind != SPACE_THEORY_ATOM_DATA;
 }
 
+/* Whether ATOM, headed by a symbol, is a rule with a weight or may be one once
+ * its variables have values. */
+bool space_atom_may_be_weighted_rule(const Atom *atom);
+
 /* True iff `atom` is guaranteed to remain an ordinary data atom under any
  * variable substitution: neither a definition/assignment/equation form nor an
- * open head/variable that could instantiate to one. */
-static inline bool space_theory_atom_is_guaranteed_data(const Atom *atom) {
+ * open head/variable that could instantiate to one.  A rule with a weight is
+ * such a form where WEIGHTED_RULES says that the language has them. */
+static inline bool space_theory_atom_is_guaranteed_data(const Atom *atom,
+                                                        bool weighted_rules) {
     if (!atom || atom->kind == ATOM_VAR)
         return false;
-    if (atom->kind != ATOM_EXPR || atom->expr.len == 0u)
+    /* Every form of the program has three parts or more. */
+    if (atom->kind != ATOM_EXPR || atom->expr.len < 3u)
         return true;
     const Atom *head = atom->expr.elems[0];
     if (!head || head->kind != ATOM_SYMBOL)
         return false;
     return space_theory_classify_head_arity(atom_symbol_current_id(head), atom->expr.len) ==
-           SPACE_THEORY_ATOM_DATA;
+           SPACE_THEORY_ATOM_DATA &&
+        !(weighted_rules && space_atom_may_be_weighted_rule(atom));
 }
 
 /* Classify one top-level Space atom into its theory role.
@@ -387,6 +395,11 @@ static inline bool space_theory_atom_is_guaranteed_data(const Atom *atom) {
  * compound subject head; otherwise SYMBOL_ID_NONE).  When
  * `compound_subject_out` is non-NULL, sets true when a `:` assignment has a
  * compound (expression) subject. */
+/* As space_theory_classify_atom, for a row of S, where a rule with a weight is
+ * a definition as well. */
+SpaceTheoryAtomKind space_theory_classify_row(
+        const Space *s, const Atom *row, SymbolId *head_out,
+        bool *compound_subject_out);
 SpaceTheoryAtomKind space_theory_classify_atom(
     const Atom *atom, SymbolId *head_out, bool *compound_subject_out);
 

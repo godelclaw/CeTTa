@@ -2,7 +2,7 @@
 #define CETTA_EXECUTION_CONTRACTS_GENERATED_H
 
 /* Generated from lib/gslt_execution_contracts.metta.
- * Source SHA-256: 4f8215c963dfa407c0f5993b145746f4b46a0599a734e3605c3851b8d2baa0ba
+ * Source SHA-256: f4c946dbb821594d27f05f59620f831410d959f086dac128e2a1f9d114e05932
  */
 
 #include <stdbool.h>
@@ -167,6 +167,7 @@ static inline bool cetta_gslt_progress_inline(CettaGsltProgressAdvice progress) 
     X(lib_list_group_sums, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
     X(lib_list_group_sums_blocks, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
     X(lib_list_factorize, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
+    X(lib_list_gather, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
     X(tensor_from_coo, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
     X(tensor_from_coordinates, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \
     X(tensor_inspect, CETTA_GSLT_QUERY_EFFECT_RELATIONAL_QUERY) \

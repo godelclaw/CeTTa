@@ -4147,10 +4147,14 @@ static bool rho_eval_payload_results(Arena *arena,
         completion = outcome.completion;
         raised = outcome.petta_raise_known && outcome.petta_raised_error &&
                  outcome.results.len != 0u;
-        /* The error is the last result, and leaves the payload as one. */
+        /* The error is the last result, and leaves the payload as one.  The
+         * symbol for no result is not a result (Prime has it as a value). */
+        const bool empty_is_value =
+            eval_current_language_id() == CETTA_LANGUAGE_PRIME;
         for (CettaCount i = raised ? outcome.results.len - 1u : 0u;
              i < outcome.results.len; i++)
-            result_set_add(out, outcome.results.items[i]);
+            if (empty_is_value || !atom_is_empty(outcome.results.items[i]))
+                result_set_add(out, outcome.results.items[i]);
         eval_outcome_free(&outcome);
         eval_payload_states_leave(&states);
         eval_set_payload_owner_epoch(prev_epoch);

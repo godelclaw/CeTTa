@@ -1,5 +1,6 @@
 #include "library_group.h"
 #include "eval.h"
+#include "grounded.h"
 #include "petta_semantics.h"
 #include "name_key.h"
 #include "shared_transition.h"
@@ -157,5 +158,69 @@ declined:
     free(codes); free(firsts); name_key_table_delete(table);
     *out = interrupted ? cetta_call_interrupted() :
         cetta_call_completed_value(atom_symbol(arena, "List:FactorizeFallback"));
+    return true;
+}
+
+static bool gather_place(const Atom *value, CettaExprIndex *place) {
+    if (value->kind != ATOM_GROUNDED || value->ground.gkind != GV_INT ||
+        value->ground.ival < 0) return false;
+    *place = (CettaExprIndex)value->ground.ival;
+    return true;
+}
+
+/* Every entry counts: its element at KEY says to which group it belongs, its
+ * element at VALUE is added there. */
+bool cetta_list_gather_call(Arena *arena, Atom *head, Atom **args,
+    uint32_t nargs, CettaCallOutcome *out) {
+    if (!atom_is_symbol_id(head, g_builtin_syms.lib_list_gather)) return false;
+    Atom *const *entries = NULL;
+    CettaExprLen length = 0;
+    CettaExprIndex key = 0, value = 0;
+    bool usable = nargs == 3u && atom_sequence_view(args[0], &entries, &length) &&
+        length < UINT32_MAX / 2u && gather_place(args[1], &key) && gather_place(args[2], &value);
+    uint32_t count = usable ? (uint32_t)length : 0u;
+    Arena work;
+    arena_init(&work);
+    arena_set_hashcons(&work, NULL);
+    Atom **keys = arena_alloc(&work, ((size_t)count + 1u) * sizeof(*keys));
+    Atom **values = arena_alloc(&work, ((size_t)count + 1u) * sizeof(*values));
+    for (uint32_t i = 0u; i < count && usable; i++) {
+        Atom *const *parts = NULL;
+        CettaExprLen width = 0;
+        usable = atom_sequence_view(entries[i], &parts, &width) && key < width && value < width;
+        if (!usable) break;
+        keys[i] = parts[key];
+        values[i] = parts[value];
+    }
+    if (!usable) {
+        arena_free(&work);
+        Atom **call = arena_alloc(arena, ((size_t)nargs + 1u) * sizeof(*call));
+        call[0] = head;
+        for (uint32_t i = 0u; i < nargs; i++) call[i + 1u] = args[i];
+        *out = cetta_call_completed_value(atom_error(arena, atom_expr(arena, call, nargs + 1u),
+            atom_string(arena, "expected a list of expressions, and the places of their keys and values")));
+        return true;
+    }
+    Atom **unique = arena_alloc(&work, ((size_t)count + 1u) * sizeof(*unique));
+    uint32_t *places = arena_alloc(&work, ((size_t)count + 1u) * sizeof(*places));
+    uint32_t groups = (uint32_t)grounded_unique_elements(&work, keys, count, unique, places);
+    /* Where the values of each group begin in one array of all of them. */
+    size_t *next = arena_alloc(&work, ((size_t)groups + 2u) * sizeof(*next));
+    memset(next, 0, ((size_t)groups + 2u) * sizeof(*next));
+    for (uint32_t i = 0u; i < count; i++) next[places[i] + 2u]++;
+    for (uint32_t g = 0u; g < groups; g++) next[g + 2u] += next[g + 1u];
+    Atom **gathered = arena_alloc(&work, ((size_t)count + 1u) * sizeof(*gathered));
+    for (uint32_t i = 0u; i < count; i++) gathered[next[places[i] + 1u]++] = atom_deep_copy(arena, values[i]);
+    Atom *name = atom_symbol(arena, "List:Group");
+    Atom **result = arena_alloc(arena, ((size_t)groups + 1u) * sizeof(*result));
+    for (uint32_t g = 0u; g < groups; g++) {
+        size_t size = next[g + 1u] - next[g];
+        Atom **own = arena_alloc(arena, (size + 1u) * sizeof(*own));
+        memcpy(own, gathered + next[g], size * sizeof(*own));
+        result[g] = atom_expr3(arena, name, atom_deep_copy(arena, unique[g]), atom_expr(arena, own, size));
+    }
+    arena_free(&work);
+    *out = eval_native_interrupted() ? cetta_call_interrupted()
+        : cetta_call_completed_value(atom_expr(arena, result, groups));
     return true;
 }

@@ -8480,11 +8480,14 @@ static AtomId term_universe_store_prepared_atom_id(TermUniverse *universe,
 
 /* The name a definition defines: that of its left side, or the one whose type
  * it declares.  NULL for any other term. */
+SymbolId space_weighted_rule_form(void) __attribute__((weak));
 static const Atom *term_universe_defined_name(const Atom *atom) {
     if (atom->kind != ATOM_EXPR || atom->expr.len < 3u ||
         (!atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.equals) &&
          !atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.colon) &&
-         !atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.equals_percent)))
+         !atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.equals_percent) &&
+         !(atom->expr.len > 3u && space_weighted_rule_form &&
+           atom_is_symbol_id(atom->expr.elems[0], space_weighted_rule_form()))))
         return NULL;
     const Atom *defined = atom->expr.elems[1];
     if (defined->kind == ATOM_EXPR && defined->expr.len != 0u)

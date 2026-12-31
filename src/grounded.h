@@ -52,6 +52,11 @@ bool grounded_plain_compute(CettaPlainOperation operation, const CettaPlainScala
    for the synchronous call: operations neither modify nor retain the vector.
    An escaping result must own any vector storage it needs. */
 Atom *grounded_dispatch(Arena *a, Atom *head, Atom **args, uint32_t nargs);
+/* The different ones of COUNT atoms in the order they first come, as
+ * unique-atom finds them in the language that runs, written to UNIQUE, which
+ * has room for all.  PLACES, if given, gets the place of each atom's own. */
+CettaExprLen grounded_unique_elements(Arena *a, Atom *const *atoms, uint32_t count,
+                                      Atom **unique, uint32_t *places);
 /* PeTTa's min (`minimum`) or max of two numbers or arithmetic constants:
  * the operand that is least (greatest) by the numeric value it stands for,
  * a NaN operand propagating; on a tie (-0.0 ties 0 and 0.0, having their
@@ -144,6 +149,11 @@ bool grounded_is_plain_scalar_tree_operator(
  * canonical evaluation.  Dialect-owned spellings, non-scalar operands,
  * division, errors, and results outside Int/Float are deliberately refused. */
 bool grounded_try_plain_scalar_arithmetic(
+    Arena *arena, Atom *head, Atom **args, uint32_t nargs,
+    Atom **value_out);
+
+/* The same operation on numbers of every kind and size. */
+bool grounded_try_number_arithmetic(
     Arena *arena, Atom *head, Atom **args, uint32_t nargs,
     Atom **value_out);
 

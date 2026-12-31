@@ -1409,16 +1409,24 @@ static void test_space_theory_head_clocks_and_sealing(void) {
     assert(space_theory_is_theory_head(g_builtin_syms.equals_e_right));
     assert(space_theory_is_theory_head(g_builtin_syms.equals_e_left));
     assert(!space_theory_is_theory_head(rel_sym));
-    assert(space_theory_atom_is_guaranteed_data(rel_1));
-    assert(!space_theory_atom_is_guaranteed_data(x_var));
-    assert(!space_theory_atom_is_guaranteed_data(open_expr));
-    assert(!space_theory_atom_is_guaranteed_data(eq_rel));
-    assert(!space_theory_atom_is_guaranteed_data(dir_other));
-    assert(!space_theory_atom_is_guaranteed_data(decl_rel));
-    assert(!space_theory_atom_is_guaranteed_data(sub_atom));
-    assert(!space_theory_atom_is_guaranteed_data(alias_atom));
-    assert(!space_theory_atom_is_guaranteed_data(alias_right));
-    assert(!space_theory_atom_is_guaranteed_data(alias_left));
+    assert(space_theory_atom_is_guaranteed_data(rel_1, false));
+    assert(!space_theory_atom_is_guaranteed_data(x_var, false));
+    /* ($x 1) keeps its two parts whatever $x is; ($x 1 2) may become (= 1 2),
+     * and four parts may be a rule with a weight. */
+    assert(space_theory_atom_is_guaranteed_data(open_expr, false));
+    assert(!space_theory_atom_is_guaranteed_data(
+        atom_expr3(&scratch, x_var, atom_int(&scratch, 1), atom_int(&scratch, 2)), false));
+    Atom *weighted = atom_expr(&scratch, (Atom *[]){
+        atom_symbol(&scratch, "=w"), rel_1, atom_int(&scratch, 1), atom_int(&scratch, 2)}, 4u);
+    assert(space_theory_atom_is_guaranteed_data(weighted, false));
+    assert(!space_theory_atom_is_guaranteed_data(weighted, true));
+    assert(!space_theory_atom_is_guaranteed_data(eq_rel, false));
+    assert(!space_theory_atom_is_guaranteed_data(dir_other, false));
+    assert(!space_theory_atom_is_guaranteed_data(decl_rel, false));
+    assert(!space_theory_atom_is_guaranteed_data(sub_atom, false));
+    assert(!space_theory_atom_is_guaranteed_data(alias_atom, false));
+    assert(!space_theory_atom_is_guaranteed_data(alias_right, false));
+    assert(!space_theory_atom_is_guaranteed_data(alias_left, false));
 
     const struct {
         Atom *atom;

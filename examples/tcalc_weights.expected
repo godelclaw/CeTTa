@@ -1,0 +1,6 @@
+("link mass" ("c" "d"))
+("link mass weighs one" ("c weighs half one" "c weighs quarter half one" "d weighs three-quarters half one"))
+("link mass weighs one" ("c weighs half one" "c weighs quarter half one" "d weighs three-quarters half one"))
+("without weights" (c d c))
+("every way" ((c weighs 0.125) (d weighs 0.375) (c weighs 0.5)))
+("ways to one end added up" ((Sum c 0.625) (Sum d 0.375)))

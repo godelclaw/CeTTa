@@ -234,7 +234,7 @@ static bool relay_defined_words(const Atom *atom, ImportAsRename **words, uint32
     }
     SymbolId function = relay_defined_function(atom);
     return (function == SYMBOL_ID_NONE || import_as_push_symbol(words, len, cap, function)) &&
-        import_as_collect_defined_symbols_atom(atom, words, len, cap);
+        import_as_collect_defined_symbols_atom(NULL, atom, words, len, cap);
 }
 
 /* Whether the atom defines or declares something: most are facts. */

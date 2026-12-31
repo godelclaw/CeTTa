@@ -1,6 +1,7 @@
 import Mettapedia.GSLT.LanguageDef.ModuleSource.Commands
 import Mettapedia.GSLT.LanguageDef.ModuleSource.AlgebraInterpretation
 import Mettapedia.Algebra.Collections.Free
+import Mathlib.Data.Finsupp.SMul
 
 /-!
 # The collection theories of `Theories.module`
@@ -15,6 +16,13 @@ The equations read from the module hold in Lean's free structures: lists
 under append, bags under sum, sets under union. Each extension is strict:
 lists do not satisfy the bag equations, and bags do not satisfy the set
 equations.
+
+`Weights` is a semiring; the order of a product counts, as it does for
+matrices. `Ways` joins it to `Bags` and lets a weight scale a collection:
+the bags of weighted elements satisfy it, where every way to an element
+stands by itself. `Sums` adds that equal elements add up: the finitely
+supported weight functions `X →₀ K` satisfy it. This extension is strict
+too: two ways of weight one are not one way of weight two.
 -/
 
 open Mettapedia.GSLT.LanguageDef.ModuleSource.Commands
@@ -125,7 +133,8 @@ theorem sets_model : SourceEquationsHold setOps sets := by
   rcases pair with ⟨-, left, right⟩ | ⟨-, left, right⟩ | ⟨-, left, right⟩ | ⟨-, left, right⟩ |
       ⟨-, left, right⟩ <;>
     rw [left, right] <;> simp [EquationHolds, read?, setOps, op, empty, v]
-  all_goals (intro assignment; ac_rfl)
+  intro assignment
+  ac_rfl
 
 /-- The equation of a value with the given sides holds in a model. -/
 theorem holds_of_row {A : Type} {operations : String → List A → A} {value : Value}
@@ -157,6 +166,133 @@ theorem bags_not_sets : ¬ SourceEquationsHold bagOps sets := by
   simp only [read?, op, v, idempotence, List.mapM_cons, List.mapM_nil] at this
   exact absurd this (by decide)
 
+/-! ## Weighted collections -/
+
+def weights : Value := theoryValue ["Weights"] []
+def bagsOf : Expr := .apply ["Bags"] [.apply ["Sequences"] []]
+def ways : Value := theoryValue ["Ways"] [bagsOf, .apply ["Weights"] []]
+def sums : Value := theoryValue ["Sums"] [.apply ["Ways"] [bagsOf, .apply ["Weights"] []]]
+
+def zero : Pattern := .apply "Zero" []
+def one : Pattern := .apply "One" []
+def plus (first second : Pattern) : Pattern := .apply "Plus" [first, second]
+def times (first second : Pattern) : Pattern := .apply "Times" [first, second]
+def scale (weight collection : Pattern) : Pattern := .apply "Scale" [weight, collection]
+
+def semiringLaws : List (Pattern × Pattern) :=
+  [(plus (plus (v "u") (v "v")) (v "w"), plus (v "u") (plus (v "v") (v "w"))),
+   (plus (v "v") (v "w"), plus (v "w") (v "v")),
+   (plus zero (v "w"), v "w"),
+   (times (times (v "u") (v "v")) (v "w"), times (v "u") (times (v "v") (v "w"))),
+   (times one (v "w"), v "w"),
+   (times (v "w") one, v "w"),
+   (times zero (v "w"), zero),
+   (times (v "w") zero, zero),
+   (times (v "u") (plus (v "v") (v "w")), plus (times (v "u") (v "v")) (times (v "u") (v "w"))),
+   (times (plus (v "u") (v "v")) (v "w"), plus (times (v "u") (v "w")) (times (v "v") (v "w")))]
+
+def scalingLaws : List (Pattern × Pattern) :=
+  [(scale one (v "x"), v "x"),
+   (scale (v "v") (scale (v "w") (v "x")), scale (times (v "v") (v "w")) (v "x")),
+   (scale (v "w") (op (v "x") (v "y")), op (scale (v "w") (v "x")) (scale (v "w") (v "y"))),
+   (scale (v "w") empty, empty)]
+
+/-- Equal elements add up, and what weighs nothing is not there. -/
+def addingUp : Pattern × Pattern :=
+  (op (scale (v "v") (v "x")) (scale (v "w") (v "x")), scale (plus (v "v") (v "w")) (v "x"))
+def nothing : Pattern × Pattern := (scale zero (v "x"), empty)
+
+theorem ways_rows : rows ways =
+    (monoidLaws ++ [commutativity] ++ semiringLaws ++ scalingLaws).map
+      fun law => ([], law.1, law.2) := by decide
+
+theorem sums_rows : rows sums =
+    (monoidLaws ++ [commutativity] ++ semiringLaws ++ scalingLaws ++ [addingUp, nothing]).map
+      fun law => ([], law.1, law.2) := by decide
+
+/-- A weight or a collection. -/
+inductive Sorted (K M : Type) where
+  | weight (weight : K)
+  | collection (collection : M)
+
+/-- In the module `u`, `v` and `w` stand for weights, `x`, `y` and `z` for collections. -/
+def assign {K M : Type} (weights : String → K) (collections : String → M) (label : String) :
+    Sorted K M :=
+  if label = "u" ∨ label = "v" ∨ label = "w" then .weight (weights label)
+  else .collection (collections label)
+
+section Models
+
+variable {X K : Type} [Semiring K]
+
+/-- Bags of weighted elements: a weight scales every way by itself. -/
+def waysOps : String → List (Sorted K (Multiset (X × K))) → Sorted K (Multiset (X × K))
+  | "Empty", [] => .collection 0
+  | "Append", [.collection x, .collection y] => .collection (x + y)
+  | "One", [] => .weight 1
+  | "Plus", [.weight v, .weight w] => .weight (v + w)
+  | "Times", [.weight v, .weight w] => .weight (v * w)
+  | "Scale", [.weight w, .collection x] => .collection (x.map fun way => (way.1, w * way.2))
+  | _, _ => .weight 0
+
+/-- Weight functions: a sum at every element. -/
+noncomputable def sumsOps : String → List (Sorted K (X →₀ K)) → Sorted K (X →₀ K)
+  | "Empty", [] => .collection 0
+  | "Append", [.collection x, .collection y] => .collection (x + y)
+  | "One", [] => .weight 1
+  | "Plus", [.weight v, .weight w] => .weight (v + w)
+  | "Times", [.weight v, .weight w] => .weight (v * w)
+  | "Scale", [.weight w, .collection x] => .collection (w • x)
+  | _, _ => .weight 0
+
+/-- Both sides of a law read the same for weights and collections of the right sorts. -/
+def HoldsSorted {M : Type} (operations : String → List (Sorted K M) → Sorted K M)
+    (law : Pattern × Pattern) : Prop :=
+  ∀ (weights : String → K) (collections : String → M),
+    read? operations (assign weights collections) law.1 =
+      read? operations (assign weights collections) law.2
+
+/-- Bags of weighted elements satisfy every law of `Ways`. -/
+theorem ways_model : ∀ law ∈ monoidLaws ++ [commutativity] ++ semiringLaws ++ scalingLaws,
+    HoldsSorted (waysOps (X := X) (K := K)) law := by
+  intro law member weights collections
+  simp only [monoidLaws, commutativity, semiringLaws, scalingLaws, List.cons_append,
+    List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at member
+  rcases member with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [read?, waysOps, assign, op, empty, v, zero, one, plus, times, scale, add_assoc,
+      mul_assoc, mul_add, add_mul, Multiset.map_map]
+  · exact add_comm _ _
+  · exact add_comm _ _
+
+/-- Weight functions satisfy every law of `Sums`. -/
+theorem sums_model :
+    ∀ law ∈ monoidLaws ++ [commutativity] ++ semiringLaws ++ scalingLaws ++ [addingUp, nothing],
+      HoldsSorted (sumsOps (X := X) (K := K)) law := by
+  intro law member weights collections
+  simp only [monoidLaws, commutativity, semiringLaws, scalingLaws, addingUp, nothing,
+    List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at member
+  rcases member with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [read?, sumsOps, assign, op, empty, v, zero, one, plus, times, scale, add_assoc,
+      mul_assoc, mul_add, add_mul, add_smul, mul_smul]
+  · exact add_comm _ _
+  · exact add_comm _ _
+
+end Models
+
+/-- **Ways do not add up**: two ways of weight one are not one way of weight two. -/
+theorem ways_not_sums : ¬ HoldsSorted (waysOps (X := Unit) (K := ℕ)) addingUp := by
+  intro holds
+  have := holds (fun _ => 1) fun _ => {((), 1)}
+  simp [read?, waysOps, assign, addingUp, op, scale, plus, v] at this
+  exact absurd (congrArg Multiset.card this) (by simp)
+
+#print axioms ways_rows
+#print axioms sums_rows
+#print axioms ways_model
+#print axioms sums_model
+#print axioms ways_not_sums
 #print axioms sequences_rows
 #print axioms bags_rows
 #print axioms sets_rows

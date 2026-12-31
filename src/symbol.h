@@ -42,6 +42,8 @@ enum {
     CETTA_SYMBOL_FLAG_NOT_RELAY_SYNTAX = 1u << 12,
     /* nor has Relay's fast machine a meaning of its own for it */
     CETTA_SYMBOL_FLAG_RELAY_PLAIN_HEAD = 1u << 13,
+    /* Only the engine has asked for this name so far (symbol_intern_own). */
+    CETTA_SYMBOL_FLAG_UNSPELLED = 1u << 14,
 };
 
 /* Imported evaluation forms only acquire a coordinate when their
@@ -320,6 +322,10 @@ SymbolId symbol_try_intern_span_hashed(SymbolTable *st, const uint8_t *, uint32_
 SymbolId symbol_try_intern_bytes(SymbolTable *st, const uint8_t *bytes, size_t length);
 SymbolId symbol_try_intern_cstr(SymbolTable *st, const char *text);
 SymbolId symbol_intern_cstr(SymbolTable *st, const char *text);
+/* The symbol of a word that the engine looks for in programs.  Whether any
+ * text has spelled it as well is told by symbol_is_spelled: every other way
+ * from a spelling to its symbol, found or made, counts as one. */
+SymbolId symbol_intern_own(SymbolTable *st, const char *text);
 /* Data births preserve the same spelling, ID equality and hash as owned
  * interning. An owned intern of an existing data spelling promotes it;
  * subsequent data interns never downgrade it. Interning does not collect. */
@@ -347,6 +353,9 @@ uint32_t symbol_len(const SymbolTable *st, SymbolId id);
 int symbol_compare(const SymbolTable *st, SymbolId left, SymbolId right);
 uint64_t symbol_hash_value(const SymbolTable *st, SymbolId id);
 uint32_t symbol_flags(const SymbolTable *st, SymbolId id);
+static inline bool symbol_is_spelled(const SymbolTable *st, SymbolId id) {
+    return !(symbol_flags(st, id) & CETTA_SYMBOL_FLAG_UNSPELLED);
+}
 /* Classification flags are monotonic within a table incarnation. */
 void symbol_table_add_flags(SymbolTable *st, SymbolId id, uint32_t flags);
 /* Whether ID stands for calls of another relation, whose equations answer

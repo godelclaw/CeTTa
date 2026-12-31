@@ -65,6 +65,11 @@
       "source": "path.metta",
       "old": "(= (path:text? $path)\n   (or (== (get-type $path) String)\n       (== (get-metatype $path) Symbol)))",
       "new": "(= (path:text? $path)\n   (let $text $path\n     (or (== (get-type $text) String)\n         (== (get-metatype $text) Symbol))){$text})"
+    },
+    {
+      "source": "weights.metta",
+      "old": "(metta $expression %Undefined% (context-space))",
+      "new": "(eval $expression)"
     }
   ],
   "groups": [

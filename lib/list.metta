@@ -36,15 +36,21 @@
 ; meets the sums themselves: HE checks a let's body at the type the let is
 ; expected at, where map-atom's declared range Expression meets only Expression.
 (= (list:group-sums-number-reference $entries)
-   (let* (($all-keys (map-atom $entries $entry (car-atom $entry)))
-          ($keys (unique-atom $all-keys))
-          ($sums (map-atom $keys $key
-                   (let* (($keyed (filter-atom $entries $entry
-                                    (let $entry-key (car-atom $entry) (== $entry-key $key))))
-                          ($amount (foldl-atom $keyed 0 $total $entry
-                                     (let $value (index-atom $entry 1) (+ $total $value)))))
+   (let* (($groups (list:gather $entries 0 1))
+          ($sums (map-atom $groups $group
+                   (let* (((List:Group $key $values) $group)
+                          ($amount (foldl-atom $values 0 $total $value (+ $total $value))))
                      ($key $amount)))))
      $sums))
+
+; What belongs to equal keys.  KEY and VALUE are the places, counted from 0,
+; of the key and the value in each of the entries.  The answer has every
+; different key once, as unique-atom finds them and in the order they first
+; come, with the values of its entries in theirs:
+; ((List:Group KEY (VALUE ...)) ...).
+(: __cetta_lib_list_gather (-> Atom Atom Atom Atom))
+(= (list:gather $entries $key $value)
+   (__cetta_lib_list_gather $entries $key $value))
 
 ; Stable first-matching-key encoding. Codes retain every occurrence; keys
 ; follow first introduction, and firsts records each key's source position.
@@ -64,19 +70,20 @@
    (if (== (size-atom $keys) 0) List:NewKey
      (if (== $key (car-atom $keys)) (List:KeyPosition $position)
        (list-internal:key-position $key (cdr-atom $keys) (+ $position 1)))))
+; HE's list operations take their lists as written, so each list is made first.
 (= (list-internal:factorize $remaining $position $keys $reversed $firsts)
    (if (== (size-atom $remaining) 0)
-     (List:Factorization $keys (list:reverse $reversed) $firsts)
-     (let* (($key (car-atom $remaining)) ($tail (cdr-atom $remaining)))
+     (let $codes (list:reverse $reversed) (List:Factorization $keys $codes $firsts))
+     (let* (($key (car-atom $remaining)) ($tail (cdr-atom $remaining)) ($next (+ $position 1)))
        (case (list-internal:key-position $key $keys 0)
          (((List:KeyPosition $code)
-            (list-internal:factorize $tail (+ $position 1) $keys
-              (cons-atom $code $reversed) $firsts))
+            (let $codes (cons-atom $code $reversed)
+              (list-internal:factorize $tail $next $keys $codes $firsts)))
           (List:NewKey
-            (list-internal:factorize $tail (+ $position 1)
-              (union-atom $keys (cons-atom $key ()))
-              (cons-atom (size-atom $keys) $reversed)
-              (union-atom $firsts (cons-atom $position ())))))))))
+            (let* (($code (size-atom $keys)) ($codes (cons-atom $code $reversed))
+                   ($one (cons-atom $key ())) ($all (union-atom $keys $one))
+                   ($here (cons-atom $position ())) ($places (union-atom $firsts $here)))
+              (list-internal:factorize $tail $next $all $codes $places))))))))
 
 ; The list value of an expression's elements, and the expression of a
 ; list value's.  Each evaluates its argument once, as any call does, and

@@ -1052,6 +1052,12 @@ bool petta_program_candidate_snapshot_lease_profiled(
     PettaProgram *program, Space *space, SymbolId head,
     PettaCandidateSnapshotLease *lease,
     PettaCandidateSnapshotStats *stats);
+/* The same for a reader of weights, which gets weighted rows with their
+ * weights where other readers get the ordinary rules they stand for. */
+bool petta_program_weighted_snapshot_lease(
+    PettaProgram *program, Space *space, SymbolId head,
+    PettaCandidateSnapshotLease *lease,
+    PettaCandidateSnapshotStats *stats);
 /* Whether a function with many equations keeps changing between its uses,
  * so that reading it as a whole does not pay. Asking is a use. */
 bool petta_program_function_changes(PettaProgram *program, Space *space,
@@ -1156,6 +1162,13 @@ bool petta_program_revision_view_source_candidate_lease(
     Space *space, SymbolId head,
     PettaCandidateSnapshotLease *lease,
     PettaCandidateSnapshotStats *stats);
+/* The one of these two that SPACE calls for, for a reader of weights
+ * (petta_program_weighted_snapshot_lease). */
+bool petta_program_revision_view_weighted_lease(
+    const PettaProgramRevisionProjection *projection,
+    Space *space, SymbolId head,
+    PettaCandidateSnapshotLease *lease,
+    PettaCandidateSnapshotStats *stats);
 
 /* Return the declaration-ordered live equation catalog for one Space.  The
  * caller owns only the pointer array; equation atoms remain Space-owned. */
@@ -1210,6 +1223,11 @@ PettaRelationSafety petta_program_relation_safety(
 bool petta_program_occurrence_may_change_program(
     PettaProgram *program, Space *space, Atom *source,
     const PettaPlanNode *plan, CettaExprIndex before_child);
+/* Whether the operation HEAD of PeTTa may reach rules that the text of its
+ * CALL does not name: it applies a function, or runs code, that it learns only
+ * when it runs, or it may change the program.  The names in the text are the
+ * caller's to follow.  Without a CALL, whether some call of HEAD may. */
+bool petta_operation_reaches_unnamed(SymbolId head, const Atom *call);
 
 /* Whether it could be noticed that the goals SOURCE runs under PLAN are left
  * out, or meet a variable with a value that it gets after them otherwise:

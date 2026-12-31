@@ -312,6 +312,7 @@
             (Row lib_list_group_sums "__cetta_lib_list_group_sums" false false false false false false false)
             (Row lib_list_group_sums_blocks "__cetta_lib_list_group_sums_blocks" false false false false false false false)
             (Row lib_list_factorize "__cetta_lib_list_factorize" false false false false false false false)
+            (Row lib_list_gather "__cetta_lib_list_gather" false false false false false false false)
             (Row lib_postings_prepare "__cetta_lib_postings_prepare" false false false false false false false)
             (Row lib_postings_own "__cetta_lib_postings_own" false false false false false false false)
             (Row lib_postings_counts "__cetta_lib_postings_counts" false false false false false false false)

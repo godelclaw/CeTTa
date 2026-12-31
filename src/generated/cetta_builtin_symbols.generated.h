@@ -270,6 +270,7 @@
     cesta_table_apply_0(lib_list_group_sums, "__cetta_lib_list_group_sums") \
     cesta_table_apply_0(lib_list_group_sums_blocks, "__cetta_lib_list_group_sums_blocks") \
     cesta_table_apply_0(lib_list_factorize, "__cetta_lib_list_factorize") \
+    cesta_table_apply_0(lib_list_gather, "__cetta_lib_list_gather") \
     cesta_table_apply_0(lib_postings_prepare, "__cetta_lib_postings_prepare") \
     cesta_table_apply_0(lib_postings_own, "__cetta_lib_postings_own") \
     cesta_table_apply_0(lib_postings_counts, "__cetta_lib_postings_counts") \

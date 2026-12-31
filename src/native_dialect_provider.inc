@@ -28,6 +28,8 @@ struct NativeDialectWork {
     Bindings source_environment;
     bool source_return_pending;
     bool source_return_is_call;
+    bool source_return_is_collection;
+    bool source_return_raised;
 };
 
 struct NativeDialectOwner {
@@ -37,6 +39,10 @@ struct NativeDialectOwner {
     NativeDialectWork *live;
     size_t references;
     bool portable;
+    /* A collection that another owner's machine left to the agenda. It is one
+     * occurrence to the end, so its image is never captured, and it reads no
+     * weights: a collected answer has none. */
+    bool collects;
     Atom *source_expression;
     NativeDialectCandidate *candidates;
     PettaProgramRevisionProjection projection;
@@ -472,8 +478,23 @@ static void native_dialect_continuation_failure(PrimeNativeControl *control,
     }
 }
 
+/* The collection as the agenda keeps it: the machine that left it may be
+ * restored to another branch before it runs. */
+static PettaCollection *native_dialect_keep_collection(Arena *arena,
+                                                       const PettaCollection *asked) {
+    PettaCollection *kept = arena_alloc(arena, sizeof(*kept));
+    if (!kept) return NULL;
+    *kept = *asked;
+    kept->body = atom_deep_copy(arena, asked->body);
+    kept->plan = asked->plan ? petta_plan_copy_semantics(arena, asked->plan) : NULL;
+    kept->step = asked->step ? atom_deep_copy(arena, asked->step) : NULL;
+    kept->state = asked->state ? atom_deep_copy(arena, asked->state) : NULL;
+    return kept->body && !asked->plan == !kept->plan &&
+        !asked->step == !kept->step && !asked->state == !kept->state ? kept : NULL;
+}
+
 static bool native_dialect_source_start(PrimeNativeWork *work, Atom *source, Atom *type,
-                                        bool owned_call) {
+                                        bool owned_call, const PettaCollection *collection) {
     NativeDialectWork *job=work->dialect;
     NativeDialectOwner *owner=job->machine;
     PrimeNativeControl *control=work->owner;
@@ -485,12 +506,21 @@ static bool native_dialect_source_start(PrimeNativeWork *work, Atom *source, Ato
     frame->space=control->space;frame->arena=control->driver.arena;
     frame->target=job->target;frame->fuel=owner->context.fuel;
     const Bindings *environment=petta_machine_pending_environment(&owner->machine);
-    frame->atom=bindings_apply_if_vars(environment,frame->arena,source);
-    if (frame->atom) frame->atom=atom_deep_copy(frame->arena,frame->atom);
+    if (collection) {
+        /* A value that a variable of the body holds stays a value: the body
+         * goes on with its variables, and with what they reach alone. */
+        frame->dialect_collection=native_dialect_keep_collection(frame->arena,collection);
+        frame->atom=frame->dialect_collection ? frame->dialect_collection->body : NULL;
+    } else {
+        frame->atom=bindings_apply_if_vars(environment,frame->arena,source);
+        if (frame->atom) frame->atom=atom_deep_copy(frame->arena,frame->atom);
+    }
     frame->dialect_source_is_call=owned_call;
     frame->etype=type ? bindings_apply_if_vars(environment,frame->arena,type) : NULL;
     if (frame->etype) frame->etype=atom_deep_copy(frame->arena,frame->etype);
-    if (!frame->atom || (type && !frame->etype) || !bindings_clone(&frame->env,environment)) {
+    if (!frame->atom || (type && !frame->etype) || !(collection
+            ? bindings_project_reachable(environment,&source,1u,&frame->env)
+            : bindings_clone(&frame->env,environment))) {
         prime_eval_stack_frame_free(frame);control->driver.capacity_blocked=true;return false;
     }
     frame->env_initialized=true;
@@ -513,8 +543,8 @@ static bool native_dialect_source_start(PrimeNativeWork *work, Atom *source, Ato
     frame->dialect_source=job;work->dialect=NULL;
     outcome_set_init(&frame->child);frame->child_initialized=true;
     prime_eval_stack_push(frame);
-    if (native_dialect_schedule_type(control,frame->space,frame->atom,frame->etype,
-            frame->fuel,&frame->env,NULL,&frame->child))
+    if (native_dialect_schedule_source(control,frame->space,frame->atom,frame->etype,
+            frame->fuel,&frame->env,NULL,frame->dialect_collection,&frame->child))
         frame->state=PRIME_EVAL_STACK_FRAME_WAIT_CALL;
     else {
         if (getenv("CETTA_PRIME_NATIVE_CONTROL_TRACE"))
@@ -686,6 +716,8 @@ static bool native_dialect_source_return(PrimeEvalStackFrame *frame, CettaCount 
     }
     child->source_return_pending=true;
     child->source_return_is_call=frame->dialect_source_is_call;
+    child->source_return_is_collection=frame->dialect_collection!=NULL;
+    child->source_return_raised=frame->dialect_source_raised;
     child->machine=owner;owner->references++;
     child->target=template->target;child->pure=template->pure;
     CettaContinuationStatus captured=cetta_continuation_capture(
@@ -714,8 +746,8 @@ static bool native_dialect_source_return(PrimeEvalStackFrame *frame, CettaCount 
 static void native_dialect_source_resume(PrimeEvalStackFrame *frame) {
     PrimeNativeControl *control=g_prime_eval_stack_driver->control;
     if (frame->state == PRIME_EVAL_STACK_FRAME_DEMAND) {
-        if (native_dialect_schedule_type(control,frame->space,frame->atom,frame->etype,
-                frame->fuel,&frame->env,NULL,&frame->child))
+        if (native_dialect_schedule_source(control,frame->space,frame->atom,frame->etype,
+                frame->fuel,&frame->env,NULL,frame->dialect_collection,&frame->child))
             frame->state=PRIME_EVAL_STACK_FRAME_WAIT_CALL;
         else control->driver.capacity_blocked=true;
         return;
@@ -779,7 +811,10 @@ static bool native_dialect_work_step(PrimeNativeWork *work) {
     }
     owner->live = job;
     if (job->source_return_pending) {
-        bool supplied = job->source_return_is_call
+        bool supplied = job->source_return_is_collection
+            ? petta_machine_supply_collection(&owner->machine,
+                job->source_value,job->source_return_raised)
+            : job->source_return_is_call
             ? petta_machine_supply_owned_call(&owner->machine,
                 job->source_value,&job->source_environment)
             : petta_machine_supply_he_source(&owner->machine,
@@ -824,6 +859,9 @@ static bool native_dialect_work_step(PrimeNativeWork *work) {
         petta_eval_machine_scope_leave(&scope);
         raised = petta_machine_last_answer_raised(&owner->machine);
     }
+    /* An error that ends a collection is raised where the collection stands,
+     * in the machine that waits for it. */
+    PrimeEvalStackFrame *asker = owner->collects ? source_sink : NULL;
     if (step == PETTA_MACHINE_STEP_ANSWER) {
         /* The destination arena owns any escaped value and binding roots;
          * retiring a transferred executor cannot retire a published answer. */
@@ -848,11 +886,12 @@ static bool native_dialect_work_step(PrimeNativeWork *work) {
             }
             answer = promoted;
         }
-        if (raised && eval_current_language_id() == CETTA_LANGUAGE_PETTA) {
+        if (raised && !asker && eval_current_language_id() == CETTA_LANGUAGE_PETTA) {
             petta_eval_raise(answer);
             control->failed = true;
         } else {
-            if (!owner->portable)
+            if (asker) asker->dialect_source_raised = raised;
+            if (!owner->portable && !asker)
                 answer = petta_flatten_closed_open_cons(control->driver.arena,answer);
             if (!petta_eval_machine_publish_answer(&owner->machine, answer, &environment,
                     control->driver.arena, job->target, NULL, true))
@@ -878,9 +917,12 @@ static bool native_dialect_work_step(PrimeNativeWork *work) {
         return false;
     Atom *source_type=NULL;
     Atom *source=petta_machine_pending_he_source(&owner->machine,&source_type);
-    if (source) return native_dialect_source_start(work,source,source_type,false);
+    if (source) return native_dialect_source_start(work,source,source_type,false,NULL);
     source=petta_machine_pending_owned_call(&owner->machine,&source_type);
-    if (source) return native_dialect_source_start(work,source,source_type,true);
+    if (source) return native_dialect_source_start(work,source,source_type,true,NULL);
+    PettaCollection collection;
+    if (petta_machine_pending_collection(&owner->machine,&collection))
+        return native_dialect_source_start(work,collection.body,NULL,true,&collection);
     if (petta_machine_external_branch_ready(&owner->machine)) {
         CettaContinuationBatch images = {0};
         CettaContinuationStatus expanded = cetta_continuation_expand(
@@ -1223,25 +1265,26 @@ static bool native_dialect_owns_call(void *raw, const Atom *expression) {
     }
     /* Keep a whole Transform invocation on the owning evaluator. Its
      * suspended producer can carry live claims and cannot be cloned
-     * into each sibling of a dialect continuation. Keep collapse/reify
-     * on the owning agenda as well so nested externalized equation choices
-     * and weighted forms are driven instead of suspending inside a private
-     * child machine. */
+     * into each sibling of a dialect continuation. PeTTa's machine leaves
+     * a collection to the agenda by its body
+     * (petta_machine_pending_collection), HE's as the call it is. */
     return eval_transform_operation(expression) ||
+        (eval_current_language_id() == CETTA_LANGUAGE_HE && expression &&
+         expression->kind==ATOM_EXPR && expression->expr.len==2u &&
+         eval_is_reify_head(atom_head_symbol_id(expression))) ||
         native_weight_form(expression) || native_interaction_form(expression) ||
         (native_control_profile_active() && space_match_where_grade(expression)) ||
-        (expression && expression->kind==ATOM_EXPR && expression->expr.len==2u &&
-         eval_is_reify_head(atom_head_symbol_id(expression))) ||
         (expression && expression->kind==ATOM_EXPR && expression->expr.len==4u &&
          atom_head_symbol_id(expression)==g_builtin_syms.match);
 }
 
-static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *space,
+static bool native_dialect_schedule_source(PrimeNativeControl *control, Space *space,
     Atom *expression, Atom *type, int fuel, const Bindings *environment,
-    const PettaPlanNode *source_plan, OutcomeSet *target) {
+    const PettaPlanNode *source_plan, const PettaCollection *collection,
+    OutcomeSet *target) {
     if (!control || !space || !expression || !environment || !target ||
         !native_dialect_admits(space, expression)) return false;
-    if (eval_current_language_id() == CETTA_LANGUAGE_HE && type) {
+    if (!collection && eval_current_language_id() == CETTA_LANGUAGE_HE && type) {
         Atom *resolved = bindings_apply_if_vars(
             environment, control->driver.arena, expression);
         if (!resolved) return false;
@@ -1251,7 +1294,7 @@ static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *spa
             return true;
         }
     }
-    if (native_dialect_owns_call(NULL,expression))
+    if (!collection && native_dialect_owns_call(NULL,expression))
         return prime_eval_stack_schedule_call(space,control->driver.arena,
             expression,type,fuel,true,-1,environment,environment,
             g_prime_need_evaluator_id,target);
@@ -1264,12 +1307,14 @@ static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *spa
     owner->control = control;
     owner->references = 1u;
     owner->portable = eval_current_language_id() == CETTA_LANGUAGE_HE;
+    owner->collects = collection != NULL;
     owner->source_expression = expression;
     *job = (NativeDialectWork){.machine=owner,.target=target,
         .pure=control->pure_authority || control->active_scoring || control->driver.pure_authority};
     *work = (PrimeNativeWork){.owner=control,.parent=control->driver.top,
         .key=control->active_key,.bound=control->active_bound,
-        .advice=control->active_advice,.scoring=control->active_scoring,.dialect=job};
+        .advice=control->active_advice,.scoring=control->active_scoring,
+        .parallel_refused=owner->collects,.dialect=job};
     owner->context = (PettaEvalMachineContext){
         .fuel=fuel,.data_ops=cetta_petta_profile_admits_data_and_as_patterns(),
         .controller_policy=CETTA_SEARCH_CONTROLLER_FIFO,.controller_admitted=true,
@@ -1277,6 +1322,7 @@ static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *spa
         .observation_contract={.demand={.completion=CETTA_OBSERVATION_COMPLETE_BAG},
             .algebra=CETTA_OBSERVATION_ALGEBRA_EXACT_OCCURRENCES},
         .semantic_authority_epoch=1u,.library_context=g_library_context,
+        .reads_weights=!owner->collects,
         .prepared_pure_cache={.root_space=space},
     };
     bool ready = cetta_control_plan_derive(owner->context.observation_contract.demand,
@@ -1328,6 +1374,7 @@ static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *spa
     host.reduce_he_call = owner->portable ? native_dialect_reduce_he_call : NULL;
     host.external_he_sources = owner->portable;
     host.owns_call = native_dialect_owns_call;
+    host.collections_apart = true;
     host.begin_relation_call = native_dialect_begin_call;
     host.record_equation_use = native_dialect_record_candidate;
     host.equation_use_merged = native_dialect_equation_use_merged;
@@ -1345,7 +1392,10 @@ static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *spa
     host.match_decisions = NULL;
     Atom *he_type = owner->portable
         ? (type ? type : atom_undefined_type(control->driver.arena)) : NULL;
-    ready = ready && (owner->portable
+    ready = ready && (collection
+        ? petta_machine_init_collection(&owner->machine,space,
+            control->driver.arena,collection,environment,&host)
+        : owner->portable
         ? (he_type && petta_machine_init_he_interpret(&owner->machine,space,
             control->driver.arena,expression,he_type,environment,&host))
         : petta_machine_init_with_plan(&owner->machine,space,
@@ -1359,6 +1409,13 @@ static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *spa
     if (prime_native_work_append(control,work)) return true;
     if (parent) parent->control_pending--;
     return false;
+}
+
+static bool native_dialect_schedule_type(PrimeNativeControl *control, Space *space,
+    Atom *expression, Atom *type, int fuel, const Bindings *environment,
+    const PettaPlanNode *source_plan, OutcomeSet *target) {
+    return native_dialect_schedule_source(control,space,expression,type,fuel,
+        environment,source_plan,NULL,target);
 }
 
 static bool native_dialect_schedule(PrimeNativeControl *control, Space *space,

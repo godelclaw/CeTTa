@@ -931,6 +931,7 @@
   (query-head __cetta_lib_list_group_sums relational-query)
   (query-head __cetta_lib_list_group_sums_blocks relational-query)
   (query-head __cetta_lib_list_factorize relational-query)
+  (query-head __cetta_lib_list_gather relational-query)
   (query-head tensor:from-coo relational-query)
   (query-head tensor:from-coordinates relational-query)
   (query-head tensor:inspect relational-query)

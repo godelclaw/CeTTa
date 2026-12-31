@@ -5501,19 +5501,16 @@ PettaSpecializeResult petta_specializer_prepare_call(
 }
 
 static SymbolId petta_mutated_source_head(Atom *atom) {
-    if (!atom || atom->kind != ATOM_EXPR ||
-        atom->expr.len != 3u)
-        return SYMBOL_ID_NONE;
-    if (atom_is_symbol_id(
-            atom->expr.elems[0],
-            g_builtin_syms.equals)) {
-        Atom *lhs = atom->expr.elems[1];
+    Atom *lhs = NULL;
+    if (space_equation_view(atom, true, &lhs, NULL, NULL))
         return lhs && lhs->kind == ATOM_EXPR &&
                lhs->expr.len > 0u &&
                lhs->expr.elems[0]->kind == ATOM_SYMBOL
             ? atom_symbol_current_id(lhs->expr.elems[0])
             : SYMBOL_ID_NONE;
-    }
+    if (!atom || atom->kind != ATOM_EXPR ||
+        atom->expr.len != 3u)
+        return SYMBOL_ID_NONE;
     if (atom_is_symbol_id(
             atom->expr.elems[0],
             g_builtin_syms.colon) &&
@@ -5752,10 +5749,8 @@ void petta_specializer_note_mutation(
     /* An equation whose head is not a symbol may run for a call of any head,
      * so no specialization knows any more that a callee it calls directly
      * raises nothing. */
-    bool open_equation =
-        source == SYMBOL_ID_NONE && atom && atom->kind == ATOM_EXPR &&
-        atom->expr.len == 3u &&
-        atom_is_symbol_id(atom->expr.elems[0], g_builtin_syms.equals);
+    bool open_equation = source == SYMBOL_ID_NONE &&
+        space_equation_view(atom, true, NULL, NULL, NULL);
     if (!space || (source == SYMBOL_ID_NONE && !open_equation))
         return;
     petta_specializer_invalidate(space, source, open_equation);

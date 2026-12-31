@@ -34495,6 +34495,85 @@ test-first-answers-scaling: $(BIN) tests/support/check_first_answers_scaling.py
 
 SUITE_ASYMPTOTIC_GATES += test-first-answers-scaling
 
+.PHONY: test-weighted-rules-elsewhere
+# A weighted rule costs a program nothing where the program doesn't call it:
+# the same work and the same answers as beside a rule without a weight.
+test-weighted-rules-elsewhere: $(BIN) tests/support/check_weighted_rules_elsewhere.py
+	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_weighted_rules_elsewhere.py ./$(BIN)
+
+SUITE_ASYMPTOTIC_GATES += test-weighted-rules-elsewhere
+
+.PHONY: test-weights-in-programs
+# Every answer has the weights that were met on its own way, each once for
+# every time it was met; a step of a fold or of a map runs with all that is
+# written in it; an argument with a weight is the argument; and what a nested
+# run binds reaches whoever reads it.  The same on every route.
+WEIGHTS_IN_PROGRAMS_V1 = petta/fold_steps he/fold_steps \
+	petta/weights_of_each_answer he/weights_of_each_answer \
+	he/weighted_arguments he/bindings_of_nested_runs \
+	$(if $(filter 1,$(ENABLE_LANG_PRIME)),prime/fold_steps prime/weights_of_each_answer)
+SUITE_CORRECTNESS_GATES += test-weights-in-programs
+test-weights-in-programs: $(BIN) $(WEIGHTS_IN_PROGRAMS_V1:%=tests/%.metta) \
+		$(WEIGHTS_IN_PROGRAMS_V1:%=tests/%.expected)
+	@set -eu -o pipefail; \
+	for program in $(WEIGHTS_IN_PROGRAMS_V1); do \
+		case $$program in \
+		petta/*) lang=petta; profile="--profile extended" ;; \
+		he/*) lang=he; profile="--profile extended" ;; \
+		prime/*) lang=prime; profile="" ;; \
+		esac; \
+		for route in "" CETTA_PREPARED_PURE_REFERENCE=1 CETTA_HE_SHARED_EXECUTION=0 \
+				CETTA_PREPARED_PURE_NATIVE=eager \
+				"CETTA_OPEN_EQUATIONS_REFERENCE=1 CETTA_PREPARED_PURE_REFERENCE=1"; do \
+			env $$route $(CETTA_BIN_INVOKE) --lang $$lang $$profile tests/$$program.metta \
+				| sh tests/support/answers_agree.sh $$lang tests/$$program.metta \
+					tests/$$program.expected ./$(BIN) --lang $$lang $$profile; \
+		done; \
+	done; \
+	echo 'PASS: each answer has its own weights, and what is written runs where it stands'
+
+.PHONY: test-weighted-programs
+# Random programs with weighted rules, against a small evaluator of their own:
+# a reading gives each answer with the weights of its way, an ordinary run the
+# plain answers.
+test-weighted-programs: $(BIN) tests/support/check_weighted_programs.py
+	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_weighted_programs.py --cetta ./$(BIN)
+
+SUITE_CORRECTNESS_GATES += test-weighted-programs
+
+.PHONY: test-weights-library
+# (library weights): sums, best ways, steps, shares, means and rankings of
+# weighted answers, against exact arithmetic outside the engine, by hand and
+# at random, and over thousands of answers.
+test-weights-library: $(BIN) tests/support/check_weights.py lib/weights.metta \
+		lib/petta/weights.metta lib/prime/weights.metta
+	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_weights.py --cetta ./$(BIN)
+
+SUITE_CORRECTNESS_GATES += test-weights-library
+
+.PHONY: test-weights-beside-terms
+# One walk with weighted steps, as a layer over a language, as a language of its
+# own and as rules of MeTTa: each way to an end weighs the same in all three.
+test-weights-beside-terms: $(BIN) examples/tcalc_weights.metta examples/tcalc_weights.expected \
+		examples/Weights.module
+	@mkdir -p runtime
+	@$(CETTA_BIN_INVOKE) --no-results --profile extended --lang petta examples/tcalc_weights.metta \
+		> runtime/tcalc_weights.out
+	@diff -u examples/tcalc_weights.expected runtime/tcalc_weights.out
+	@echo 'PASS: a weight beside a term, as a layer, as a language and as rules'
+
+SUITE_CORRECTNESS_GATES += test-weights-beside-terms
+
+.PHONY: test-held-lists-growth
+# A query that holds a list while it gives many answers costs each answer
+# once, whatever holds the list and also where weights are read; so do the
+# sums of weighted answers, inside each other too.
+test-held-lists-growth: $(BIN) tests/support/check_held_lists_growth.py \
+		tests/support/instruction_count.py
+	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_held_lists_growth.py ./$(BIN)
+
+SUITE_ASYMPTOTIC_GATES += test-held-lists-growth
+
 .PHONY: test-he-value-marks
 # HE's evaluated marks on every route that answers an HE call: a value read
 # again after a rule for one of its parts appears keeps the marks HE's
@@ -52529,7 +52608,7 @@ LIBRARY_PETTA_SPELLING_SOURCES_V1 = lib_ast lib_lbnf lib_module lib_tensor list 
 	math seal syntax binary heap work dag tcalc oslf collection_ingress collection_keys \
 	system fs host_io chroma sqlite shell durable crypto toml tar yaml embedding \
 	postings_descriptors tensor tensor_descriptors holkernel mm0kernel megalodon megalodon_equations \
-	receiver article checker let-laws
+	receiver article checker let-laws weights
 LIBRARY_PRIME_SPELLING_SOURCES_V1 = lib_tensor math syntax binary heap work dag tcalc oslf \
 	host_io chroma crypto toml tar yaml holkernel mm0kernel \
 	outcome_compile outcome_kernel outcome_kernel_expansion

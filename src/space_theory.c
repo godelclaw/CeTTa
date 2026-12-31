@@ -71,6 +71,18 @@ SpaceTheoryAtomKind space_theory_classify_atom(
     return SPACE_THEORY_ATOM_DATA;
 }
 
+SpaceTheoryAtomKind space_theory_classify_row(
+        const Space *s, const Atom *row, SymbolId *head_out,
+        bool *compound_subject_out) {
+    SpaceTheoryAtomKind kind =
+        space_theory_classify_atom(row, head_out, compound_subject_out);
+    if (kind != SPACE_THEORY_ATOM_DATA || !space_row_is_weighted_rule(s, row))
+        return kind;
+    if (head_out)
+        *head_out = atom_head_symbol_id(row->expr.elems[1]);
+    return SPACE_THEORY_ATOM_DEFINITION;
+}
+
 SpaceTheoryAtomKind space_theory_classify_header(
         const TermUniverse *u, AtomId id, const CettaTermHdr *hdr,
         SymbolId *target_head_out, bool *is_open_out) {
@@ -110,6 +122,9 @@ SpaceTheoryAtomKind space_theory_classify_header(
         return SPACE_THEORY_ATOM_DATA;
     }
     SpaceTheoryAtomKind kind = space_theory_classify_head_arity(head, arity);
+    if (__builtin_expect(u->weighted_rules, 0) &&
+        kind == SPACE_THEORY_ATOM_DATA && space_graded_equation_id(u, id))
+        kind = SPACE_THEORY_ATOM_DEFINITION;
     switch (kind) {
     case SPACE_THEORY_ATOM_DATA:
         if (target_head_out)
@@ -729,6 +744,11 @@ static void head_clocks_note_atom_id(struct SpaceHeadClocks *clocks,
             SpaceTheoryAtomKind kind = space_theory_classify_header(
                 u, id, hdr, &target_head, &is_open);
             head_clocks_apply_classified(clocks, kind, target_head, is_open);
+            /* A query for data may ask for rules with a weight as they are. */
+            if (kind == SPACE_THEORY_ATOM_DEFINITION &&
+                (hdr->aux32 & CETTA_TERM_HDR_DATA_MASK) > 3u)
+                head_clocks_apply_classified(clocks, SPACE_THEORY_ATOM_DATA,
+                                             hdr->sym_or_head, false);
             return;
         }
         if (!atom)
@@ -737,7 +757,10 @@ static void head_clocks_note_atom_id(struct SpaceHeadClocks *clocks,
     if (atom) {
         SymbolId target_head = SYMBOL_ID_NONE;
         SpaceTheoryAtomKind kind =
-            space_theory_classify_atom(atom, &target_head, NULL);
+            space_theory_classify_row(source, atom, &target_head, NULL);
+        if (kind == SPACE_THEORY_ATOM_DEFINITION && atom->expr.len > 3u)
+            head_clocks_apply_classified(clocks, SPACE_THEORY_ATOM_DATA,
+                                         atom_head_symbol_id(atom), false);
         bool is_open = false;
         if (kind == SPACE_THEORY_ATOM_DATA) {
             is_open = atom_is_outer_open(atom);
@@ -1307,7 +1330,7 @@ static bool space_own_atoms_touch_head(const Space *s, SymbolId head,
         }
         SymbolId atom_head = SYMBOL_ID_NONE;
         SpaceTheoryAtomKind kind =
-            space_theory_classify_atom(atom, &atom_head, NULL);
+            space_theory_classify_row(s, atom, &atom_head, NULL);
         switch (kind) {
         case SPACE_THEORY_ATOM_DATA:
             if ((roles & SPACE_THEORY_ROLE_DATA) != 0u &&
@@ -1315,6 +1338,11 @@ static bool space_own_atoms_touch_head(const Space *s, SymbolId head,
                 return true;
             break;
         case SPACE_THEORY_ATOM_DEFINITION:
+            /* A rule with a weight is data under its own first word as well. */
+            if (atom->expr.len > 3u && (roles & SPACE_THEORY_ROLE_DATA) != 0u &&
+                space_theory_data_atom_head(atom) == head)
+                return true;
+            /* fall through */
         case SPACE_THEORY_ATOM_DIRECTIONAL_DEFINITION:
             if ((roles & SPACE_THEORY_ROLE_RULES) != 0u &&
                 (atom_head == head || atom_head == SYMBOL_ID_NONE))
@@ -1412,7 +1440,7 @@ static bool space_own_atoms_touch_head_set(const Space *s,
         }
         SymbolId atom_head = SYMBOL_ID_NONE;
         SpaceTheoryAtomKind kind =
-            space_theory_classify_atom(atom, &atom_head, NULL);
+            space_theory_classify_row(s, atom, &atom_head, NULL);
         switch (kind) {
         case SPACE_THEORY_ATOM_DATA:
             if ((roles & SPACE_THEORY_ROLE_DATA) != 0u &&
@@ -1421,6 +1449,11 @@ static bool space_own_atoms_touch_head_set(const Space *s,
                 return true;
             break;
         case SPACE_THEORY_ATOM_DEFINITION:
+            if (atom->expr.len > 3u && (roles & SPACE_THEORY_ROLE_DATA) != 0u &&
+                space_head_set_contains(sorted_heads, head_count,
+                                        space_theory_data_atom_head(atom)))
+                return true;
+            /* fall through */
         case SPACE_THEORY_ATOM_DIRECTIONAL_DEFINITION:
             if ((roles & SPACE_THEORY_ROLE_RULES) != 0u &&
                 (atom_head == SYMBOL_ID_NONE ||
@@ -1932,9 +1965,14 @@ bool space_theory_atom_check_head_seal(
     AuthorityCheck check = {target, offered_facet, reason_out};
     SymbolId atom_head = SYMBOL_ID_NONE;
     SpaceTheoryAtomKind kind =
-        space_theory_classify_atom(atom, &atom_head, NULL);
+        space_theory_classify_row(target, atom, &atom_head, NULL);
     switch (kind) {
     case SPACE_THEORY_ATOM_DEFINITION:
+        if (atom->expr.len > 3u &&
+            !check_one_head(target, space_theory_data_atom_head(atom),
+                            offered_facet, reason_out))
+            return false;
+        /* fall through */
     case SPACE_THEORY_ATOM_DIRECTIONAL_DEFINITION:
     case SPACE_THEORY_ATOM_TYPE_ASSIGNMENT:
         if (atom_head != SYMBOL_ID_NONE) {

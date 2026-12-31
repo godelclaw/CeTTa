@@ -8434,8 +8434,16 @@ static void eq_index_init(EqIndex *idx) {
     eq_bucket_init(&idx->wildcard);
     space_head_chains_init(&idx->head_occurrences);
     idx->directional = NULL;
+    idx->graded = NULL;
     idx->directional_present = false;
     idx->retired = 0u;
+}
+
+static void space_head_chains_release(SpaceHeadChains **chains) {
+    if (!*chains) return;
+    space_head_chains_free(*chains);
+    free(*chains);
+    *chains = NULL;
 }
 
 static void eq_index_free(EqIndex *idx) {
@@ -8447,11 +8455,19 @@ static void eq_index_free(EqIndex *idx) {
     }
     eq_bucket_free(&idx->wildcard);
     space_head_chains_free(&idx->head_occurrences);
-    if (idx->directional) {
-        space_head_chains_free(idx->directional);
-        free(idx->directional);
-        idx->directional = NULL;
+    space_head_chains_release(&idx->directional);
+    space_head_chains_release(&idx->graded);
+}
+
+/* File an occurrence in chains that exist only with their first member. */
+static void space_head_chains_append_first(SpaceHeadChains **chains, SymbolId head,
+                                           CettaIndex position, AtomId atom_id) {
+    if (!*chains) {
+        *chains = cetta_malloc(sizeof(**chains));
+        if (!*chains) return;
+        space_head_chains_init(*chains);
     }
+    space_head_chains_append(*chains, head, position, atom_id);
 }
 
 static void eq_index_note_directional_occurrence(
@@ -8467,14 +8483,8 @@ static void eq_index_note_directional_occurrence(
     CettaRuleDescriptor rule;
     if (!cetta_rule_view(atom, CETTA_RULE_SYNTAX_DIRECTIONAL, &rule)) return;
     idx->directional_present = true;
-    if (!idx->directional) {
-        idx->directional = cetta_malloc(sizeof(*idx->directional));
-        if (!idx->directional)
-            return;
-        space_head_chains_init(idx->directional);
-    }
-    space_head_chains_append(idx->directional, eq_head_symbol(rule.head),
-                             position, atom_id);
+    space_head_chains_append_first(&idx->directional, eq_head_symbol(rule.head),
+                                   position, atom_id);
 }
 
 /* HEAD's bucket, the buckets made with the index's first equation with a
@@ -9931,6 +9941,8 @@ static void space_term_universe_roots(const TermUniverse *universe,
     space_visit_head_chain_ids(&eq->head_occurrences, visit, visit_context);
     if (eq->directional)
         space_visit_head_chain_ids(eq->directional, visit, visit_context);
+    if (eq->graded)
+        space_visit_head_chain_ids(eq->graded, visit, visit_context);
     space_visit_head_chain_ids(&space->native.ty_idx.chains, visit,
                                visit_context);
     /* A map's keys: some are entries no atom holds (space_map.h). */
@@ -10273,6 +10285,9 @@ static void space_note_released(Space *s, CettaCount occurrence_count) {
 typedef struct {
     AtomId id;
     Atom **copies;  /* one per copy held, in the order added; NULL: none */
+    /* Of a rule with a weight, beside each copy the ordinary rule that it
+     * stands for; NULL for any other term. */
+    Atom **ordinary;
     CettaIndex len, cap;
     /* Every copy's decoration has the same evidence. */
     bool uniform;
@@ -10390,7 +10405,11 @@ static CettaIndex space_decorations_copies_held(const Space *s, AtomId id,
     return held;
 }
 
-static bool space_decorated_term_push(SpaceDecoratedTerm *term, Atom *copy) {
+static Atom *space_plain_rule_view(Arena *arena, Atom *row);
+
+static bool space_decorated_term_push(struct SpaceDecorations *d,
+                                      SpaceDecoratedTerm *term, Atom *copy) {
+    Atom *ordinary = copy ? space_plain_rule_view(&d->arena, copy) : NULL;
     if (term->len == term->cap) {
         CettaIndex cap = term->cap ? term->cap * 2u : 4u;
         if (cap < term->cap || cap > SIZE_MAX / sizeof(Atom *))
@@ -10399,8 +10418,21 @@ static bool space_decorated_term_push(SpaceDecoratedTerm *term, Atom *copy) {
         if (!grown)
             return false;
         term->copies = grown;
+        if (term->ordinary) {
+            grown = realloc(term->ordinary, (size_t)cap * sizeof(*grown));
+            if (!grown)
+                return false;
+            term->ordinary = grown;
+        }
         term->cap = cap;
     }
+    if (ordinary && !term->ordinary) {
+        term->ordinary = calloc((size_t)term->cap, sizeof(*term->ordinary));
+        if (!term->ordinary)
+            return false;
+    }
+    if (term->ordinary)
+        term->ordinary[term->len] = ordinary;
     if (term->len > 0u)
         term->uniform = term->uniform &&
             space_decorations_same_evidence(term->copies[0], copy);
@@ -10417,6 +10449,7 @@ static void space_decorations_drop(Space *s, AtomId id) {
         return;
     size_t index = *slot - 1u;
     free(d->terms[index].copies);
+    free(d->terms[index].ordinary);
     /* Linear probing's deletion: later entries of the run move back. */
     size_t hole = (size_t)(slot - d->slots);
     for (size_t i = (hole + 1u) & d->slot_mask; d->slots[i] != 0u;
@@ -10440,8 +10473,10 @@ static void space_decorations_free(Space *s) {
     struct SpaceDecorations *d = s->native.decorations;
     if (!d)
         return;
-    for (size_t i = 0u; i < d->len; i++)
+    for (size_t i = 0u; i < d->len; i++) {
         free(d->terms[i].copies);
+        free(d->terms[i].ordinary);
+    }
     free(d->terms);
     free(d->slots);
     arena_free(&d->arena);
@@ -10539,41 +10574,44 @@ static __attribute__((noinline)) void space_decorations_note_hold(
         CettaIndex before = incoming && fresh
             ? 1u : space_decorations_copies_held(s, id, through);
         for (CettaIndex i = 1u; i < before; i++) {
-            if (!space_decorated_term_push(term, NULL)) {
+            if (!space_decorated_term_push(s->native.decorations, term, NULL)) {
                 space_decorations_drop(s, id);
                 return;
             }
         }
     }
-    if (!space_decorated_term_push(term, copy))
+    if (!space_decorated_term_push(s->native.decorations, term, copy))
         space_decorations_drop(s, id);
 }
 
 /* The decoration of the copy of ID the space's own storage holds at its
  * position LOCAL, or NULL: the term's decoration when its copies carry the
- * same evidence, else the one of that copy's rank among the copies. */
+ * same evidence, else the one of that copy's rank among the copies.  Of a
+ * rule with a weight, ORDINARY asks for the rule it stands for. */
 static Atom *space_decoration_local(const Space *s, CettaIndex local,
-                                    AtomId id) {
+                                    AtomId id, bool ordinary) {
     if (!s->native.decorations || id == CETTA_ATOM_ID_NONE ||
         space_local_get_atom_id_at64(s, local) != id)
         return NULL;
     SpaceDecoratedTerm *term = space_decorations_find(s, id);
-    if (!term || term->len == 0u)
+    if (!term || term->len == 0u || (ordinary && !term->ordinary))
         return NULL;
+    Atom **copies = ordinary ? term->ordinary : term->copies;
     if (term->uniform)
-        return term->copies[0];
+        return copies[0];
     CettaIndex rank = 0u;
     for (CettaIndex at = 0u; at < local; at++)
         if (space_local_get_atom_id_at64(s, at) == id)
             rank++;
-    return rank < term->len ? term->copies[rank] : NULL;
+    return rank < term->len ? copies[rank] : NULL;
 }
 
 /* The decoration of the copy at the space's logical position INDEX, owned by
  * the space that holds the copy (it lasts as long as that space), or NULL.
  * An overlay's positions below its base's visible length are its base's
  * copies, read where the base holds them. */
-static Atom *space_decoration_view(const Space *s, CettaIndex index, AtomId id) {
+static Atom *space_decoration_view_as(const Space *s, CettaIndex index, AtomId id,
+                                      bool ordinary) {
     while (s && space_has_overlay_base(s)) {
         CettaCount base_visible = space_overlay_visible_base_count(s);
         if (index >= base_visible) {
@@ -10586,7 +10624,11 @@ static Atom *space_decoration_view(const Space *s, CettaIndex index, AtomId id) 
         s = s->overlay_base;
         index = raw;
     }
-    return s ? space_decoration_local(s, index, id) : NULL;
+    return s ? space_decoration_local(s, index, id, ordinary) : NULL;
+}
+
+static Atom *space_decoration_view(const Space *s, CettaIndex index, AtomId id) {
+    return space_decoration_view_as(s, index, id, false);
 }
 
 Atom *space_decoration_of_term(const Space *s, AtomId id, CettaIndex rank,
@@ -10738,7 +10780,7 @@ void space_decorations_copy_view(Space *dst, const Space *src) {
             Atom *copy = source->copies[c]
                 ? atom_deep_copy(arena, source->copies[c]) : NULL;
             if ((source->copies[c] && !copy) ||
-                !space_decorated_term_push(term, copy)) {
+                !space_decorated_term_push(dst->native.decorations, term, copy)) {
                 space_decorations_drop(dst, source->id);
                 break;
             }
@@ -10785,7 +10827,7 @@ void space_decorations_restore(Space *s, struct SpaceDecorations *taken) {
         }
         bool ok = true;
         while (ok && term->len < count)
-            ok = space_decorated_term_push(term, NULL);
+            ok = space_decorated_term_push(taken, term, NULL);
         if (!ok) {
             space_decorations_drop(s, term->id);
             continue;
@@ -11637,9 +11679,11 @@ static void space_dense_count_occurrence(struct SpaceDense *dense, SymbolId head
 }
 
 /* A new entry for HEAD, counting, with no relation yet; NULL without
- * room. */
+ * room, and for rules with a weight: a relation holds data, never rules. */
 static SpaceDenseHead *space_dense_entry_new(Space *s, SymbolId head,
                                              AtomId head_id) {
+    if (s->native.universe->weighted_rules && head == space_weighted_rule_form())
+        return NULL;
     struct SpaceDense *dense = s->native.dense;
     if (!dense) {
         dense = calloc(1u, sizeof(*dense));
@@ -16597,6 +16641,9 @@ typedef struct {
     SymbolTable *table;
     uint64_t instance;
     SymbolId equation, where, attach, admit;
+    /* The variable that takes a weight nobody reads. No program can write
+     * this name. */
+    SymbolId dropped;
 } SpaceGradeSymbols;
 static __thread SpaceGradeSymbols space_grade_ids;
 
@@ -16605,19 +16652,37 @@ static const SpaceGradeSymbols *space_grade_symbols(void) {
     if (space_grade_ids.table != g_symbols || space_grade_ids.instance != instance) {
         space_grade_ids = (SpaceGradeSymbols){.table=g_symbols, .instance=instance};
         if (g_symbols) {
-            space_grade_ids.equation = symbol_intern_cstr(g_symbols, "=w");
-            space_grade_ids.where = symbol_intern_cstr(g_symbols, "where");
-            space_grade_ids.attach = symbol_intern_cstr(g_symbols, "weight:where");
+            space_grade_ids.equation = symbol_intern_own(g_symbols, "=w");
+            space_grade_ids.where = symbol_intern_own(g_symbols, "where");
+            space_grade_ids.attach = symbol_intern_own(g_symbols, "weight:where");
             space_grade_ids.admit = symbol_intern_cstr(g_symbols, "admit");
+            space_grade_ids.dropped = symbol_intern_cstr(g_symbols, "dropped weight");
         }
     }
     return &space_grade_ids;
+}
+
+bool space_weights_are_spelled(void) {
+    const SpaceGradeSymbols *ids = space_grade_symbols();
+    return symbol_is_spelled(g_symbols, ids->equation) ||
+        symbol_is_spelled(g_symbols, ids->where) ||
+        symbol_is_spelled(g_symbols, ids->attach);
 }
 
 Atom *space_grade_admission_predicate(const Atom *descriptor) {
     return descriptor && descriptor->kind == ATOM_EXPR && descriptor->expr.len == 2u &&
         atom_is_symbol_id(descriptor->expr.elems[0], space_grade_symbols()->admit)
         ? descriptor->expr.elems[1] : NULL;
+}
+
+Atom *space_unweighted(Atom *atom) {
+    SymbolId attach = space_grade_symbols()->attach;
+    while (atom->kind == ATOM_EXPR &&
+           (atom->expr.len == 3u ||
+            (atom->expr.len == 4u && space_grade_admission_predicate(atom->expr.elems[3]))) &&
+           atom_is_symbol_id(atom->expr.elems[0], attach))
+        atom = atom->expr.elems[1];
+    return atom;
 }
 
 static bool space_where_clause(const Atom *clause, Atom **grade, Atom **admission) {
@@ -16672,6 +16737,67 @@ Atom *space_equation_execution_view(Arena *arena, Atom *row) {
     Atom *body[] = {atom_symbol_id(arena, space_grade_symbols()->attach), rhs, grade, admission};
     Atom *equation[] = {atom_symbol_id(arena, g_builtin_syms.equals), lhs,
                        atom_expr(arena, body, admission ? 4u : 3u)};
+    return atom_expr(arena, equation, 3u);
+}
+
+static uint64_t space_greatest_var_base(const Atom *atom) {
+    if (!atom || !atom_has_vars(atom)) return 0u;
+    if (atom->kind == ATOM_VAR) return atom->var_id.base;
+    uint64_t greatest = 0u;
+    for (CettaExprIndex i = 0u; atom->kind == ATOM_EXPR && i < atom->expr.len; i++) {
+        uint64_t base = space_greatest_var_base(atom->expr.elems[i]);
+        if (base > greatest) greatest = base;
+    }
+    return greatest;
+}
+
+/* The ordinary rule that a weighted ROW stands for where nobody reads its
+ * weight. The weight is still evaluated, for a rule whose weight has no value
+ * has no answer, and then dropped; a value needs no evaluation. */
+static Atom *space_plain_rule_view(Arena *arena, Atom *row) {
+    Atom *lhs, *rhs, *grade, *admission;
+    if (!space_equation_parts(row, true, &lhs, &rhs, &grade, &admission) || !grade)
+        return NULL;
+    if (admission) return space_equation_execution_view(arena, row);
+    if (grade->kind != ATOM_GROUNDED) {
+        uint64_t greatest = space_greatest_var_base(row);
+        Atom *dropped = atom_var_with_spelling(arena, space_grade_symbols()->dropped,
+            var_id_from_base(greatest < VAR_BASE_ADDED ? VAR_BASE_ADDED + greatest : greatest + 1u));
+        Atom *body[] = {atom_symbol_id(arena, g_builtin_syms.let), dropped, grade, rhs};
+        rhs = atom_expr(arena, body, 4u);
+    }
+    Atom *equation[] = {atom_symbol_id(arena, g_builtin_syms.equals), lhs, rhs};
+    return atom_expr(arena, equation, 3u);
+}
+
+Atom *space_weighted_body(const Atom *rhs) {
+    if (!rhs || rhs->kind != ATOM_EXPR || (rhs->expr.len != 3u && rhs->expr.len != 4u))
+        return NULL;
+    Atom **parts = rhs->expr.elems;
+    if (rhs->expr.len == 4u && atom_is_symbol_id(parts[0], g_builtin_syms.let))
+        return parts[1]->kind == ATOM_VAR &&
+            parts[1]->symbol_number == space_grade_symbols()->dropped ? parts[3] : NULL;
+    return atom_is_symbol_id(parts[0], space_grade_symbols()->attach) ? parts[1] : NULL;
+}
+
+Atom *space_weighted_rule_as(Arena *arena, Atom *row, Atom *plain) {
+    Atom *lhs, *rhs, *grade, *admission;
+    if (!space_equation_parts(row, true, NULL, NULL, &grade, &admission) || !grade ||
+        !space_equation_parts(plain, false, &lhs, &rhs, NULL, NULL))
+        return NULL;
+    Atom *body = rhs;
+    if (admission) {
+        if (!space_weighted_body(rhs)) return NULL;
+        return plain;
+    }
+    if (grade->kind != ATOM_GROUNDED) {
+        body = space_weighted_body(rhs);
+        if (!body || rhs->expr.len != 4u) return NULL;
+        grade = rhs->expr.elems[2];
+    }
+    Atom *weighted[] = {atom_symbol_id(arena, space_grade_symbols()->attach), body, grade};
+    Atom *equation[] = {atom_symbol_id(arena, g_builtin_syms.equals), lhs,
+                        atom_expr(arena, weighted, 3u)};
     return atom_expr(arena, equation, 3u);
 }
 
@@ -16730,6 +16856,33 @@ bool space_graded_equation_id(const TermUniverse *universe, AtomId id) {
     return tu_kind(universe, admission) == ATOM_EXPR &&
         tu_arity(universe, admission) == 2u &&
         tu_head_sym(universe, admission) == ids->admit;
+}
+
+bool space_weighted_rule_row(const TermUniverse *universe, const Atom *row) {
+    return universe && universe->weighted_rules &&
+        row && row->kind == ATOM_EXPR &&
+        (row->expr.len == 4u || row->expr.len == 5u) &&
+        space_atom_is_graded((Atom *)row);
+}
+
+bool space_row_is_weighted_rule(const Space *s, const Atom *row) {
+    return s && space_weighted_rule_row(s->native.universe, row);
+}
+
+SymbolId space_weighted_rule_form(void) {
+    return space_grade_symbols()->equation;
+}
+
+bool space_atom_may_be_weighted_rule(const Atom *atom) {
+    if (atom->expr.len != 4u && atom->expr.len != 5u) return false;
+    SymbolId head = atom_head_symbol_id(atom);
+    if (head == space_weighted_rule_form()) return true;
+    if (head != g_builtin_syms.equals || atom->expr.len != 4u) return false;
+    const Atom *clause = atom->expr.elems[3];
+    if (clause->kind == ATOM_VAR) return true;
+    if (clause->kind != ATOM_EXPR || clause->expr.len == 0u) return false;
+    return clause->expr.elems[0]->kind == ATOM_VAR ||
+        atom_is_symbol_id(clause->expr.elems[0], space_grade_symbols()->where);
 }
 
 static bool space_atom_id_is_graded(const Space *s, AtomId id, Atom *atom) {
@@ -16962,11 +17115,12 @@ static SpaceDispatchRetention space_transport_dispatch_coordinates(
                 s->native.eq_idx.head_occurrences.len, source_len, target_len,
                 coordinates, erased))
             retained.equations = false;
-        const SpaceHeadChains *directional = s->native.eq_idx.directional;
-        if (retained.equations && directional &&
-            !space_transport_dispatch_bucket(directional->atom_indices,
-                directional->len, source_len, target_len, coordinates, erased))
-            retained.equations = false;
+        const SpaceHeadChains *others[] = {s->native.eq_idx.directional, s->native.eq_idx.graded};
+        for (size_t i = 0u; i < sizeof(others) / sizeof(*others); i++)
+            if (retained.equations && others[i] &&
+                !space_transport_dispatch_bucket(others[i]->atom_indices,
+                    others[i]->len, source_len, target_len, coordinates, erased))
+                retained.equations = false;
     }
     if (retained.declarations &&
         !space_transport_dispatch_bucket(
@@ -17345,6 +17499,7 @@ static bool space_rows_define_nothing(Space *s) {
     return !s->native.eq_idx_dirty && !s->native.ty_idx_dirty &&
         !equations->buckets && equations->wildcard.len == 0u &&
         equations->head_occurrences.len == 0u && !equations->directional_present &&
+        !s->native.has_graded_equations &&
         types->chains.len == 0u && !types->has_open_occurrences;
 }
 
@@ -18923,11 +19078,12 @@ void space_storage_census(const Space *s, CettaStorageCensus *c) {
     space_waiting_storage_census(s, c);
     space_copies_storage_census(s, c);
     space_head_chains_storage_census(&s->native.eq_idx.head_occurrences, c);
-    if (s->native.eq_idx.directional) {
-        cetta_storage_object(c, s->native.eq_idx.directional,
-            sizeof(*s->native.eq_idx.directional), CETTA_STORAGE_BLOCK);
-        space_head_chains_storage_census(s->native.eq_idx.directional, c);
-    }
+    const SpaceHeadChains *others[] = {s->native.eq_idx.directional, s->native.eq_idx.graded};
+    for (size_t i = 0u; i < sizeof(others) / sizeof(*others); i++)
+        if (others[i]) {
+            cetta_storage_object(c, others[i], sizeof(*others[i]), CETTA_STORAGE_BLOCK);
+            space_head_chains_storage_census(others[i], c);
+        }
     cetta_storage_array(c, s->native.eq_idx.buckets,
         s->native.eq_idx.buckets ? EQ_INDEX_BUCKETS : 0u,
         sizeof(*s->native.eq_idx.buckets), 0u);
@@ -19393,6 +19549,66 @@ static Atom *space_rule_atom_at64(const Space *s, CettaIndex idx) {
                                 space_get_at64(s, idx));
 }
 
+static AtomId space_plain_rule_id(Space *s, Atom *weighted);
+
+/* The ordinary rule that the weighted ROW at logical index IDX stands for,
+ * as the index of the space that holds the row files it. */
+static __attribute__((noinline)) Atom *space_plain_rule_at64(
+        const Space *s, CettaIndex idx, Atom *row) {
+    while (space_has_overlay_base(s)) {
+        CettaCount shown = space_overlay_visible_base_count(s);
+        if (idx >= shown) {
+            idx -= shown;
+            break;
+        }
+        CettaIndex raw = 0u;
+        if (!space_overlay_visible_base_raw_index(s, idx, &raw))
+            return NULL;
+        s = s->overlay_base;
+        idx = raw;
+    }
+    Space *holder = (Space *)s;
+    ensure_eq_index(holder);
+    const EqIndex *index = &holder->native.eq_idx;
+    Atom *lhs = NULL;
+    if (!space_equation_view(row, true, &lhs, NULL, NULL))
+        return NULL;
+    SymbolId head = eq_head_symbol(lhs);
+    const EqBucket *bucket = head == SYMBOL_ID_NONE ? &index->wildcard
+        : index->buckets ? &index->buckets[symbol_hash(head)] : NULL;
+    CettaIndex slot = space_has_marks(s) ? space_marks_select(s, idx) : idx;
+    CettaIndex low = 0u;
+    CettaIndex high = bucket && !holder->native.eq_idx_dirty ? bucket->len : 0u;
+    while (low < high) {
+        CettaIndex middle = low + (high - low) / 2u;
+        if (bucket->atom_indices[middle] < slot)
+            low = middle + 1u;
+        else
+            high = middle;
+    }
+    AtomId plain = bucket && !holder->native.eq_idx_dirty && low < bucket->len &&
+            bucket->atom_indices[low] == slot
+        ? bucket->atom_ids[low] : space_plain_rule_id(holder, row);
+    return plain != CETTA_ATOM_ID_NONE
+        ? term_universe_get_pinned_atom(s->native.universe, plain) : NULL;
+}
+
+/* The ROW at logical index IDX as a reader of ordinary rules sees it. */
+static inline Atom *space_ordinary_row_at64(const Space *s, CettaIndex idx, Atom *row) {
+    return row && row->kind == ATOM_EXPR &&
+            (row->expr.len == 4u || row->expr.len == 5u) &&
+            space_reads_weights_apart(s) && space_atom_is_graded(row)
+        ? space_plain_rule_at64(s, idx, row) : row;
+}
+
+Atom *space_ordinary_rule(Space *s, Atom *row) {
+    if (!space_reads_weights_apart(s) || !space_atom_is_graded(row))
+        return row;
+    AtomId plain = space_plain_rule_id(s, row);
+    return plain != CETTA_ATOM_ID_NONE
+        ? term_universe_get_pinned_atom(s->native.universe, plain) : NULL;
+}
+
 static inline __attribute__((always_inline)) bool space_rule_occurrence_resolve_view_unguarded(
         SpaceEquationOccurrenceId id, unsigned admitted_forms, bool include_graded,
         SpaceEquationOccurrence *out) {
@@ -19408,13 +19624,19 @@ static inline __attribute__((always_inline)) bool space_rule_occurrence_resolve_
         : (id.logical_index < space_length64(id.read.space)
                ? space_rule_atom_at64(id.read.space, id.logical_index)
                : NULL);
-    /* An equation given with type evidence in its body keeps it. */
+    Atom *row = equation;
+    if (!id.has_equation_id && !include_graded)
+        equation = space_ordinary_row_at64(id.read.space, id.logical_index, equation);
+    /* An equation given with type evidence in its body keeps it, and so does
+     * the ordinary rule that a weighted one stands for. */
     if (equation && __builtin_expect(
             space_reads_type_evidence(id.read.space), 0)) {
-        Atom *decorated = space_decoration_view(
+        AtomId held = space_get_atom_id_at64(id.read.space, id.logical_index);
+        bool ordinary = !include_graded &&
+            (id.has_equation_id ? id.equation_id != held : equation != row);
+        Atom *decorated = space_decoration_view_as(
             id.read.space, id.logical_index,
-            id.has_equation_id ? id.equation_id
-                : space_get_atom_id_at64(id.read.space, id.logical_index));
+            id.has_equation_id && !ordinary ? id.equation_id : held, ordinary);
         if (decorated)
             equation = decorated;
     }
@@ -19521,11 +19743,22 @@ static bool space_equation_cursor_peek_wildcard(
     return false;
 }
 
+static void space_equation_cursor_start_chain(const SpaceEquationCursor *cursor,
+        const SpaceHeadChains *chains, uint32_t *named, uint32_t *headless) {
+    const SpaceHeadChain *chain = space_head_chains_find(chains, cursor->head);
+    if (chain)
+        *named = chain->first;
+    if (!(cursor->admitted_forms & CETTA_RULE_SYNTAX_NAMED_HEAD))
+        *headless = chains->headless.first;
+}
+
 static void space_equation_cursor_reset_positions(SpaceEquationCursor *cursor) {
     cursor->exact_position = SPACE_HEAD_CHAIN_END;
     cursor->wildcard_position = 0u;
     cursor->directional_position = SPACE_HEAD_CHAIN_END;
     cursor->directional_wildcard_position = SPACE_HEAD_CHAIN_END;
+    cursor->graded_position = SPACE_HEAD_CHAIN_END;
+    cursor->graded_wildcard_position = SPACE_HEAD_CHAIN_END;
     if (cursor->overlay)
         return;
     const EqIndex *index = &cursor->member.space->native.eq_idx;
@@ -19534,14 +19767,18 @@ static void space_equation_cursor_reset_positions(SpaceEquationCursor *cursor) {
         if (chain)
             cursor->exact_position = chain->first;
     }
-    const SpaceHeadChains *chains = index->directional;
-    if (chains && (cursor->admitted_forms & CETTA_RULE_SYNTAX_DIRECTIONAL)) {
-        const SpaceHeadChain *chain = space_head_chains_find(chains, cursor->head);
-        if (chain)
-            cursor->directional_position = chain->first;
-        if (!(cursor->admitted_forms & CETTA_RULE_SYNTAX_NAMED_HEAD))
-            cursor->directional_wildcard_position = chains->headless.first;
-    }
+    if (index->directional && (cursor->admitted_forms & CETTA_RULE_SYNTAX_DIRECTIONAL))
+        space_equation_cursor_start_chain(cursor, index->directional,
+            &cursor->directional_position, &cursor->directional_wildcard_position);
+    if (index->graded && cursor->include_graded)
+        space_equation_cursor_start_chain(cursor, index->graded,
+            &cursor->graded_position, &cursor->graded_wildcard_position);
+}
+
+static __attribute__((noinline)) Atom *space_weighted_rule_head(
+        Atom *equation, unsigned admitted_forms) {
+    CettaRuleDescriptor rule;
+    return space_admitted_rule_view(equation, admitted_forms, true, &rule) ? rule.head : NULL;
 }
 
 /* A chain follows source order independently of its discrimination
@@ -19562,13 +19799,16 @@ static bool space_equation_cursor_peek_chain(
         Atom *equation = space_indexed_occurrence_atom(
             (Space *)cursor->member.space, chains->atom_indices, chains->atom_ids, *slot);
         CettaRuleDescriptor rule;
-        if (cetta_rule_view(equation, cursor->admitted_forms, &rule)) {
-            if (eq_lhs_may_match_known_head(rule.head, cursor->head)) {
+        Atom *lhs = cetta_rule_view(equation, cursor->admitted_forms, &rule) ? rule.head
+            : cursor->include_graded
+            ? space_weighted_rule_head(equation, cursor->admitted_forms) : NULL;
+        if (lhs) {
+            if (eq_lhs_may_match_known_head(lhs, cursor->head)) {
                 *index = candidate;
                 return true;
             }
 #if CETTA_BUILD_WITH_RUNTIME_STATS || defined(CETTA_RUNTIME_STATS_IMPL)
-            if (eq_lhs_has_structured_head(rule.head))
+            if (eq_lhs_has_structured_head(lhs))
                 cetta_runtime_stats_inc(
                     CETTA_RUNTIME_COUNTER_SPACE_KNOWN_HEAD_CURSOR_STRUCTURED_DISJOINT);
 #endif
@@ -19587,7 +19827,8 @@ static inline bool space_indexes_no_rule_of(Space *s, SymbolId head) {
     const EqIndex *index = &s->native.eq_idx;
     return !s->native.eq_idx_dirty &&
         (!s->native.has_graded_equations ||
-         !space_theory_head_has_graded_equation(s, head)) &&
+         (index->graded && index->graded->headless.count == 0u &&
+          !space_head_chains_find(index->graded, head))) &&
         index->wildcard.len == 0u &&
         !space_head_chains_find(&index->head_occurrences, head) &&
         (!index->directional_present ||
@@ -19603,12 +19844,11 @@ static __attribute__((nonnull(1, 2))) bool space_equation_cursor_enter(
         ensure_eq_index(s);
     bool reads_directional =
         cursor->admitted_forms & CETTA_RULE_SYNTAX_DIRECTIONAL;
+    bool reads_graded = cursor->include_graded && s->native.has_graded_equations;
     cursor->member = space_read_token(s);
     cursor->own_only = own_only;
     cursor->overlay = space_has_overlay_base(s) || cursor->head == SYMBOL_ID_NONE ||
-        (cursor->include_graded && s->native.has_graded_equations &&
-         space_theory_head_has_graded_equation(s, cursor->head)) ||
-        s->native.eq_idx_dirty ||
+        s->native.eq_idx_dirty || (reads_graded && !s->native.eq_idx.graded) ||
         (reads_directional && s->native.eq_idx.directional_present && space_has_marks(s));
     /* Equation indexes hold occurrences; a marked data occurrence before an
      * equation moves its logical position, not its occurrence.  A projection
@@ -19679,6 +19919,26 @@ bool space_equation_cursor_init(Space *space, SymbolId head,
     return space_equation_cursor_init_view(space, head, false, cursor);
 }
 
+/* The place of the next rule with a weight, if it comes before INDEX or stands
+ * there BESIDE the ordinary rule that all other readers have in its stead. */
+static __attribute__((noinline)) uint32_t *space_equation_cursor_peek_weighted(
+        SpaceEquationCursor *cursor, const SpaceHeadChains *graded,
+        CettaIndex *index, bool *beside) {
+    uint32_t *places[] = {&cursor->graded_position, &cursor->graded_wildcard_position};
+    uint32_t *chosen = NULL;
+    *beside = false;
+    for (size_t i = 0u; i < 2u; i++) {
+        CettaIndex candidate;
+        if (!space_equation_cursor_peek_chain(cursor, graded, places[i], &candidate) ||
+            candidate > *index)
+            continue;
+        *beside = candidate == *index;
+        *index = candidate;
+        chosen = places[i];
+    }
+    return chosen;
+}
+
 /* The next equation of the member being read, or END when it is done. */
 static SpaceEquationCursorStep space_equation_cursor_member_next(
     SpaceEquationCursor *cursor, SpaceEquationOccurrenceId *out) {
@@ -19701,6 +19961,8 @@ static SpaceEquationCursorStep space_equation_cursor_member_next(
             cetta_native_cost_charge(CETTA_COST_INDEX_VISIT, 1u);
             CettaIndex logical_index = cursor->overlay_position++;
             Atom *equation = space_get_at64(s, logical_index);
+            if (!cursor->include_graded)
+                equation = space_ordinary_row_at64(s, logical_index, equation);
             if (!equation) {
                 cursor->incomplete = true;
                 return SPACE_EQUATION_CURSOR_INVALIDATED;
@@ -19748,8 +20010,8 @@ static SpaceEquationCursorStep space_equation_cursor_member_next(
     const SpaceHeadChains *directional = index->directional;
     CettaIndex logical_index, candidate_index;
     AtomId equation_id, candidate_id;
-    bool exact_item;
-    uint32_t slot, *directional_position;
+    bool exact_item, beside;
+    uint32_t slot, *directional_position, *weighted_position;
 index_phase:
     logical_index = UINT64_MAX;
     equation_id = CETTA_ATOM_ID_NONE;
@@ -19780,6 +20042,9 @@ index_phase:
             exact_item = false;
         }
     }
+    weighted_position = cursor->include_graded && index->graded
+        ? space_equation_cursor_peek_weighted(cursor, index->graded, &logical_index, &beside)
+        : NULL;
     if (logical_index == UINT64_MAX) {
         if (cursor->imported == 0u || cursor->own_only || cursor->phase == 1u)
             return SPACE_EQUATION_CURSOR_END;
@@ -19787,7 +20052,15 @@ index_phase:
         space_equation_cursor_reset_positions(cursor);
         goto index_phase;
     }
-    if (directional_position) {
+    if (weighted_position) {
+        if (beside && exact_item)
+            cursor->exact_position = exact->next[slot];
+        else if (beside)
+            cursor->wildcard_position++;
+        exact_item = weighted_position == &cursor->graded_position;
+        equation_id = index->graded->atom_ids[*weighted_position];
+        *weighted_position = index->graded->next[*weighted_position];
+    } else if (directional_position) {
         equation_id = directional->atom_ids[*directional_position];
         *directional_position = directional->next[*directional_position];
     } else if (exact_item) {
@@ -19955,6 +20228,12 @@ void space_execution_analysis_cache_free_for_current_thread(void) {
  * and never leaves it. */
 #define SPACE_EFFECT_DYNAMIC_CALL ((CettaGsltQueryEffect)(1u << 7))
 
+/* A rule that has a weight, or a body that gives one. Only a run that reads
+ * weights asks for it: its analyses are kept apart from those of the others,
+ * under admitted forms that no rule has. */
+#define SPACE_EFFECT_WEIGHT ((CettaGsltQueryEffect)(1u << 8))
+#define SPACE_EFFECT_WEIGHS_FORMS (1u << 31)
+
 typedef struct {
     SymbolId head;
     SymbolId *dependencies;
@@ -19971,6 +20250,7 @@ typedef struct {
     SpaceTheoryToken program;
     CettaLanguageId language;
     unsigned admitted_forms;
+    bool weighs;
     const SpaceEffectCacheShard *cache;
     SpaceEffectNode *nodes;
     size_t len;
@@ -19991,6 +20271,39 @@ static _Thread_local SpaceGeneratedEffectCacheEntry
 static _Thread_local uint64_t g_space_generated_effect_table_instance;
 
 static CettaLanguageId space_effect_language(void);
+
+/* petta_program.c: whether an operation of PeTTa may reach rules that the
+ * text of its CALL does not name; without a call, whether some call may. */
+bool petta_operation_reaches_unnamed(SymbolId head, const Atom *call)
+    __attribute__((weak));
+
+/* Whether a run that reads weights may meet them through the program's own
+ * rules for the name of the operation HEAD: PeTTa runs those of another
+ * number of arguments, and of the words a program may define. */
+static bool space_operation_has_rules(Space *space, CettaLanguageId language,
+                                      SymbolId head, unsigned admitted_forms) {
+    return language == CETTA_LANGUAGE_PETTA &&
+        space_head_may_have_rules(space, head, admitted_forms);
+}
+
+/* What a run that reads weights may meet through the operation HEAD beyond
+ * the rules that the text of CALL names, which the walk follows. */
+static CettaGsltQueryEffect space_operation_meets_weight(
+    CettaLanguageId language, SymbolId head, const Atom *call,
+    CettaGsltQueryEffect effect) {
+    bool unnamed = language == CETTA_LANGUAGE_PETTA && petta_operation_reaches_unnamed
+        ? petta_operation_reaches_unnamed(head, call)
+        : effect != CETTA_GSLT_QUERY_EFFECT_PURE;
+    return unnamed ? SPACE_EFFECT_DYNAMIC_CALL : CETTA_GSLT_QUERY_EFFECT_PURE;
+}
+
+/* The effect of a call about which nothing is known. */
+static CettaGsltQueryEffect space_effect_of_unknown(bool weighs) {
+    return weighs
+        ? cetta_gslt_query_effect_join(CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD,
+                                       SPACE_EFFECT_WEIGHT)
+        : CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD;
+}
 
 static CettaGsltQueryEffect space_primitive_query_head_effect(
     SymbolId head) {
@@ -20423,6 +20736,10 @@ static bool space_effect_graph_reserve(SpaceEffectGraph *graph,
     return true;
 }
 
+static unsigned space_effect_cache_forms(unsigned admitted_forms, bool weighs) {
+    return weighs ? admitted_forms | SPACE_EFFECT_WEIGHS_FORMS : admitted_forms;
+}
+
 static bool space_effect_graph_find_or_add(
     SpaceEffectGraph *graph, SymbolId head, size_t *out_index) {
     size_t known = cetta_symbol_index_find(&graph->by_head, head);
@@ -20439,7 +20756,7 @@ static bool space_effect_graph_find_or_add(
     const SpaceEffectCacheShard *cache = graph->cache;
     const SpaceEffectCacheEntry *summary =
         cache && cache->occupied && cache->language == graph->language &&
-        cache->admitted_forms == graph->admitted_forms &&
+        cache->admitted_forms == space_effect_cache_forms(graph->admitted_forms, graph->weighs) &&
         space_theory_token_eq(cache->program, graph->program)
         ? space_effect_cache_lookup(cache, head) : NULL;
     if (summary && (!summary->writes_only || graph->stops_on_write)) {
@@ -20542,6 +20859,8 @@ static bool space_effect_scan_rhs(
     uint32_t expansion_count = 0u;
     bool ok = true;
     bool he_language = graph->language == CETTA_LANGUAGE_HE;
+    /* PeTTa runs the calls that a pattern of a binding holds. */
+    bool patterns_run = graph->weighs && graph->language == CETTA_LANGUAGE_PETTA;
     /* The parts scanned, those that are matched apart from those that are
      * evaluated.  A body may be a value that holds a part many times, with
      * far more paths than parts, and a part adds to the node once.  A small
@@ -20560,6 +20879,9 @@ static bool space_effect_scan_rhs(
             current->expr.len == 0u) {
             continue;
         }
+        /* A value that HE has evaluated throughout runs nothing any more. */
+        if (graph->weighs && atom_is_he_evaluated_throughout(current))
+            continue;
         if (scans < SPACE_EFFECT_SMALL_BODY)
             scans++;
         else if (!atom_visit_set_add(&scanned[item.matched], current,
@@ -20633,7 +20955,7 @@ static bool space_effect_scan_rhs(
             graph->nodes[node_index].base_effect =
                 cetta_gslt_query_effect_join(
                     graph->nodes[node_index].base_effect,
-                    CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD);
+                    space_effect_of_unknown(graph->weighs));
         } else {
             has_control = cetta_gslt_fold_control_program(
                 atom_symbol_current_id(head), authored_len - 1u, &control,
@@ -20644,6 +20966,15 @@ static bool space_effect_scan_rhs(
             graph->nodes[node_index].base_effect =
                 cetta_gslt_query_effect_join(
                     graph->nodes[node_index].base_effect, direct);
+            if (graph->weighs)
+                graph->nodes[node_index].base_effect =
+                    cetta_gslt_query_effect_join(
+                        graph->nodes[node_index].base_effect,
+                        atom_symbol_current_id(head) == space_grade_symbols()->attach ||
+                                space_match_where_grade(current)
+                            ? SPACE_EFFECT_WEIGHT
+                            : space_operation_meets_weight(graph->language,
+                                  atom_symbol_current_id(head), current, direct));
             /* A bind sequence (let*) is evaluated as nested binds, never
              * through the equations a library gives its head. */
             bool sequence = has_control &&
@@ -20661,7 +20992,14 @@ static bool space_effect_scan_rhs(
                 /* The primitive's effect alone cannot describe an authored
                  * alternative. Keep its dispatch on the evaluator. */
                 graph->nodes[node_index].base_effect = cetta_gslt_query_effect_join(
-                    graph->nodes[node_index].base_effect, CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD);
+                    graph->nodes[node_index].base_effect, space_effect_of_unknown(graph->weighs));
+            } else if (graph->weighs && !sequence &&
+                       space_operation_has_rules(graph->space, graph->language,
+                           atom_symbol_current_id(head), graph->admitted_forms) &&
+                       !space_effect_node_add_dependency(
+                           graph, node_index, atom_symbol_current_id(head))) {
+                ok = false;
+                break;
             }
             if (cetta_gslt_query_effect_children_opaque(
                     atom_symbol_current_id(head), &g_builtin_syms)) {
@@ -20684,7 +21022,7 @@ static bool space_effect_scan_rhs(
                 role = CETTA_GSLT_CONTROL_OPERAND_PATTERN_PAIRS;
                 has_role = true;
             }
-            if (has_role && role == CETTA_GSLT_CONTROL_OPERAND_PATTERN)
+            if (has_role && role == CETTA_GSLT_CONTROL_OPERAND_PATTERN && !patterns_run)
                 continue;
             Atom *child = current->expr.elems[i];
             if (head && head->kind == ATOM_SYMBOL && child &&
@@ -20706,7 +21044,7 @@ static bool space_effect_scan_rhs(
                     graph->nodes[node_index].base_effect =
                         cetta_gslt_query_effect_join(
                             graph->nodes[node_index].base_effect,
-                            CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD);
+                            space_effect_of_unknown(graph->weighs));
                     continue;
                 }
                 for (CettaExprIndex k = 0u; k < child->expr.len; k++) {
@@ -20716,17 +21054,17 @@ static bool space_effect_scan_rhs(
                         graph->nodes[node_index].base_effect =
                             cetta_gslt_query_effect_join(
                                 graph->nodes[node_index].base_effect,
-                                CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD);
+                                space_effect_of_unknown(graph->weighs));
                         continue;
                     }
-                    Atom *value = pair->expr.elems[1];
-                    if (value && value->kind == ATOM_EXPR &&
-                        !space_effect_stack_push(&stack, &len, &cap,
-                                                 inline_stack, value,
-                                                 false)) {
-                        ok = false;
-                        break;
+                    for (CettaExprIndex part = patterns_run ? 0u : 1u; ok && part < 2u; part++) {
+                        Atom *value = pair->expr.elems[part];
+                        if (value && value->kind == ATOM_EXPR)
+                            ok = space_effect_stack_push(&stack, &len, &cap,
+                                                         inline_stack, value, false);
                     }
+                    if (!ok)
+                        break;
                 }
                 if (!ok)
                     break;
@@ -20739,6 +21077,15 @@ static bool space_effect_scan_rhs(
                 atom_is_symbol_id(child->expr.elems[0],
                                   g_builtin_syms.quote))
                 child = child->expr.elems[1];
+            /* An operation may call the function that its operand names. */
+            if (graph->weighs && child && child->kind == ATOM_SYMBOL &&
+                space_head_may_have_rules(graph->space, atom_symbol_current_id(child),
+                                          graph->admitted_forms) &&
+                !space_effect_node_add_dependency(graph, node_index,
+                                                  atom_symbol_current_id(child))) {
+                ok = false;
+                break;
+            }
             if (!child || child->kind != ATOM_EXPR)
                 continue;
             if (!space_effect_stack_push(&stack, &len, &cap,
@@ -20768,6 +21115,9 @@ static bool space_effect_scan_node(SpaceEffectGraph *graph, size_t node_index) {
     SymbolId head = graph->nodes[node_index].head;
     Space *space = graph->space;
     unsigned forms = graph->admitted_forms;
+    if (graph->weighs && space_may_grade_head(space, head))
+        graph->nodes[node_index].base_effect = cetta_gslt_query_effect_join(
+            graph->nodes[node_index].base_effect, SPACE_EFFECT_WEIGHT);
     if ((forms & CETTA_RULE_SYNTAX_EQUATIONAL_ALIAS) &&
         space_alias_head_in_carrier(space, head)) {
         Atom **rules = NULL;
@@ -20871,12 +21221,12 @@ static bool space_effect_graph_solve(SpaceEffectGraph *graph, bool *write_found)
 }
 
 static CettaGsltQueryEffect space_query_effect_for_head_analyzed(
-    Space *space, SymbolId head, unsigned admitted_forms, bool *out_defined,
-    bool stop_on_write) {
+    Space *space, SymbolId head, unsigned admitted_forms, bool weighs,
+    bool *out_defined, bool stop_on_write) {
     if (out_defined)
         *out_defined = false;
     if (!space || head == SYMBOL_ID_NONE)
-        return CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD;
+        return space_effect_of_unknown(weighs);
 
     CettaGsltQueryEffect direct =
         space_primitive_query_head_effect(head);
@@ -20884,24 +21234,32 @@ static CettaGsltQueryEffect space_query_effect_for_head_analyzed(
         bool extended = space_head_may_have_extended_rules(space, head, admitted_forms);
         if (out_defined)
             *out_defined = extended || direct != CETTA_GSLT_QUERY_EFFECT_PURE;
-        return extended ? CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD : direct;
+        if (extended)
+            return space_effect_of_unknown(weighs);
+        if (!weighs)
+            return direct;
+        direct = cetta_gslt_query_effect_join(direct,
+            space_operation_meets_weight(space_effect_language(), head, NULL, direct));
+        if (!space_operation_has_rules(space, space_effect_language(), head, admitted_forms))
+            return direct;
     }
 
     SpaceTheoryToken program = space_theory_token(space);
     CettaLanguageId language = space_effect_language();
+    unsigned cache_forms = space_effect_cache_forms(admitted_forms, weighs);
     SpaceEffectCacheShard *shard =
-        space_effect_cache_shard(program, language, admitted_forms, false);
+        space_effect_cache_shard(program, language, cache_forms, false);
     const SpaceEffectCacheEntry *cached = space_effect_cache_lookup(shard, head);
     if (cached && (!cached->writes_only || stop_on_write) &&
         space_theory_token_is_current(program)) {
         if (out_defined)
             *out_defined = cached->defined;
-        return cached->effect;
+        return cetta_gslt_query_effect_join(cached->effect, direct);
     }
     if (!space_head_may_have_rules(space, head, admitted_forms)) {
         if (!space_theory_token_is_current(program))
-            return CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD;
-        shard = space_effect_cache_shard(program, language, admitted_forms, true);
+            return space_effect_of_unknown(weighs);
+        shard = space_effect_cache_shard(program, language, cache_forms, true);
         space_effect_cache_store(shard, head, CETTA_GSLT_QUERY_EFFECT_INERT_SYMBOL, false, false);
         return CETTA_GSLT_QUERY_EFFECT_INERT_SYMBOL;
     }
@@ -20911,6 +21269,7 @@ static CettaGsltQueryEffect space_query_effect_for_head_analyzed(
         .program = program,
         .language = language,
         .admitted_forms = admitted_forms,
+        .weighs = weighs,
         .cache = shard,
         .stops_on_write = stop_on_write,
     };
@@ -20919,21 +21278,22 @@ static CettaGsltQueryEffect space_query_effect_for_head_analyzed(
     if (!space_effect_graph_find_or_add(&graph, head, &root_index) ||
         !space_effect_graph_solve(&graph, stop_on_write ? &write_found : NULL)) {
         space_effect_graph_free(&graph);
-        return CETTA_GSLT_QUERY_EFFECT_UNCERTAIN_HEAD;
+        return space_effect_of_unknown(weighs);
     }
 
     bool defined = graph.nodes[root_index].defined;
     if (write_found) {
         space_effect_graph_free(&graph);
         space_effect_cache_store(
-            space_effect_cache_shard(program, language, admitted_forms, true),
+            space_effect_cache_shard(program, language, cache_forms, true),
             head, CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE, defined, true);
         if (out_defined)
             *out_defined = defined;
         return CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE;
     }
-    CettaGsltQueryEffect result = graph.nodes[root_index].effect;
-    shard = space_effect_cache_shard(program, language, admitted_forms, true);
+    CettaGsltQueryEffect result = cetta_gslt_query_effect_join(
+        graph.nodes[root_index].effect, direct);
+    shard = space_effect_cache_shard(program, language, cache_forms, true);
     for (size_t i = 0u; i < graph.len; i++)
         space_effect_cache_store(shard, graph.nodes[i].head, graph.nodes[i].effect,
                                  graph.nodes[i].defined, false);
@@ -20946,7 +21306,7 @@ static CettaGsltQueryEffect space_query_effect_for_head_analyzed(
 CettaGsltQueryEffect space_query_effect_for_head(
     Space *space, SymbolId head, unsigned admitted_forms, bool *out_defined) {
     CettaGsltQueryEffect effect =
-        space_query_effect_for_head_analyzed(space, head, admitted_forms, out_defined, false);
+        space_query_effect_for_head_analyzed(space, head, admitted_forms, false, out_defined, false);
     return (effect & SPACE_EFFECT_DYNAMIC_CALL)
         ? cetta_gslt_query_effect_join(
               (CettaGsltQueryEffect)(effect & ~SPACE_EFFECT_DYNAMIC_CALL),
@@ -20958,16 +21318,60 @@ CettaGsltQueryEffect space_query_static_effect_for_head(
     Space *space, SymbolId head, unsigned admitted_forms,
     bool *out_defined, bool *out_dynamic) {
     CettaGsltQueryEffect effect =
-        space_query_effect_for_head_analyzed(space, head, admitted_forms, out_defined, false);
+        space_query_effect_for_head_analyzed(space, head, admitted_forms, false, out_defined, false);
     if (out_dynamic)
         *out_dynamic = (effect & SPACE_EFFECT_DYNAMIC_CALL) != 0u;
     return (CettaGsltQueryEffect)(effect & ~SPACE_EFFECT_DYNAMIC_CALL);
 }
 
+static SpaceMeetsWeight space_effect_meets_weight(CettaGsltQueryEffect effect) {
+    return (effect & SPACE_EFFECT_WEIGHT)
+            ? SPACE_MEETS_WEIGHT
+        : (effect & SPACE_EFFECT_DYNAMIC_CALL)
+            ? SPACE_MEETS_WEIGHT_BY_NAME : SPACE_MEETS_NO_WEIGHT;
+}
+
+SpaceMeetsWeight space_head_meets_weight(
+    Space *space, SymbolId head, unsigned admitted_forms) {
+    if (!space_weights_are_spelled())
+        return SPACE_MEETS_NO_WEIGHT;
+    if (head == space_grade_symbols()->attach)
+        return SPACE_MEETS_WEIGHT;
+    return space_effect_meets_weight(
+        space_query_effect_for_head_analyzed(space, head, admitted_forms, true, NULL, false));
+}
+
+SpaceMeetsWeight space_term_meets_weight(
+    Space *space, Atom *term, unsigned admitted_forms) {
+    if (!space || !term)
+        return SPACE_MEETS_WEIGHT;
+    if (!space_weights_are_spelled())
+        return SPACE_MEETS_NO_WEIGHT;
+    SpaceEffectGraph graph = {
+        .space = space,
+        .program = space_theory_token(space),
+        .language = space_effect_language(),
+        .admitted_forms = admitted_forms,
+        .weighs = true,
+    };
+    graph.cache = space_effect_cache_shard(graph.program, graph.language,
+        space_effect_cache_forms(admitted_forms, true), false);
+    SpaceMeetsWeight meets = SPACE_MEETS_WEIGHT;
+    if (space_effect_graph_reserve(&graph, 1u)) {
+        /* The term stands for the body of a rule that no name calls. */
+        graph.nodes[0].cached = true;
+        graph.len = 1u;
+        if (space_effect_scan_rhs(&graph, 0u, term) && space_effect_graph_solve(&graph, NULL))
+            meets = space_effect_meets_weight(graph.nodes[0].effect);
+    }
+    space_effect_graph_free(&graph);
+    return meets;
+}
+
 CettaGsltQueryEffect space_preparation_effect(Space *space, SymbolId head,
     unsigned admitted_forms, bool *out_defined) {
     CettaGsltQueryEffect effect = space_query_effect_for_head_analyzed(
-        space, head, admitted_forms, out_defined, true);
+        space, head, admitted_forms, false, out_defined, true);
     return effect & CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE
         ? CETTA_GSLT_QUERY_EFFECT_WORLD_WRITE
         : (CettaGsltQueryEffect)(effect & ~SPACE_EFFECT_DYNAMIC_CALL);
@@ -21063,6 +21467,48 @@ static Atom *space_fallback_annotation_subject(const Space *s, AtomId atom_id) {
     return NULL;
 }
 
+static AtomId space_store_occurrence_id(Space *s, Arena *fallback,
+                                        const Arena *source_arena, Atom *atom);
+
+/* The rule stands for the same ordinary rule each time, so with one id. */
+static AtomId space_plain_rule_id(Space *s, Atom *weighted) {
+    Arena scratch;
+    arena_init_detached(&scratch);
+    Atom *plain = space_plain_rule_view(&scratch, weighted);
+    AtomId id = plain ? space_store_occurrence_id(s, NULL, NULL, plain) : CETTA_ATOM_ID_NONE;
+    arena_free(&scratch);
+    return id;
+}
+
+/* File a rule in the buckets that calls read. */
+static bool eq_index_file_rule(Space *s, CettaIndex position, AtomId rule) {
+    AtomId lhs_id = CETTA_ATOM_ID_NONE;
+    AtomId rhs_id = CETTA_ATOM_ID_NONE;
+    if (space_equation_child_ids_at_id(s, rule, &lhs_id, &rhs_id)) {
+        eq_index_add_id(&s->native.eq_idx, s, lhs_id, position, rule);
+        return true;
+    }
+    Atom *lhs, *rhs;
+    if (!space_equation_index_children_at_id(s, rule, &lhs, &rhs))
+        return false;
+    eq_index_add(&s->native.eq_idx, lhs, position, rule);
+    return true;
+}
+
+/* A weighted rule is filed as it is written, for readers of weights. Where
+ * weights are read apart, the ordinary rule it stands for is filed at the same
+ * position, and every other reader meets only that one. */
+static void eq_index_note_graded_occurrence(Space *s, CettaIndex position, AtomId atom_id) {
+    Atom *weighted = term_universe_peek_atom(s->native.universe, atom_id);
+    Atom *lhs = NULL;
+    s->native.has_graded_equations = true;
+    if (!space_equation_view(weighted, true, &lhs, NULL, NULL)) return;
+    space_head_chains_append_first(&s->native.eq_idx.graded, eq_head_symbol(lhs),
+                                   position, atom_id);
+    if (space_reads_weights_apart(s))
+        (void)eq_index_file_rule(s, position, space_plain_rule_id(s, weighted));
+}
+
 static void eq_index_rebuild(Space *s) {
     space_settle_marks(s);
     space_linearize(s);
@@ -21076,17 +21522,9 @@ static void eq_index_rebuild(Space *s) {
          * prefix when rebuilding after a local mutation. */
         AtomId atom_id = space_local_get_atom_id_at64(s, i);
         eq_index_note_directional_occurrence(&s->native.eq_idx, s, i, atom_id);
-        AtomId lhs_id = CETTA_ATOM_ID_NONE;
-        AtomId rhs_id = CETTA_ATOM_ID_NONE;
-        if (space_equation_child_ids_at_id(s, atom_id, &lhs_id, &rhs_id)) {
-            eq_index_add_id(&s->native.eq_idx, s, lhs_id, i, atom_id);
-            continue;
-        }
-        Atom *lhs, *rhs;
-        if (space_equation_index_children_at_id(s, atom_id, &lhs, &rhs))
-            eq_index_add(&s->native.eq_idx, lhs, i, atom_id);
-        else if (space_atom_id_is_graded(s, atom_id, NULL))
-            s->native.has_graded_equations = true;
+        if (!eq_index_file_rule(s, i, atom_id) &&
+            space_atom_id_is_graded(s, atom_id, NULL))
+            eq_index_note_graded_occurrence(s, i, atom_id);
     }
     s->native.eq_idx_dirty = cetta_native_memory_failed && cetta_native_memory_failed();
 }
@@ -21779,7 +22217,7 @@ static bool space_map_take_over(Space *s, CettaIndex from) {
         Atom *copy = atom_deep_copy(&s->native.decorations->arena, given);
         SpaceDecoratedTerm *term =
             copy ? space_decorations_add_term(s, id) : NULL;
-        if (term && !space_decorated_term_push(term, copy))
+        if (term && !space_decorated_term_push(s->native.decorations, term, copy))
             space_decorations_drop(s, id);
     }
     space_overlay_clear_removed_at_or_after(s, raw);
@@ -22397,17 +22835,9 @@ static bool space_add_stored_id_as(Space *s, AtomId atom_id,
         /* Index equations by head symbol */
         if (!s->native.eq_idx_dirty) {
             eq_index_note_directional_occurrence(&s->native.eq_idx, s, idx, atom_id);
-            AtomId lhs_id = CETTA_ATOM_ID_NONE;
-            AtomId rhs_id = CETTA_ATOM_ID_NONE;
-            if (space_equation_child_ids_at_id(s, atom_id, &lhs_id, &rhs_id)) {
-                eq_index_add_id(&s->native.eq_idx, s, lhs_id, idx, atom_id);
-            } else {
-                Atom *lhs, *rhs;
-                if (space_equation_index_children_at_id(s, atom_id, &lhs, &rhs))
-                    eq_index_add(&s->native.eq_idx, lhs, idx, atom_id);
-                else if (space_atom_id_is_graded(s, atom_id, NULL))
-                    s->native.has_graded_equations = true;
-            }
+            if (!eq_index_file_rule(s, idx, atom_id) &&
+                space_atom_id_is_graded(s, atom_id, NULL))
+                eq_index_note_graded_occurrence(s, idx, atom_id);
         }
         /* Index type annotations (: atom type) */
         if (!s->native.ty_idx_dirty) {
@@ -28809,7 +29239,7 @@ static __attribute__((noinline)) Atom *space_get_projected_at64(
     if (__builtin_expect(s->native.decorations != NULL, 0)) {
         CettaIndex local = idx - base_visible;
         Atom *decoration = space_decoration_local(
-            s, local, space_local_get_atom_id_at64(s, local));
+            s, local, space_local_get_atom_id_at64(s, local), false);
         if (decoration)
             return decoration;
     }
@@ -35795,10 +36225,27 @@ static void he_expression_typings_derived(Space *s, Arena *a, Atom *atom,
     memo->nested = nested;
 }
 
+/* What `atom` is typed as: a form that gives a weight as the expression that
+ * has it, and a match with a weight as the match that it runs as, which has
+ * the arguments that match declares. */
+static inline Atom *he_typed_form(Space *s, Arena *a, Atom *atom) {
+    if (atom->kind != ATOM_EXPR || atom->expr.len - 3u > 2u ||
+        !space_has_weighted_rules(s))
+        return atom;
+    atom = space_unweighted(atom);
+    return atom->kind == ATOM_EXPR && atom->expr.len == 5u
+        ? space_match_execution_view(a, atom) : atom;
+}
+
 /* The typings HE derives first for `atom`, onto `out`, an empty list with a
  * limit: as the store or the open inference keeps them, or derived from the
  * leading typings of its parts and then kept. */
 static void he_leading_typings(Space *s, Arena *a, Atom *atom, HeTypings *out) {
+    atom = he_typed_form(s, a, atom);
+    if (!atom) {
+        he_typings_exhausted(out, NULL);
+        return;
+    }
     if (__builtin_expect(cetta_typing_stack_stops(), 0)) {
         out->cut = true;
         return;
@@ -35872,6 +36319,11 @@ static void he_atom_typings(Space *s, Arena *a, Atom *atom,
                             CettaTypeInferenceBudget *budget) {
     if (!atom)
         return;
+    atom = he_typed_form(s, a, atom);
+    if (!atom) {
+        he_typings_exhausted(out, budget);
+        return;
+    }
     if (budget || atom->kind != ATOM_EXPR) {
         he_atom_typings_derived(s, a, atom, out, budget, true);
         return;
@@ -37771,6 +38223,8 @@ typedef struct QueryResultSink {
     bool stop;
     bool checked;
     bool incomplete;
+    QueryWeightMeet meet;  /* the reader of weights */
+    Atom *weight;          /* the written weight of the rule being visited */
     uint64_t pair_budget;
 } QueryResultSink;
 
@@ -37833,6 +38287,8 @@ static void query_result_sink_init_collect(QueryResultSink *sink,
     sink->stop = false;
     sink->checked = false;
     sink->incomplete = false;
+    sink->meet = NULL;
+    sink->weight = NULL;
     sink->pair_budget = UINT64_MAX;
 }
 
@@ -37850,6 +38306,8 @@ static void query_result_sink_init_visit(QueryResultSink *sink,
     sink->stop = false;
     sink->checked = false;
     sink->incomplete = false;
+    sink->meet = NULL;
+    sink->weight = NULL;
     sink->pair_budget = UINT64_MAX;
 }
 
@@ -37872,6 +38330,11 @@ static bool query_result_sink_emit(QueryResultSink *sink, Atom *result,
                                    Bindings *bindings) {
     if (!sink || sink->stop)
         return false;
+    if (__builtin_expect(sink->weight != NULL, 0) &&
+        !sink->meet(sink->visitor_ctx, sink->weight)) {
+        sink->incomplete = true;
+        return false;
+    }
     if (sink->results) {
         if (!query_results_push_move(sink->results, result, bindings))
             return false;
@@ -37991,11 +38454,13 @@ bool space_rule_few_candidates(Space *s, Atom *call, unsigned forms,
         ((forms & CETTA_RULE_SYNTAX_DIRECTIONAL) && s->native.eq_idx.directional_present) ||
         ((forms & CETTA_RULE_SYNTAX_EQUATIONAL_ALIAS) && space_may_have_equational_aliases(s)))
         return false;
-    /* This index has no rule with a weight and no rule of a derived relation,
-     * and it does not know the types that stand beside a rule. */
+    /* This index has no rule with a weight, or the ordinary rule that it stands
+     * for, and no rule of a derived relation; and it does not know the types
+     * that stand beside a rule. */
     SymbolId head = atom_head_symbol_id(call);
     if (head == SYMBOL_ID_NONE || symbol_names_derived_relation(head) ||
-        s->native.has_graded_equations || s->native.decorations)
+        (s->native.has_graded_equations && !space_reads_weights_apart(s)) ||
+        s->native.decorations)
         return false;
     const EqBucket *bucket = &s->native.eq_idx.buckets[symbol_hash(head)];
     const DiscNode *leaf = NULL;
@@ -38061,6 +38526,36 @@ static inline bool eq_bucket_entry_in_pass(const Space *s,
 
 /* Indexes propose occurrences. Resolve the chosen operands and execute one
  * scoped match and result projection, whichever index proposed the rule. */
+/* The weighted rule ROW, which stands for the ordinary rule PLAIN, is visited
+ * for a reader of weights: a written weight goes to the sink, and one that is
+ * code is attached to the body of the rule returned. */
+static __attribute__((noinline)) Atom *query_sink_weighted_rule(
+        QueryResultSink *sink, Arena *arena, Atom *row, Atom *plain) {
+    Atom *weight = NULL, *admission = NULL;
+    if (!space_equation_parts(row, true, NULL, NULL, &weight, &admission) || !weight)
+        return plain;
+    if (admission || weight->kind != ATOM_GROUNDED)
+        return space_weighted_rule_as(arena, row, plain);
+    sink->weight = weight;
+    return plain;
+}
+
+static __attribute__((noinline)) Atom *query_bucket_weighted_at(
+        Space *s, const EqBucket *bucket, CettaIndex position, Arena *arena,
+        AtomId plain, QueryResultSink *sink) {
+    const TermUniverse *universe = s->native.universe;
+    AtomId row = space_indexed_occurrence_slot_atom_id(s, bucket->atom_indices, position);
+    if (row == plain || row == CETTA_ATOM_ID_NONE || !space_graded_equation_id(universe, row))
+        return NULL;
+    Atom *rule = space_needs_frame_slots(universe, plain)
+        ? term_universe_scoped_atom(universe, arena, plain)
+        : term_universe_get_atom(universe, plain);
+    Atom *weighted = rule ? query_sink_weighted_rule(sink, arena,
+        term_universe_get_atom(universe, row), rule) : NULL;
+    return weighted && weighted != rule
+        ? term_universe_canonicalize_atom(arena, weighted) : NULL;
+}
+
 static inline void query_bucket_observe(
         Space *s, EqBucket *bucket, CettaIndex position, Atom *query,
         SymbolId query_head, const QueryVisibleVarSet *visible, Arena *arena,
@@ -38077,9 +38572,14 @@ static inline void query_bucket_observe(
     if (!planned) {
         AtomId equation = space_indexed_occurrence_atom_id(
             s, bucket->atom_indices, bucket->atom_ids, position);
+        if (__builtin_expect(sink->meet != NULL, 0)) sink->weight = NULL;
+        Atom *weighted = __builtin_expect(sink->meet != NULL, 0)
+            ? query_bucket_weighted_at(s, bucket, position, arena, equation, sink) : NULL;
         /* Reopen both sides in one inventory. Numbering just the matching
          * side would disconnect a captured variable from its result. */
-        if (space_needs_frame_slots(s->native.universe, equation)) {
+        if (weighted) {
+            if (!is_equation_atom(weighted, &lhs, &rhs)) return;
+        } else if (space_needs_frame_slots(s->native.universe, equation)) {
             Atom *row = term_universe_scoped_atom(s->native.universe, arena, equation);
             Atom *source = row ? term_universe_canonicalize_atom(arena, row) : NULL;
             if (!source) { sink->incomplete = true; return; }
@@ -38572,7 +39072,13 @@ static CettaCount query_equations_core_overlay(Space *s, Atom *query, Arena *a,
     for (CettaIndex i = pass == 0 ? imported : 0u;
          i < (pass == 0 ? logical_len : imported) && !sink->stop;
          i++) {
-        Atom *equation = space_get_at64(s, i);
+        Atom *row = space_get_at64(s, i);
+        Atom *equation = space_ordinary_row_at64(s, i, row);
+        if (__builtin_expect(sink->meet != NULL, 0)) {
+            sink->weight = NULL;
+            if (equation && equation != row)
+                equation = query_sink_weighted_rule(sink, a, row, equation);
+        }
         Atom *lhs = NULL;
         Atom *rhs = NULL;
         SymbolId lhs_head;
@@ -38722,6 +39228,15 @@ CettaCount query_equations_visit(Space *s, Atom *query, Arena *a,
                                  QueryResultVisitor visitor, void *ctx) {
     QueryResultSink sink;
     query_result_sink_init_visit(&sink, visitor, ctx);
+    return query_equations_each(s, query, a, &sink);
+}
+
+CettaCount query_equations_visit_weighted(Space *s, Atom *query, Arena *a,
+                                          QueryWeightMeet meet,
+                                          QueryResultVisitor visitor, void *ctx) {
+    QueryResultSink sink;
+    query_result_sink_init_visit(&sink, visitor, ctx);
+    sink.meet = meet;
     return query_equations_each(s, query, a, &sink);
 }
 
@@ -40830,7 +41345,7 @@ static bool space_member_equations_may_match_unnamed_head(Space *s) {
             return true;
         CettaCount end = space_length64(s);
         for (CettaIndex i = space_overlay_visible_base_count(s); i < end; ++i) {
-            Atom *atom = space_get_at64(s, i);
+            Atom *atom = space_ordinary_row_at64(s, i, space_get_at64(s, i));
             CettaRuleDescriptor rule;
             if (!atom ||
                 (cetta_rule_view(atom, CETTA_RULE_SYNTAX_FORMS, &rule) &&
@@ -40869,12 +41384,36 @@ static bool space_dependencies_may_match_known_head(Space *s, SymbolId head) {
         space_member_equations_may_match_known_head);
 }
 
+/* Whether SPACE files a weighted rule under HEAD, or one whose head is no
+ * name. What an overlay hides of its base can yield a conservative true. */
+static bool space_member_may_grade_head(Space *space, SymbolId head) {
+    if (!space) return false;
+    ensure_eq_index(space);
+    const SpaceHeadChains *graded = space->native.eq_idx.graded;
+    if (space->native.eq_idx_dirty ||
+        (space->native.has_graded_equations &&
+         (!graded || head == SYMBOL_ID_NONE || graded->headless.count != 0u ||
+          space_head_chains_find(graded, head))))
+        return true;
+    return space_has_overlay_base(space) &&
+        space_member_may_grade_head((Space *)space->overlay_base, head);
+}
+
+/* Whether a weighted rule of the program may answer a call of HEAD. A program
+ * pays for its weighted rules where it calls them, not elsewhere. */
+bool space_may_grade_head(Space *space, SymbolId head) {
+    CETTA_SCOPED_SPACE_DEFINITIONS(observation, space);
+    static _Thread_local SpaceHeadAnswer answers[SPACE_HEAD_ANSWER_SLOTS];
+    return space_member_may_grade_head(space, head) ||
+        space_dependencies_answer(space, head, answers, SPACE_HEAD_ANSWER_SLOTS,
+                                  space_member_may_grade_head);
+}
+
 bool space_rules_may_match_known_head_view(Space *space, SymbolId head,
                                            unsigned admitted_forms) {
     CETTA_SCOPED_SPACE_DEFINITIONS(observation, space);
     if (space_rules_may_match_known_head(space, head, admitted_forms)) return true;
-    if (!space_has_graded_equations(space) ||
-        !space_theory_head_has_graded_equation(space, head)) return false;
+    if (!space_may_grade_head(space, head)) return false;
     SpaceEquationCursor cursor;
     SpaceEquationOccurrenceId occurrence;
     if (!space_rule_cursor_init_view(space, head, admitted_forms, true, &cursor)) return true;
@@ -40907,7 +41446,7 @@ static bool space_member_equations_may_match_known_head(Space *s,
         CettaCount base_visible = space_overlay_visible_base_count(s);
         CettaCount logical_len = space_length64(s);
         for (CettaIndex i = base_visible; i < logical_len; i++) {
-            Atom *equation = space_get_at64(s, i);
+            Atom *equation = space_ordinary_row_at64(s, i, space_get_at64(s, i));
             Atom *lhs = NULL;
             Atom *rhs = NULL;
             if (!equation || !is_equation_atom(equation, &lhs, &rhs))
@@ -40973,7 +41512,8 @@ static bool space_member_named_rules_may_match(Space *s, SymbolId head,
         CettaCount end = space_length64(s);
         for (CettaIndex i = space_overlay_visible_base_count(s); i < end; i++) {
             CettaRuleDescriptor rule;
-            if (cetta_rule_view(space_get_at64(s, i), admitted_forms, &rule) &&
+            Atom *row = space_ordinary_row_at64(s, i, space_get_at64(s, i));
+            if (cetta_rule_view(row, admitted_forms, &rule) &&
                 atom_symbol_current_id(rule.head->expr.elems[0]) == head)
                 return true;
         }
@@ -41080,8 +41620,8 @@ static void space_member_equation_head_arity(
         CettaCount logical_len = space_length64(s);
         for (CettaIndex index = 0u; index < logical_len; index++) {
             space_equation_note_head_arity(
-                space_get_at64(s, index), head, query_arity,
-                found, minimum, maximum, has_exact);
+                space_ordinary_row_at64(s, index, space_get_at64(s, index)),
+                head, query_arity, found, minimum, maximum, has_exact);
         }
         return;
     }
@@ -41136,9 +41676,10 @@ bool space_equation_head_arity_bounds_view(Space *space, SymbolId head,
     CETTA_SCOPED_SPACE_DEFINITIONS(observation, space);
     bool found = space_equation_head_arity_bounds(space, head, minimum,
                                                  maximum, has_exact, query_arity);
-    if (!space || !minimum || !maximum || !has_exact ||
-        !space_has_graded_equations(space) ||
-        !space_theory_head_has_graded_equation(space, head)) return found;
+    /* Where weights are read apart, the ordinary rules that the weighted ones
+     * stand for have been counted. */
+    if (!space || !minimum || !maximum || !has_exact || space_reads_weights_apart(space) ||
+        !space_may_grade_head(space, head)) return found;
     SpaceEquationCursor cursor;
     SpaceEquationOccurrenceId id;
     if (!space_equation_cursor_init_view(space, head, true, &cursor)) return found;
@@ -41578,6 +42119,8 @@ bool space_checkpoint_native_admitted(const Space *space,
     if (!space_checkpoint_head_chains_admitted(space, &space->eq_idx.head_occurrences, budget) ||
         (space->eq_idx.directional && !space_checkpoint_head_chains_admitted(
             space, space->eq_idx.directional, budget)) ||
+        (space->eq_idx.graded && !space_checkpoint_head_chains_admitted(
+            space, space->eq_idx.graded, budget)) ||
         !space_checkpoint_head_chains_admitted(space, &space->ty_idx.chains, budget) ||
         !space_checkpoint_marks_admitted(space, budget))
         return false;
@@ -41742,11 +42285,13 @@ bool space_checkpoint_native_copy(const Space *source, Space *image,
     if (budget->refusal) return false;
     if (!space_checkpoint_head_chains_copy(&source->eq_idx.head_occurrences,
             &image->eq_idx.head_occurrences, budget)) return false;
-    if (source->eq_idx.directional) {
-        image->eq_idx.directional = space_checkpoint_array_copy(
-            NULL, 0u, 1u, sizeof(*image->eq_idx.directional), budget);
-        if (!image->eq_idx.directional || !space_checkpoint_head_chains_copy(
-                source->eq_idx.directional, image->eq_idx.directional, budget))
+    for (int form = 0; form < 2; form++) {
+        const SpaceHeadChains *rows = form ? source->eq_idx.graded : source->eq_idx.directional;
+        if (!rows) continue;
+        SpaceHeadChains *copy = space_checkpoint_array_copy(
+            NULL, 0u, 1u, sizeof(*copy), budget);
+        *(form ? &image->eq_idx.graded : &image->eq_idx.directional) = copy;
+        if (!copy || !space_checkpoint_head_chains_copy(rows, copy, budget))
             return false;
     }
     image->eq_idx.directional_present = source->eq_idx.directional_present;
@@ -42077,6 +42622,10 @@ bool space_checkpoint_native_compare(const Space *a, const Space *b,
             a->eq_idx.directional != NULL, b->eq_idx.directional != NULL) ||
         (a->eq_idx.directional && !space_checkpoint_head_chains_compare("world.directional",
             a->eq_idx.directional, b->eq_idx.directional, read)) ||
+        !read->scalar(read->context, "world.graded_index",
+            a->eq_idx.graded != NULL, b->eq_idx.graded != NULL) ||
+        (a->eq_idx.graded && !space_checkpoint_head_chains_compare("world.graded",
+            a->eq_idx.graded, b->eq_idx.graded, read)) ||
         !read->scalar(read->context, "world.directional_present",
             a->eq_idx.directional_present, b->eq_idx.directional_present) ||
         !read->scalar(read->context, "world.declares_subtypes",

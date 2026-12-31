@@ -1022,8 +1022,8 @@ bool cetta_open_equation_program_refresh(
                     return false;
                 SymbolId head = SYMBOL_ID_NONE;
                 bool compound_subject = false;
-                SpaceTheoryAtomKind kind = space_theory_classify_atom(
-                    atom, &head, &compound_subject);
+                SpaceTheoryAtomKind kind = space_theory_classify_row(
+                    space, atom, &head, &compound_subject);
                 switch (kind) {
                 case SPACE_THEORY_ATOM_DATA:
                     continue;
@@ -4639,7 +4639,37 @@ static void oem_mark_tail(OemCompile *compile, uint32_t index) {
 
 static bool oem_build_builtin_entry(OemCompile *compile, Atom *expr,
                                     const PettaPlanNode *plan, uint32_t depth,
+                                    bool tail, uint32_t *out);
+
+/* An occurrence with a weight that nobody reads is its body, for each answer
+ * of the weight. */
+static bool oem_build_unread_weight(OemCompile *compile,
+                                    const PettaPlanNode *plan, uint32_t depth,
+                                    bool tail, Atom *body, Atom *before,
+                                    uint32_t *out) {
+    if (!before)
+        return oem_build_builtin_entry(compile, body, petta_plan_child(plan, 1u),
+                                       depth + 1u, tail, out);
+    uint32_t children[2];
+    OemNode both = {.kind = OEM_N_SEQUENCE, .count = 2u, .tail = tail};
+    if (!oem_build_value(compile, before, petta_plan_child(plan, 2u), depth + 1u,
+                         &children[0]) ||
+        !oem_build_builtin_entry(compile, body, petta_plan_child(plan, 1u),
+                                 depth + 1u, tail, &children[1]))
+        return false;
+    both.exposed = compile->nodes[children[1]].exposed;
+    return oem_node_children(compile, children, 2u, &both.first) &&
+        oem_node(compile, both, out);
+}
+
+static bool oem_build_builtin_entry(OemCompile *compile, Atom *expr,
+                                    const PettaPlanNode *plan, uint32_t depth,
                                     bool tail, uint32_t *out) {
+    Atom *body = NULL, *before = NULL;
+    if (compile->host && compile->host->weight_unread && plan &&
+        plan->role == PETTA_PLAN_STATIC_CALL && plan->child_count == 3u &&
+        compile->host->weight_unread(expr, &body, &before))
+        return oem_build_unread_weight(compile, plan, depth, tail, body, before, out);
     bool owned = oem_owned_call(compile, expr, plan);
     if (!owned && compile->host && compile->host->declared_builtin_protocol &&
         expr && expr->kind == ATOM_EXPR && expr->expr.len > 0u &&
@@ -7621,6 +7651,20 @@ static __attribute__((cold, noinline)) bool oem_record_rhs_read_names(
         const PettaPlanNode *rhs_plan,
         Atom *const *generic_host_exprs, uint32_t generic_host_len);
 
+/* The weight of a rule RHS that nobody reads, before its body ROOT. */
+static bool oem_build_weight_first(OemCompile *compile, Atom *rhs,
+                                   const PettaPlanNode *plan, uint32_t *root) {
+    if (!atom_is_symbol_id(rhs->expr.elems[0], g_builtin_syms.let))
+        return oem_reject(compile, "a kept body has a weight that is read");
+    uint32_t children[2] = {0u, *root};
+    OemNode both = {.kind = OEM_N_SEQUENCE, .count = 2u,
+                    .exposed = compile->nodes[*root].exposed};
+    return oem_build_value(compile, rhs->expr.elems[2],
+                           petta_plan_child(plan, 2u), 1u, &children[0]) &&
+        oem_node_children(compile, children, 2u, &both.first) &&
+        oem_node(compile, both, root);
+}
+
 /* One version of an equation: for a known result (OemEquation.known), or for
  * any where RELIES_ON_OPEN stays clear and else for an open one.  OWNER is
  * the named relation it belongs to, as OemCompile counts it. */
@@ -7686,10 +7730,13 @@ static bool oem_compile_equation_version(CettaOpenEquationProgram *program,
     if (ok && typed) {
         ok = oem_build_typed_protocol(&compile, typed, &root);
     } else if (ok && body_is_data) {
+        /* A weight is no part of the body that is kept: it runs first. */
+        Atom *weighted = space_weighted_body(rhs);
         OemNode value = {.kind = OEM_N_VALUE};
-        ok = oem_lower_pattern(&compile, rhs, NULL, 0u, false,
-                                &value.exposed) &&
-            oem_node(&compile, value, &root);
+        ok = oem_lower_pattern(&compile, weighted ? weighted : rhs, NULL, 0u,
+                                false, &value.exposed) &&
+            oem_node(&compile, value, &root) &&
+            (!weighted || oem_build_weight_first(&compile, rhs, rhs_plan, &root));
     } else {
         bool called = false;
         ok = ok && oem_build_tail(&compile, rhs, rhs_plan, 0u, &root) &&
@@ -9585,11 +9632,12 @@ static bool oem_compile_relation(CettaOpenEquationProgram *program,
             ok = false;
             break;
         }
+        Atom *rhs = equation->expr.elems[2];
+        Atom *weighted = body_is_data ? space_weighted_body(rhs) : NULL;
         ok = oem_compile_equation(program, petta, host, relation_index, true,
                                   body_is_data && !petta_semantics_held_body_runs(
-                                      equation->expr.elems[2]),
-                                  lhs, equation->expr.elems[2], rhs_plan,
-                                  NULL, reason);
+                                      weighted ? weighted : rhs),
+                                  lhs, rhs, rhs_plan, NULL, reason);
     }
     program->compiling_trusted = false;
     if (ok && relation_index == 0u && arity == 1u && !body_is_data &&

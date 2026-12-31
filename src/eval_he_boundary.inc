@@ -1409,6 +1409,15 @@ static void he_instruction_forward_returns(HeInstructionFrame *frame) {
     eval_reads_go(reads);
 }
 
+/* The call that FRAME, a step that runs a rule's weight first, works for:
+ * what its raw step was asked for, or what a function runs for. */
+static Atom *he_weight_step_call(HeInstructionFrame *frame) {
+    while (frame && !frame->function_caller && frame->kind != HE_INSTRUCTION_RAW)
+        frame = (HeInstructionFrame *)frame->continuation.next;
+    return !frame ? NULL
+        : frame->function_caller ? frame->function_caller : frame->atom;
+}
+
 static void he_instruction_resume(CettaOwnedFrameStack *stack) {
     HeInstructionFrame *frame = (HeInstructionFrame *)stack->top;
     Space *s = frame->space;
@@ -1431,9 +1440,11 @@ static void he_instruction_resume(CettaOwnedFrameStack *stack) {
             if (eval_failure_values() && ai_forward_failure(a, os, item, NULL, true))
                 continue;
             if (frame->phase == HE_INSTRUCTION_RAW_RETURNS) {
-                if (atom_head_symbol_id(result) == g_builtin_syms.function) {
+                Atom *step = he_weighted_step(s, a, result);
+                if (step != result ||
+                    atom_head_symbol_id(result) == g_builtin_syms.function) {
                     he_instruction_push(stack, HE_INSTRUCTION_RUN, s, a,
-                        result, frame->fuel, &item->env, os, NULL, NULL);
+                        step, frame->fuel, &item->env, os, NULL, NULL);
                     return;
                 }
                 he_instruction_publish_return(frame->target, item, result);
@@ -1728,6 +1739,18 @@ static void he_instruction_resume(CettaOwnedFrameStack *stack) {
             ai_publish_error(a, os, call_signature_error(
                 a, atom, "(superpose-bind (: <alternatives> Expression))"), &frame->env);
         }
+    } else if (nargs >= 2u && he_weight_met_is(atom)) {
+        /* The weight of a rule is met: its body is what the raw step gives. */
+        Atom *answer = NULL;
+        Atom *body = he_weight_next(a, atom, &frame->env, &answer);
+        if (body && atom_head_symbol_id(body) == g_builtin_syms.function) {
+            frame->phase = HE_INSTRUCTION_DONE;
+            he_instruction_push(stack, HE_INSTRUCTION_RUN, s, a,
+                body, child_fuel, &frame->env, os, NULL, NULL);
+            ((HeInstructionFrame *)stack->top)->function_caller =
+                he_weight_step_call(frame);
+        } else if (body || answer)
+            outcome_set_add(os, body ? body : answer, &frame->env);
     } else if (atom->kind == ATOM_EXPR && head == g_builtin_syms.unify &&
                active_profile_uses_rust_he_compat_semantics()) {
         /* Every arity other than four. The symbol keeps the printer's

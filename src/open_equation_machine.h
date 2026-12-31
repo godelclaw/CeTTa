@@ -93,6 +93,10 @@ typedef struct {
      * does. Calls made by an evaluated body keep their own occurrence plans. */
     bool entry_body_is_data;
     CettaEquationBodyView equation_body_view;
+    /* Whether EXPRESSION gives its body, *BODY, a weight that no run of the
+     * compiled code reads.  *BEFORE is what is then computed first, its
+     * answers unread, or NULL. */
+    bool (*weight_unread)(const Atom *expression, Atom **body, Atom **before);
     /* Whether an expression inside an equation head is a relational
      * occurrence, evaluated after the structural match with its value
      * unified with the query subterm, rather than data.  It mirrors the

@@ -1,0 +1,58 @@
+-- A weight rides beside the term. Walk is written without knowing of it. Each rule that the layer names multiplies the
+-- weight by its factor; a rule that it does not name is free.
+Module Weights {
+  Theory Walk {
+    Types { Place; }
+    Terms {
+      Mass . Place ::= "mass";
+      Link . Place ::= "link" Place;
+      A . Place ::= "a";  B . Place ::= "b";  C . Place ::= "c";  D . Place ::= "d";
+    }
+    Rewrites {
+      MassA: "Mass"() ~> "A"();
+      MassB: "Mass"() ~> "B"();
+      LinkAC: "Link"("A"()) ~> "C"();
+      LinkAD: "Link"("A"()) ~> "D"();
+      LinkBC: "Link"("B"()) ~> "C"();
+      Inside(x:Place, y:Place): if x ~> y then "Link"(x) ~> "Link"(y);
+    }
+  }
+  -- The layer in one block, as the compiler of layers reads it.
+  Theory LayeredWalk {
+    Walk
+    Types { Weight; }
+    Terms {
+      One . Weight ::= "one";
+      Half . Weight ::= "half" Weight;
+      Quarter . Weight ::= "quarter" Weight;
+      ThreeQuarters . Weight ::= "three-quarters" Weight;
+    }
+    Layer Weighed . Answer ::= Place "weighs" W:Weight {
+      MassA: W ~> "Half"(W);
+      MassB: W ~> "Half"(W);
+      LinkAC: W ~> "Quarter"(W);
+      LinkAD: W ~> "ThreeQuarters"(W);
+    }
+  }
+  -- The same rule by rule.
+  Theory WeightedWalk {
+    Walk
+    Types { Weight; Answer; }
+    Terms {
+      Weighed . Answer ::= Place "weighs" Weight;
+      One . Weight ::= "one";
+      Half . Weight ::= "half" Weight;
+      Quarter . Weight ::= "quarter" Weight;
+      ThreeQuarters . Weight ::= "three-quarters" Weight;
+    }
+    Rewrites {
+      WMassA(W:Weight): "Weighed"("Mass"(), W) ~> "Weighed"("A"(), "Half"(W));
+      WMassB(W:Weight): "Weighed"("Mass"(), W) ~> "Weighed"("B"(), "Half"(W));
+      WLinkAC(W:Weight): "Weighed"("Link"("A"()), W) ~> "Weighed"("C"(), "Quarter"(W));
+      WLinkAD(W:Weight): "Weighed"("Link"("A"()), W) ~> "Weighed"("D"(), "ThreeQuarters"(W));
+      WLinkBC(W:Weight): "Weighed"("Link"("B"()), W) ~> "Weighed"("C"(), W);
+      WInside(x:Place, y:Place, V:Weight, W:Weight): if "Weighed"(x, V) ~> "Weighed"(y, W) then "Weighed"("Link"(x), V) ~> "Weighed"("Link"(y), W);
+    }
+  }
+  theory WeightedWalk
+}

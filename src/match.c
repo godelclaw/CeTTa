@@ -5575,6 +5575,20 @@ bool bindings_promote_atoms_with_session(
         dst, session, bindings->prime_ext, false);
 }
 
+bool bindings_promote_prime_to_arena(Bindings *bindings, Arena *dst) {
+    if (!bindings || !dst)
+        return false;
+    if (!bindings->prime_ext)
+        return true;
+    AtomDeepCopySession *session = atom_deep_copy_session_new(dst);
+    if (!session)
+        return false;
+    bool ok = bindings_promote_occurrence_with_session(
+        dst, session, bindings->prime_ext, false);
+    atom_deep_copy_session_free(session);
+    return ok;
+}
+
 bool bindings_copy_owned_atoms_with_session(
     Bindings *bindings, Arena *dst, AtomDeepCopySession *session) {
     if (!bindings || !bindings_occurrence_readers_qualified(bindings->prime_ext,true,dst,session) ||
