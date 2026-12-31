@@ -59,6 +59,13 @@ typedef enum {
     PETTA_MACHINE_HOST_WEIGHT_FORM,
 } PettaMachineHostMode;
 
+/* The weights that a closed call has met on the way to its answer, in order,
+ * in the arena of the answer. */
+typedef struct {
+    Atom *const *weights;
+    uint32_t count;
+} CettaWeightsMet;
+
 /* The names of the forms that give and read weights, those of what a
  * reading answers, and a number that no other weight has. */
 typedef struct {
@@ -971,11 +978,13 @@ typedef struct {
      * synchronously. `source_call` is optional syntax already owned by the
      * caller; admission must not require a reconstructed call expression.
      * Returns a completed value, logical failure or interruption. Only false
-     * declines the realization, with the borrowed invocation untouched. */
+     * declines the realization, with the borrowed invocation untouched.
+     * MET takes the weights that the call has met; where it is NULL, a call
+     * whose weights the run reads is declined. */
     bool (*execute_prepared_pure_call)(
         void *context, Space *space, Arena *result_arena,
         const CettaInvocation *invocation, Atom *source_call,
-        CettaCallOutcome *outcome);
+        CettaWeightsMet *met, CettaCallOutcome *outcome);
     /* A closed call whose arguments are calls, run as one register region:
      * the register code evaluates the arguments and the call, and no
      * intermediate value leaves it.  Returns a completed value, logical

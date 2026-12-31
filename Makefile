@@ -34520,7 +34520,7 @@ SUITE_ASYMPTOTIC_GATES += test-weights-cost
 # collects its garbage at every chance.
 WEIGHTS_IN_PROGRAMS_V1 = petta/fold_steps he/fold_steps \
 	petta/weights_of_each_answer he/weights_of_each_answer \
-	petta/weights_in_functions \
+	petta/weights_in_functions he/weights_in_functions \
 	petta/unread_weights he/unread_weights \
 	he/weighted_arguments he/bindings_of_nested_runs \
 	$(if $(filter 1,$(ENABLE_LANG_PRIME)),prime/fold_steps prime/weights_of_each_answer \

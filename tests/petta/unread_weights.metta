@@ -78,3 +78,19 @@
 !(collapse (let (Z (S (S Z))) (from-tail Z) endless))
 !(collapse (let (Z (S (S Z))) (from-head Z) endless))
 !(collapse (let (Z (S (S Z))) (from-whole Z) endless))
+
+; A value that is written as data meets its pattern as it is written: a call in
+; it can have its head from the pattern.  The weight runs after the calls of
+; the pattern, and before those of the value.
+(= (made-of $x) (made $x))
+(= (say $x) (let $done (told $x) $x))
+(= (met $q) (let (pair $a (held $f)) (pair ($f $q) (held made-of)) ($a $f)))
+(= (met-weighted $q) (let (pair $a (held $f)) (weight:where (pair ($f $q) (held made-of)) 2) ($a $f)))
+(= (met-computed $q) (let (pair $a (held $f)) (weight:where (pair ($f $q) (held made-of)) (+ $q 1)) ($a $f)))
+(= (in-order $q) (let (pair (say $a) $b) (weight:where (pair 1 (say $q)) (say weight)) ($a $b)))
+!(let (pair $a (held $f)) (weight:where (weight:where (pair ($f 2) (held made-of)) (one)) 5) ($a $f))
+!(alike (met 2) (met-weighted 2))
+!(alike (met 2) (met-computed 2))
+!(in-order 2)
+!(let (Weighted $value $weight $from) (weight:read (algebra 0 1 + *) (met-weighted 2)) ($value $weight))
+!(let (Weighted $value $weight $from) (weight:read (algebra 0 1 + *) (met-computed 2)) ($value $weight))

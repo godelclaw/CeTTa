@@ -22,8 +22,9 @@ static Atom *query_probe_parse(Arena *arena, const char *text) {
 
 static bool query_probe_enter(void *context, Space *space, Arena *arena,
         const CettaInvocation *invocation, Atom *source,
-        CettaCallOutcome *outcome) {
+        CettaWeightsMet *met, CettaCallOutcome *outcome) {
     (void)space;
+    (void)met;
     QueryProbe *probe = context;
     CettaExprLen arity = 0u;
     assert(!source && cetta_invocation_arity(invocation, &arity) && arity == probe->arity);
@@ -61,8 +62,10 @@ static bool branch_fact(void *context, Space *space, Arena *scratch, Atom *call,
 }
 
 static bool branch_enter(void *context, Space *space, Arena *arena,
-                         const CettaInvocation *invocation, Atom *source, CettaCallOutcome *outcome) {
+                         const CettaInvocation *invocation, Atom *source,
+                         CettaWeightsMet *met, CettaCallOutcome *outcome) {
     (void)space;
+    (void)met;
     BranchProbe *p = context;
     Atom *answer = NULL;
     ++p->entries;

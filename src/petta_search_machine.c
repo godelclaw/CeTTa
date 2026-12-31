@@ -20483,6 +20483,44 @@ static bool petta_plan_is_written_data(const PettaPlanNode *plan) {
                     plan->output == PETTA_PLAN_OUTPUT_CONSTRUCTOR);
 }
 
+/* The weights around a let's value are goals between the pattern's calls and
+ * the value's.  VALUE and its plan become what the weights stand at. */
+static bool petta_machine_meeting_weights(
+    PettaMachineImpl *machine, Atom **value, const PettaPlanNode **plan,
+    PettaWrittenCalls *calls) {
+    const Atom *within = space_unweighted(*value);
+    while (*value != within) {
+        Atom *weight = (*value)->expr.elems[2];
+        if (weight->kind != ATOM_GROUNDED || machine->reading) {
+            PettaText goal, parts[2] = {
+                petta_text_value(petta_machine_boolean_value(machine, true)),
+                petta_text_occurrence(machine, weight, petta_plan_child(*plan, 2u)),
+            };
+            if (!petta_machine_write_text(machine,
+                    atom_head_symbol_id(*value), parts, 2u, &goal) ||
+                !petta_written_call_add(calls, goal.atom, goal.plan,
+                                        petta_fresh_variable(machine)))
+                return false;
+        }
+        *plan = petta_plan_child(*plan, 1u);
+        *value = (*value)->expr.elems[1];
+    }
+    return true;
+}
+
+/* What the weights around VALUE, if it has any without a check, stand at. */
+static Atom *petta_meeting_value(Atom *value, const PettaPlanNode **plan) {
+    Atom *within = space_unweighted(value);
+    const PettaPlanNode *inner = *plan;
+    for (Atom *part = value; part != within; part = part->expr.elems[1]) {
+        if (part->expr.len != 3u || !inner)
+            return value;
+        inner = petta_plan_child(inner, 1u);
+    }
+    *plan = inner;
+    return within;
+}
+
 /* The meeting of PATTERN and VALUE.  *MEETS is false where nothing is met but
  * the result of one call with what the value shows: the destination that the
  * two share does that (petta_machine_sequence_destination). */
@@ -20494,6 +20532,9 @@ static bool petta_machine_let_meeting(
     *meets = false;
     if (!machine->host.source_output_constraints || !pattern_plan)
         return true;
+    Atom *weighed = value;
+    const PettaPlanNode *weighed_plan = value_plan;
+    value = petta_meeting_value(value, &value_plan);
     if (!pattern_plan->contains_call) {
         /* Only a call in the value can need what the pattern brings. */
         if (pattern->kind != ATOM_EXPR || !value_plan ||
@@ -20511,7 +20552,9 @@ static bool petta_machine_let_meeting(
     }
     *meets = true;
     if (!petta_machine_output_pattern(machine, pattern, pattern_plan, epoch,
-            false, &meeting->calls, &meeting->pattern, NULL))
+            false, &meeting->calls, &meeting->pattern, NULL) ||
+        (value != weighed && !petta_machine_meeting_weights(
+            machine, &weighed, &weighed_plan, &meeting->calls)))
         return false;
     const size_t of_pattern = meeting->calls.len;
     meeting->calls.left_open = false;
@@ -24691,7 +24734,8 @@ static bool petta_table_postpone_default(PettaMachineImpl *machine,
  * variable, no delayed goal waits on it, and both tables
  * are ordinary tables with ground inputs, so the child's values rebased to
  * the parent's input are exactly the records a replay would derive. */
-static bool petta_reading_meet_all(PettaMachineImpl *machine, const Atom *weights);
+static bool petta_reading_meet_all(PettaMachineImpl *machine,
+                                   Atom *const *weights, CettaExprLen count);
 
 static PettaTableForwardAdmission petta_table_forward_admission(
     PettaMachineImpl *machine, const PettaChoice *choice,
@@ -25306,7 +25350,8 @@ static bool petta_machine_resume_table_choice(
                         value = record->expr.elems[1];
                 }
                 if (value && requested->weighs)
-                    value = petta_reading_meet_all(machine, value->expr.elems[1])
+                    value = petta_reading_meet_all(machine, value->expr.elems[1]->expr.elems,
+                                             value->expr.elems[1]->expr.len)
                         ? value->expr.elems[0] : NULL;
                 if (!value || !petta_push_unify(
                         machine, value,
@@ -26537,7 +26582,8 @@ static bool petta_machine_advance_choice(
                     PETTA_BINDING_MERGE_OUTCOME))
                 continue;
             if (weights && !(choice->as.outcomes.weights_from == PETTA_WEIGHTS_ALONE
-                    ? petta_reading_meet_all(machine, weights)
+                    ? petta_reading_meet_all(machine, weights->expr.elems,
+                                             weights->expr.len)
                     : petta_reading_add(machine, weights))) {
                 *failure = PETTA_MACHINE_STEP_CAPACITY;
                 return false;
@@ -40556,6 +40602,19 @@ static bool petta_machine_space_query_closed(
     return view->closed_state == PETTA_QUERY_CLOSED_YES;
 }
 
+/* The host answers the closed INVOCATION, CALL if that is written out.  A
+ * reading takes the weights that the call has met. */
+static bool petta_machine_host_closed_call(
+        PettaMachineImpl *machine, const CettaInvocation *invocation,
+        Atom *call, CettaCallOutcome *outcome) {
+    CettaWeightsMet met = {0};
+    return machine->host.execute_prepared_pure_call(
+               machine->host.context, machine->space, &machine->heap,
+               invocation, call, machine->reading ? &met : NULL, outcome) &&
+        (__builtin_expect(met.count == 0u, 1) ||
+         petta_reading_meet_all(machine, met.weights, met.count));
+}
+
 static bool petta_machine_run_prepared_call(
         PettaMachineImpl *machine, Atom *call, CettaCallOutcome *outcome) {
     if (__builtin_expect(machine->place_state.env.used != 0u, 0) &&
@@ -40568,9 +40627,7 @@ static bool petta_machine_run_prepared_call(
         .head = binding_value_from_atom(call->expr.elems[0]),
         .supplied = {.atoms = call->expr.elems + 1u, .count = call->expr.len - 1u},
     };
-    return machine->host.execute_prepared_pure_call(
-        machine->host.context, machine->space, &machine->heap,
-        &invocation, call, outcome);
+    return petta_machine_host_closed_call(machine, &invocation, call, outcome);
 }
 
 static bool petta_machine_execute_prepared_call(
@@ -40668,9 +40725,7 @@ static bool petta_machine_execute_prepared_query(
         if (frozen)
             resolved.supplied.atoms = frozen;
     }
-    return machine->host.execute_prepared_pure_call(
-        machine->host.context, machine->space, &machine->heap,
-        &resolved, NULL, outcome);
+    return petta_machine_host_closed_call(machine, &resolved, NULL, outcome);
 }
 
 /* A completed finite producer lends data occurrences to one outcome choice.
@@ -44073,10 +44128,10 @@ static bool petta_machine_meet_weight(
     return factor && petta_reading_add(machine, factor);
 }
 
-/* The path meets WEIGHTS, (WEIGHT ...), which another reading has kept with
- * an answer.  Each is a factor of its own here. */
-static bool petta_reading_meet_all(PettaMachineImpl *machine, const Atom *weights) {
-    CettaExprLen count = weights->expr.len;
+/* The path meets WEIGHTS, which a closed call has met or another reading has
+ * kept with an answer.  Each is a factor of its own here. */
+static bool petta_reading_meet_all(PettaMachineImpl *machine,
+                                   Atom *const *weights, CettaExprLen count) {
     if (count == 0u || machine->reading == 0u)
         return true;
     Atom **item = arena_alloc(&machine->heap, ((size_t)count + 2u) * sizeof(*item));
@@ -44086,7 +44141,7 @@ static bool petta_reading_meet_all(PettaMachineImpl *machine, const Atom *weight
         uint64_t source = machine->host.weight_forms->number();
         item[i + 2u] = petta_weight_factor(
             machine, machine->host.weight_forms->number(), source,
-            weights->expr.elems[i]);
+            weights[i]);
         if (!item[i + 2u])
             return false;
     }

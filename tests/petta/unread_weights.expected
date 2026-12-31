@@ -2,6 +2,9 @@
 (seen body)
 (seen 1)
 (seen weight)
+(seen 1)
+(seen weight)
+(seen 2)
 same
 same
 same
@@ -31,3 +34,9 @@ same
 ()
 ()
 ()
+((made 2) made-of)
+same
+same
+(1 2)
+(((made 2) made-of) 2)
+(((made 2) made-of) 3)

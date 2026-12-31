@@ -307,6 +307,9 @@ typedef enum {
     CETTA_PREPARED_PURE_EXPRESSION_SELF,
     /* The projected operand, for each answer of `before`, which is not read. */
     CETTA_PREPARED_PURE_EXPRESSION_AFTER,
+    /* The same, where the value of `before` is a weight that the run notes
+     * (CettaPreparedPureSourceView.weighs). */
+    CETTA_PREPARED_PURE_EXPRESSION_WEIGH,
 } CettaPreparedPureExpressionViewState;
 /* What a match is asked for. */
 typedef enum {
@@ -331,7 +334,8 @@ typedef enum {
 } CettaPreparedPureProjectionMode;
 typedef struct {
     Atom *projected;
-    /* AFTER: the operand that is computed first, or NULL for a value. */
+    /* AFTER: the operand that is computed first, or NULL for a value; WEIGH:
+     * the weight. */
     Atom *before;
     CettaPreparedPureProjectionMode projection_mode;
     CettaPreparedPureValueObservation observation;
@@ -550,6 +554,10 @@ typedef struct {
      * no completed frontier. Otherwise an incomplete native interrupts the
      * cursor and the caller's evaluation answers the call (HE, PeTTa). */
     bool native_keeps_incomplete_values;
+    /* The program reads each rule with its weight, and its run notes the
+     * weights that it meets (cetta_prepared_pure_program_met): a closed
+     * program that answers once. */
+    bool weighs;
 } CettaPreparedPureSourceView;
 
 CettaPreparedPureProgram *cetta_prepared_pure_program_compile(
@@ -1374,6 +1382,10 @@ bool cetta_prepared_pure_program_value_is_fully_evaluated(
 /* The arena holding a closed execution's collection survivors, or NULL when
  * no collection ran or a held execution keeps them; it dies with
  * cetta_prepared_pure_program_release_closed_execution. */
+/* The weights that the last run of a program which weighs has met on the way
+ * to its answer, in order.  They live until the program runs again. */
+Atom *const *cetta_prepared_pure_program_met(
+    const CettaPreparedPureProgram *program, size_t *count_out);
 Arena *cetta_prepared_pure_program_closed_survivor_arena(
     CettaPreparedPureProgram *program);
 void cetta_prepared_pure_program_release_closed_execution(

@@ -20317,6 +20317,14 @@ static bool he_meet_weight(const Atom *weight, uint64_t source) {
     return true;
 }
 
+/* The present path has met what a closed call of its own has met. */
+static bool he_meet_call(const CettaWeightsMet *met) {
+    for (uint32_t i = 0u; i < met->count; i++)
+        if (!he_meet_weight(met->weights[i], 0u))
+            return false;
+    return true;
+}
+
 /* Whether HE's own evaluator, which writes weights down, is to be given the
  * weights of the rules of CALL. */
 static bool he_weighs_rules_of(Space *space, const Atom *call) {
@@ -38097,7 +38105,7 @@ typedef struct PreparedPureCacheEntry {
     PreparedPureProgramKind kind;
     bool entry_arguments_are_values;
     bool total_structural_equality;
-    bool reads_weights;
+    uint8_t weights;  /* PreparedPureWeights */
     bool admission_refused;
     bool monotonic_effect_refusal;
     bool reads_prolog_live_table;
@@ -38105,12 +38113,30 @@ typedef struct PreparedPureCacheEntry {
     bool detached;
 } PreparedPureCacheEntry;
 
+/* What a prepared program does with the weights that its run meets: a program
+ * for one of these is another program than for the next. */
+typedef enum {
+    PREPARED_PURE_WEIGHTS_UNREAD = 0,
+    /* The run reads them, and what meets one is refused. */
+    PREPARED_PURE_WEIGHTS_REFUSED,
+    /* The program notes them for a caller that takes them
+     * (prepared_pure_closed_invocation_try). */
+    PREPARED_PURE_WEIGHTS_NOTED,
+} PreparedPureWeights;
+static _Thread_local bool g_prepared_pure_weighs;
+static PreparedPureWeights prepared_pure_weights(void) {
+    return __builtin_expect(!eval_run_reads_weights(), 1)
+        ? PREPARED_PURE_WEIGHTS_UNREAD
+        : g_prepared_pure_weighs ? PREPARED_PURE_WEIGHTS_NOTED
+                                 : PREPARED_PURE_WEIGHTS_REFUSED;
+}
+
 /* A remembered answer of the decline lookup for one head-keyed question.
  * `stamp` is the entry generation it was read under, plus one, so a zeroed
  * slot never answers. */
 static inline uint8_t prepared_pure_profile_key(const CettaProfile *profile) {
-    return (uint8_t)((profile ? ((unsigned)profile->id + 1u) << 1u : 0u) |
-                     (eval_run_reads_weights() ? 1u : 0u));
+    return (uint8_t)((profile ? ((unsigned)profile->id + 1u) << 2u : 0u) |
+                     prepared_pure_weights());
 }
 
 typedef struct {
@@ -66111,12 +66137,14 @@ static bool prepared_pure_closed_invocation_try(
     Space *space, Arena *destination, const CettaInvocation *invocation,
     Atom *call, int fuel, bool entry_arguments_are_values,
     bool preserve_internal_values, PreparedPureProgramCache *program_cache,
-    PreparedPureProgramKind kind, CettaCallOutcome *outcome);
+    PreparedPureProgramKind kind, CettaWeightsMet *met,
+    CettaCallOutcome *outcome);
 static bool prepared_pure_closed_result_try(
     Space *space, Arena *destination, Atom *call, int fuel,
     bool entry_arguments_are_values, bool preserve_internal_values,
     PreparedPureProgramCache *program_cache,
-    PreparedPureProgramKind kind, CettaCallOutcome *reply);
+    PreparedPureProgramKind kind, CettaWeightsMet *met,
+    CettaCallOutcome *reply);
 
 static bool prepared_pure_closed_call_try(
     Space *space, Arena *arena, Atom *call, int fuel,
@@ -81057,7 +81085,8 @@ static Atom *he_weight_next(Arena *arena, Atom *form, const Bindings *environmen
 
 /* The answers of a reading: each value of PRODUCT times the weights of FACTORS
  * from NEXT on.  No product gives no answer, and an error is the answer.  A
- * product is needed only for the next one: two arenas take turns. */
+ * number is needed only for the next product: two arenas take turns.  Any
+ * other product may hold the ones before it. */
 static bool he_fold_weights(Space *space, Arena *arena, Atom *algebra, Atom *value,
     Atom *product, Atom *const *factors, size_t next, size_t count,
     Atom *provenance, int fuel, const Bindings *found, const Bindings *environment,
@@ -81069,10 +81098,22 @@ static bool he_fold_weights(Space *space, Arena *arena, Atom *algebra, Atom *val
         begin[i] = arena_mark(&turns[i]);
     }
     bool ready = true, several = false;
+    /* A product of numbers is one operation, where the word is not the
+     * program's own. */
+    Atom *times = algebra->expr.elems[4];
+    const SymbolId word = times->kind == ATOM_SYMBOL
+        ? atom_symbol_current_id(times) : SYMBOL_ID_NONE;
+    const bool plain = fuel < 0 && is_grounded_op(word) &&
+        !eval_space_has_equations(space, word) &&
+        !space_head_declares_stored_type(space, word);
     for (; product && !several && next < count && !atom_is_empty(product) &&
            !atom_is_error(product); next++) {
         Arena *turn = &turns[next & 1u];
-        arena_reset(turn, begin[next & 1u]);
+        if (atom_is_number(product))
+            arena_reset(turn, begin[next & 1u]);
+        if (plain && grounded_try_number_arithmetic(turn, times,
+                (Atom *[]){product, factors[next]->expr.elems[3]}, 2u, &product))
+            continue;
         Atom *call = atom_expr3(turn, algebra->expr.elems[4], product,
                                 factors[next]->expr.elems[3]);
         __attribute__((cleanup(outcome_set_free))) OutcomeSet products;
@@ -89885,7 +89926,8 @@ static bool prepared_pure_closed_invocation_try(
     Atom *call, int fuel,
     bool entry_arguments_are_values,
     bool preserve_internal_values,
-    PreparedPureProgramCache *program_cache, PreparedPureProgramKind kind, CettaCallOutcome *outcome);
+    PreparedPureProgramCache *program_cache, PreparedPureProgramKind kind,
+    CettaWeightsMet *met, CettaCallOutcome *outcome);
 
 static bool prepared_pure_program_cache_has_decline_head(
     PreparedPureProgramCache *cache, Space *space, SymbolId head,
@@ -90078,10 +90120,30 @@ static bool he_dispatch_keeps_call(Space *space, SymbolId head,
         he_head_reaches_typed_dispatch(space, head, arity);
 }
 
+/* What is prepared from here to the end of the scope notes weights if NOTES
+ * says so. */
+static inline void prepared_pure_weighs_end(const bool *outer) {
+    g_prepared_pure_weighs = *outer;
+}
+#define PREPARED_PURE_WEIGHS(notes) \
+    const bool prepared_pure_weighed \
+        __attribute__((cleanup(prepared_pure_weighs_end))) = g_prepared_pure_weighs; \
+    g_prepared_pure_weighs = (notes)
+
+/* Whether a closed call of HEAD, written as CALL where its arguments are not
+ * values, runs as a program that notes the weights which it meets: HE's, for
+ * PeTTa's open machine notes them itself. */
+static bool prepared_pure_notes_weights(Space *space, SymbolId head, Atom *call) {
+    return eval_run_reads_weights() &&
+        eval_current_language_id() == CETTA_LANGUAGE_HE &&
+        eval_reads_weights_apart() && !g_prime_eval_stack_driver &&
+        (eval_run_weighs_head(space, head) || (call && eval_run_weighs_term(space, call)));
+}
+
 static bool petta_eval_machine_execute_prepared_pure_call(
     void *context, Space *space, Arena *result_arena,
     const CettaInvocation *invocation, Atom *source_call,
-    CettaCallOutcome *outcome) {
+    CettaWeightsMet *met, CettaCallOutcome *outcome) {
     CettaExprLen dispatch_arity = 0u;
     Atom *dispatch_head = invocation ? invocation->head.skeleton : NULL;
     if (g_he_shared_execution && g_he_shared_execution_typed_dispatch &&
@@ -90093,7 +90155,7 @@ static bool petta_eval_machine_execute_prepared_pure_call(
     return prepared_pure_closed_invocation_try(
         space, result_arena, invocation, source_call, -1, true, true,
         petta_eval_machine_prepared_pure_cache(context),
-        PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, outcome);
+        PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, met, outcome);
 }
 
 static bool petta_eval_machine_execute_prepared_pure_region(
@@ -90120,6 +90182,7 @@ static uint32_t petta_eval_machine_prepared_refused(
         petta_eval_machine_prepared_pure_cache(context);
     if (!program_cache)
         return false;
+    PREPARED_PURE_WEIGHS(prepared_pure_notes_weights(space, head, NULL));
     CettaLanguageId language_id = eval_current_language_id();
     CettaGsltPureCallMode call_mode = language_id == CETTA_LANGUAGE_PRIME
         ? CETTA_GSLT_PURE_CALL_CALL_BY_NEED
@@ -102208,7 +102271,7 @@ static bool prepared_pure_program_cache_entry_matches(
             entry_arguments_are_values &&
         entry->total_structural_equality ==
             total_structural_equality &&
-        entry->reads_weights == eval_run_reads_weights();
+        entry->weights == prepared_pure_weights();
 }
 
 /* NULL when there is no memory for the slots: nothing is remembered then. */
@@ -102646,7 +102709,7 @@ static bool prepared_pure_program_cache_store_entry(
         .call_mode = call_mode, .kind = kind,
         .entry_arguments_are_values = entry_arguments_are_values,
         .total_structural_equality = total_structural_equality,
-        .reads_weights = eval_run_reads_weights(),
+        .weights = prepared_pure_weights(),
         .admission_refused = admission_refused,
         .monotonic_effect_refusal = monotonic_effect_refusal,
         .prefix_epoch = read.prefix_epoch,
@@ -103072,7 +103135,8 @@ static bool prepared_pure_requires_native_handler(Space *space, const Atom *expr
     if (!native_control_profile_active()) return false;
     if (space_match_where_grade(expression)) return true;
     if (eval_reads_weights_apart())
-        return eval_run_weighs_head(space, atom_head_symbol_id(expression));
+        return !g_prepared_pure_weighs &&
+            eval_run_weighs_head(space, atom_head_symbol_id(expression));
     bool source_may_grade = expression && expression->kind == ATOM_EXPR && expression->expr.len &&
         atom_head_symbol_id(expression) != SYMBOL_ID_NONE &&
         space_has_graded_equations(space);
@@ -103299,6 +103363,9 @@ he_prepared_pure_expression_view(
         return CETTA_PREPARED_PURE_EXPRESSION_OPAQUE_VALUE;
     if (view && eval_unread_weight(expression, &view->projected, &view->before))
         return CETTA_PREPARED_PURE_EXPRESSION_AFTER;
+    if (view && g_prepared_pure_weighs &&
+        eval_read_weight(expression, &view->projected, &view->before))
+        return CETTA_PREPARED_PURE_EXPRESSION_WEIGH;
     if (prepared_pure_requires_native_handler(space, expression))
         return CETTA_PREPARED_PURE_EXPRESSION_CANONICAL_ONLY;
     /* In evaluated position neither symbol is an ordinary register
@@ -112089,7 +112156,7 @@ typedef struct {
     CettaPreparedPureProgram *program;
     ModulePureImporterStamp importers[MODULE_PURE_IMPORTER_SLOTS];
     uint8_t next_importer_slot;
-    bool reads_weights;
+    uint8_t weights;  /* PreparedPureWeights */
     bool reads_prolog_live_table;
     bool in_use;
     CettaPreparedRetry retry;
@@ -112209,7 +112276,7 @@ static __attribute__((cold, noinline)) CettaPreparedPureProgram *module_pure_pro
                     plan->total_structural_equality ||
                 entry->library_mask != library_mask ||
                 entry->profile != profile ||
-                entry->reads_weights != eval_run_reads_weights() ||
+                entry->weights != prepared_pure_weights() ||
                 entry->capability_revision != capability_revision)
                 continue;
             if (entry->in_use)
@@ -112321,7 +112388,7 @@ static __attribute__((cold, noinline)) CettaPreparedPureProgram *module_pure_pro
         .total_structural_equality = plan->total_structural_equality,
         .library_mask = library_mask,
         .profile = profile,
-        .reads_weights = eval_run_reads_weights(),
+        .weights = prepared_pure_weights(),
         .capability_revision = capability_revision,
         .prolog_live_table_revision = live_table_revision,
         .reads_prolog_live_table = mod_reads_live_table,
@@ -112334,13 +112401,42 @@ static __attribute__((cold, noinline)) CettaPreparedPureProgram *module_pure_pro
     return compiled;
 }
 
+/* Hands over the weights that PROGRAM's run has met, in DESTINATION.  One
+ * weight met many times, as a rule's own, is one atom there. */
+static bool prepared_pure_take_met(Arena *destination,
+        const CettaPreparedPureProgram *program, CettaWeightsMet *met) {
+    size_t count = 0u;
+    Atom *const *noted = cetta_prepared_pure_program_met(program, &count);
+    if (count == 0u)
+        return true;
+    Atom **weights = count <= UINT32_MAX / 2u
+        ? arena_alloc(destination, count * sizeof(*weights)) : NULL;
+    if (!weights)
+        return false;
+    for (size_t i = 0u; i < count; i++) {
+        size_t same = i;
+        for (size_t back = 1u; back <= 4u && back <= i && same == i; back++)
+            if (noted[i - back] == noted[i])
+                same = i - back;
+        weights[i] = same < i ? weights[same]
+                              : atom_deep_copy(destination, noted[i]);
+        if (!weights[i])
+            return false;
+    }
+    *met = (CettaWeightsMet){weights, (uint32_t)count};
+    return true;
+}
+
+/* MET takes the weights that the call has met where the run reads them.  NULL
+ * for a caller that has no use for them: such a call is then refused. */
 static bool prepared_pure_closed_invocation_try(
     Space *space, Arena *destination, const CettaInvocation *invocation,
     Atom *call, int fuel,
     bool entry_arguments_are_values,
     bool preserve_internal_values,
     PreparedPureProgramCache *program_cache,
-    PreparedPureProgramKind kind, CettaCallOutcome *reply) {
+    PreparedPureProgramKind kind, CettaWeightsMet *met,
+    CettaCallOutcome *reply) {
     if (he_retained_execution_active()) return false;
     if (!reply || (kind != PREPARED_PURE_PROGRAM_SINGLE_VALUE &&
                    kind != PREPARED_PURE_PROGRAM_OPTIONAL_VALUE)) return false;
@@ -112358,7 +112454,12 @@ static bool prepared_pure_closed_invocation_try(
         binding_value_is_contextual(invocation->head) ||
         invocation->head.skeleton->kind != ATOM_SYMBOL)
         return false;
+    if (met) *met = (CettaWeightsMet){0};
     CETTA_SCOPED_SPACE_DEFINITIONS(prepared_pure_observation, space);
+    const bool weighs = met && prepared_pure_notes_weights(space,
+        atom_symbol_current_id(invocation->head.skeleton),
+        entry_arguments_are_values ? NULL : call);
+    PREPARED_PURE_WEIGHS(weighs);
     PreparedPureCacheLease cache_lease
         __attribute__((cleanup(prepared_pure_cache_lease_release))) = {0};
     CettaPreparedPureProgram *early_program = NULL;
@@ -112446,6 +112547,7 @@ static bool prepared_pure_closed_invocation_try(
             entry_arguments_are_values, program_cache,
             early_program != NULL, &plan))
         return false;
+    plan.source_view.weighs = weighs;
     /* No question would be answered (prepared_pure_question_space). */
     if ((plan.asks || cetta_prepared_pure_program_asks(early_program)) &&
         eval_reads_decide_answer())
@@ -112756,6 +112858,7 @@ static bool prepared_pure_closed_invocation_try(
         prepared_pure_nursery_budget_bytes();
     bool optional_program = cetta_prepared_pure_program_returns_optional(program);
     bool handled;
+    g_prepared_pure_weighs = false;
     if (optional_program) {
         cetta_runtime_stats_inc(CETTA_RUNTIME_COUNTER_PREPARED_OPTIONAL_CALL_ADMISSION);
         Atom *optional_value = NULL;
@@ -112777,6 +112880,7 @@ static bool prepared_pure_closed_invocation_try(
             program, machine_arena, machine_nursery_budget,
             eval_prepared_pure_interrupt_poll, NULL, &returned);
     }
+    g_prepared_pure_weighs = weighs;
     /* A native raised during a compiled instruction has already handed its
      * diagnostic to the explicit owner. Finish this call on that channel;
      * canonical replay would duplicate the work preceding the failure. */
@@ -112795,7 +112899,9 @@ static bool prepared_pure_closed_invocation_try(
                      destination, machine_result, machine_arena,
                      machine_arena_mark, program))
         : NULL;
-    if (handled && returned.kind == CETTA_CALL_VALUE && !result) {
+    if (handled && ((returned.kind == CETTA_CALL_VALUE && !result) ||
+                    (weighs && returned.kind != CETTA_CALL_FAILURE &&
+                     !prepared_pure_take_met(destination, program, met)))) {
         eval_mark_interrupted(CETTA_EVAL_INCOMPLETE_HOST_FAILURE);
         interrupted = true;
     }
@@ -112929,14 +113035,15 @@ static bool prepared_pure_closed_result_try(
     Space *space, Arena *destination, Atom *call, int fuel,
     bool entry_arguments_are_values, bool preserve_internal_values,
     PreparedPureProgramCache *program_cache,
-    PreparedPureProgramKind kind, CettaCallOutcome *reply) {
+    PreparedPureProgramKind kind, CettaWeightsMet *met,
+    CettaCallOutcome *reply) {
     if (!call || call->kind != ATOM_EXPR || !call->expr.len)
         return false;
     CettaInvocation invocation = {.head = binding_value_from_atom(call->expr.elems[0]),
         .supplied = {.atoms = call->expr.elems + 1u, .count = call->expr.len - 1u}};
     return prepared_pure_closed_invocation_try(space, destination, &invocation,
         call, fuel, entry_arguments_are_values, preserve_internal_values,
-        program_cache, kind, reply);
+        program_cache, kind, met, reply);
 }
 
 static bool prepared_pure_closed_call_try(
@@ -112951,7 +113058,8 @@ static bool prepared_pure_closed_call_try(
     CettaInvocation invocation = {.head = binding_value_from_atom(call->expr.elems[0]),
         .supplied = {.atoms = call->expr.elems + 1u, .count = call->expr.len - 1u}};
     return prepared_pure_closed_invocation_try(space, destination, &invocation,
-        call, fuel, entry_arguments_are_values, preserve_internal_values, program_cache, PREPARED_PURE_PROGRAM_SINGLE_VALUE, outcome);
+        call, fuel, entry_arguments_are_values, preserve_internal_values, program_cache,
+        PREPARED_PURE_PROGRAM_SINGLE_VALUE, NULL, outcome);
 }
 
 /* Answers published into the destination as the enumeration visits them.
@@ -114979,7 +115087,7 @@ static bool petta_eval_open_execute_pure_relation(
      * takes has none, and in Relay it is the call as a value. */
     if (!prepared_pure_closed_invocation_try(space, arena, &invocation, NULL, -1,
             true, true, petta_eval_machine_prepared_pure_cache(context),
-            PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, &returned)) {
+            PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, NULL, &returned)) {
         arena_reset(arena, mark);
         return false;
     }
@@ -124725,9 +124833,13 @@ tail_call: ;
         !(language_id == CETTA_LANGUAGE_PRIME &&
           prime_eval_stack_target_weak_head(os))) {
         CettaCallOutcome reply;
+        CettaWeightsMet met = {0};
         if (prepared_pure_closed_result_try(
                 s, a, atom, fuel, false, false, program_cache,
-                PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, &reply)) {
+                PREPARED_PURE_PROGRAM_OPTIONAL_VALUE,
+                __builtin_expect(g_he_weights != NULL, 0) ? &met : NULL, &reply)) {
+            if (__builtin_expect(met.count != 0u, 0) && !he_meet_call(&met))
+                return;
             if (reply.kind == CETTA_CALL_FAILURE) {
                 petta_directive_note_answer(atom, false);
                 return;

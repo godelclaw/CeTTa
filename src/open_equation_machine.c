@@ -5533,12 +5533,19 @@ static bool oem_atoms_share_variable(const Atom *part, const Atom *other,
 }
 
 /* Whether a let has calls beside data that is decided when it is reached:
- * calls in the pattern, and the value is written as data (DATA) or the
+ * calls in the pattern, and the value is written as data (DATA), or the
  * pattern has data after a call that may change the program; or calls in
- * such a value (DATA_CALLS) that need what the pattern brings. */
+ * such a value that need what the pattern brings.  VALUE with a weight, and
+ * its plan, is written as what the weight stands at. */
 static bool oem_pattern_has_late_data(OemCompile *compile, uint32_t goals,
         Atom *pattern, const PettaPlanNode *plan, const Atom *data,
-        const PettaPlanNode *data_plan) {
+        Atom *value, const PettaPlanNode *data_plan) {
+    const Atom *within = compile->petta ? space_unweighted(value) : value;
+    if (within != value) {
+        for (; value != within && data_plan; value = value->expr.elems[1])
+            data_plan = petta_plan_child(data_plan, 1u);
+        data = oem_written_data(within, data_plan) ? within : NULL;
+    }
     const bool data_calls = data_plan && data_plan->contains_call;
     bool changed = false;
     return compile->pattern_goal_len != goals
@@ -5595,6 +5602,7 @@ static bool oem_build_let(OemCompile *compile, Atom *expr,
             return false;
         if (oem_pattern_has_late_data(compile, goals, expr->expr.elems[pattern],
                                       petta_plan_child(plan, pattern), data,
+                                      expr->expr.elems[producer],
                                       petta_plan_child(plan, producer)))
             return oem_pattern_beside_data(compile, expr, plan, depth, goals,
                                            out);
@@ -5637,7 +5645,7 @@ static bool oem_build_let(OemCompile *compile, Atom *expr,
                 return false;
             if (oem_pattern_has_late_data(compile, goals,
                     expr->expr.elems[pattern], petta_plan_child(plan, pattern),
-                    data, petta_plan_child(plan, producer)))
+                    data, expr->expr.elems[producer], petta_plan_child(plan, producer)))
                 return oem_pattern_beside_data(compile, expr, plan, depth,
                                                goals, out);
         }
@@ -5713,6 +5721,7 @@ static bool oem_build_let(OemCompile *compile, Atom *expr,
                 return false;
             if (oem_pattern_has_late_data(compile, goals, pair->expr.elems[0],
                                           petta_plan_child(pair_plan, 0u), data,
+                                          pair->expr.elems[1],
                                           petta_plan_child(pair_plan, 1u)))
                 return oem_pattern_beside_data(compile, expr, plan, depth,
                                                goals, out);
@@ -7518,9 +7527,10 @@ static bool oem_mark_first_stores(OemCompile *compile, OemEquation *equation) {
         if (result != UINT32_MAX) {
             if (!(flow[result] & OEM_SLOT_MUST_SEEN))
                 stored[result] = 1u;
-            if (!(flow[result] & OEM_SLOT_MAY_SEEN))
-                candidate[pc - first] =
-                    flow[result] & (OEM_SLOT_FALLBACK | OEM_SLOT_OUTPUT)
+            /* A slot that only some path before has filled is asked. */
+            if (!(flow[result] & OEM_SLOT_MUST_SEEN))
+                candidate[pc - first] = flow[result] &
+                    (OEM_SLOT_FALLBACK | OEM_SLOT_OUTPUT | OEM_SLOT_MAY_SEEN)
                         ? OEM_STORE_IF_EMPTY : OEM_STORE_FIRST;
             flow[result] = OEM_SLOT_MUST_SEEN | OEM_SLOT_MAY_SEEN;
         }

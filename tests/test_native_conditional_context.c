@@ -2713,7 +2713,8 @@ static Atom *caller_result_value(Arena *arena) {
 
 static bool caller_prepared_result(void *context, Space *space, Arena *arena,
         const CettaInvocation *invocation, Atom *source_call,
-        CettaCallOutcome *returned) {
+        CettaWeightsMet *met, CettaCallOutcome *returned) {
+    (void)met;
     (void)context;
     (void)space;
     (void)source_call;
@@ -6341,7 +6342,8 @@ static unsigned he_prepared_completion_controls(void) {
                 .supplied = {.atoms = &value, .count = 1u}};
             CettaCallOutcome returned;
             bool invoked = prepared_pure_closed_invocation_try(&space, &arena,
-                &invocation, NULL, -1, true, true, NULL, PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, &returned);
+                &invocation, NULL, -1, true, true, NULL, PREPARED_PURE_PROGRAM_OPTIONAL_VALUE,
+                NULL, &returned);
             assert(invoked || !required);
             if (invoked) {
                 assert(returned.kind == CETTA_CALL_VALUE &&
@@ -13066,9 +13068,9 @@ static PettaOpenRelationAcquireStatus branch_open(
 
 static bool branch_value(void *context, Space *space, Arena *arena,
                          const CettaInvocation *invocation, Atom *call,
-                         CettaCallOutcome *outcome) {
+                         CettaWeightsMet *met, CettaCallOutcome *outcome) {
     bool handled = petta_eval_machine_execute_prepared_pure_call(
-        context, space, arena, invocation, call, outcome);
+        context, space, arena, invocation, call, met, outcome);
     branch_values += handled;
     return handled;
 }

@@ -15940,10 +15940,11 @@ static bool source_segment_bind_wake(void *context, Arena *arena,
 
 static bool source_segment_true(void *context, Space *space, Arena *arena,
         const CettaInvocation *invocation, Atom *source_call,
-        CettaCallOutcome *outcome) {
+        CettaWeightsMet *met, CettaCallOutcome *outcome) {
     (void)context;
     (void)space;
     (void)source_call;
+    (void)met;
     CettaExprLen arity = 0u;
     if (!cetta_invocation_arity(invocation, &arity) || arity != 1u ||
         !atom_is_symbol(invocation->head.skeleton, "wake-truth") ||

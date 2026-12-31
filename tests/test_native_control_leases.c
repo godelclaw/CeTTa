@@ -14339,7 +14339,7 @@ static void prepared_result_cache_case(CettaLanguageId language) {
         CettaCallOutcome reply = {0};
         bool completed = prepared_pure_closed_result_try(&space, &arena,
             parse_one(&arena, calls[i]), -1, true, true, &cache,
-            PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, &reply);
+            PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, NULL, &reply);
         /* Value cases must complete on the prepared route. An empty optional
          * result may either return logical failure or decline to the generic
          * evaluator, depending on the dialect's compiled program. */
@@ -14364,7 +14364,7 @@ static void prepared_result_cache_case(CettaLanguageId language) {
              * accepts exactly one value. Its refusal leaves that entry. */
             CHECK(!prepared_pure_closed_result_try(&space, &arena,
                 parse_one(&arena, "(result-maybe Nil)"), -1, true, true, &cache,
-                PREPARED_PURE_PROGRAM_SINGLE_VALUE, &reply));
+                PREPARED_PURE_PROGRAM_SINGLE_VALUE, NULL, &reply));
         }
     }
     /* Changing the source cannot reuse either compiled body. */
@@ -14374,7 +14374,7 @@ static void prepared_result_cache_case(CettaLanguageId language) {
         assert(petta_program_synchronize_space(context.petta_program, &space));
     CHECK(!prepared_pure_closed_result_try(&space, &arena,
         parse_one(&arena, "(result-direct 7)"), -1, true, true, &cache,
-        PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, &reply));
+        PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, NULL, &reply));
 #if CETTA_BUILD_WITH_RUNTIME_STATS
     if (!was_enabled) cetta_runtime_stats_disable();
 #endif

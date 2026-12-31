@@ -5,8 +5,9 @@ costs little more than it takes to write it down.
 Each program has one place in the body of its function that may bear a
 weight.  It runs as it is, with a number as the weight, and with a weight that
 is computed: the answers are the same, and the work is at most doubled.  Then
-its weights are read, hundreds or thousands of them, in PeTTa: each may cost
-as much as some two dozen ordinary calls.  The work is counted in user-space
+its weights are read, hundreds or thousands of them: each may cost as much as
+some two dozen ordinary calls, or half again as much as the step it stands in
+where that step is itself more work.  The work is counted in user-space
 instructions, whatever the machine's load.
 
 Usage: check_weights_cost.py CETTA
@@ -17,7 +18,8 @@ import sys
 from instruction_count import instructions, startup
 
 UNREAD = 2.0     # times the plain program's work
-READ = 12_000    # instructions for each weight that is met
+READ = 12_000    # instructions for each weight that is met, or
+STEP = 1.5       # times the plain program's work for each of them
 
 RANGE = "(= (range $n) (if (== $n 0) () (cons-atom $n (range (- $n 1)))))\n"
 # The program with its weighted place in [[ ]], its question, the answer, and
@@ -79,11 +81,11 @@ def main():
                 report(unread <= UNREAD * plain,
                        f"{language}: {name}: {plain / 1e6:.2f}M instructions, with {kind} that nobody reads "
                        f"{unread / 1e6:.2f}M (at most {UNREAD:.0f} times)")
-                if language == "petta":
-                    each = (work(weight, "(let (Weighted $value $weight $from) "
-                                         f"(weight:read (algebra 0 1 + *) {question}) $value)") - plain) / weights
-                    report(each <= READ, f"{language}: {name}: {kind} that is read costs {each:.0f} instructions "
-                                         f"(at most {READ})")
+                each = (work(weight, "(let (Weighted $value $weight $from) "
+                                     f"(weight:read (algebra 0 1 + *) {question}) $value)") - plain) / weights
+                most = max(READ, STEP * plain / weights)
+                report(each <= most, f"{language}: {name}: {kind} that is read costs {each:.0f} instructions "
+                                     f"(at most {most:.0f})")
     sys.exit(1 if failed else 0)
 
 

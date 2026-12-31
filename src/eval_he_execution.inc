@@ -6856,9 +6856,11 @@ static bool he_argument_formals_read(Space *space, Arena *arena,
              ready[i]->ground.gkind == GV_BIGINT ||
              ready[i]->ground.gkind == GV_RATIONAL))
             continue;
-        bool typed = computed[i]
-            ? he_operand_static_type(space, arena, call[i], &types[i])
-            : he_value_static_type(space, arena, ready[i], &types[i]);
+        /* HE types a written weight as the body that it stands at. */
+        Atom *operand = computed[i] ? space_unweighted(call[i]) : ready[i];
+        bool typed = computed[i] && (operand == call[i] || operand->kind == ATOM_EXPR)
+            ? he_operand_static_type(space, arena, operand, &types[i])
+            : he_value_static_type(space, arena, operand, &types[i]);
         if (!typed) {
             *defer = true;
             return true;
@@ -9267,13 +9269,35 @@ static bool he_shared_execution_run(Space *space, Arena *arena, Atom *source,
  * dropped before the body that it stands at, and a reading is the expression
  * that it reads after a product of its algebra.  NULL where TERM is nested
  * too deeply, or an algebra is not written out.  Of a rule's BODY the
- * machine takes weights alone: a check and a reading stay as they are. */
-static Atom *he_weights_as_plain(Arena *arena, Atom *term, bool body_of_rule,
-                                 uint32_t depth) {
+ * machine takes weights alone: a check and a reading stay as they are.
+ * MEMORY keeps what a shared part has become. */
+static Atom *he_weights_as_plain_part(Arena *arena, Atom *term, bool body_of_rule,
+                                      AtomPairMemory *memory, uint32_t depth);
+
+static Atom *he_weights_as_plain_in(Arena *arena, Atom *term, bool body_of_rule,
+                                    AtomPairMemory *memory, uint32_t depth) {
     if (!term || term->kind != ATOM_EXPR)
         return term;
     if (depth == 64u)
         return NULL;
+    const AtomPair part = atom_pair(term, NULL);
+    const AtomPairKept *kept = atom_pair_memory_recall(memory, part);
+    if (kept)
+        return (Atom *)kept->result;
+    uint64_t begun = atom_pair_memory_begin(memory, term->expr.len);
+    Atom *plain = he_weights_as_plain_part(arena, term, body_of_rule, memory, depth);
+    if (plain)
+        atom_pair_memory_finish_with(memory, part, begun, (uintptr_t)plain);
+    return plain;
+}
+
+static Atom *he_weights_as_plain(Arena *arena, Atom *term, bool body_of_rule) {
+    __attribute__((cleanup(atom_pair_memory_end))) AtomPairMemory memory = {0};
+    return he_weights_as_plain_in(arena, term, body_of_rule, &memory, 0u);
+}
+
+static Atom *he_weights_as_plain_part(Arena *arena, Atom *term, bool body_of_rule,
+                                      AtomPairMemory *memory, uint32_t depth) {
     const PettaWeightForms *forms = eval_weight_forms();
     SymbolId head = atom_head_symbol_id(term);
     Atom *weight = NULL, *check = NULL, *body = NULL;
@@ -9299,8 +9323,8 @@ static Atom *he_weights_as_plain(Arena *arena, Atom *term, bool body_of_rule,
         weight = atom_expr3(arena, algebra->expr.elems[4], one, one);
     }
     if (body) {
-        weight = he_weights_as_plain(arena, weight, body_of_rule, depth + 1u);
-        body = he_weights_as_plain(arena, body, body_of_rule, depth + 1u);
+        weight = he_weights_as_plain_in(arena, weight, body_of_rule, memory, depth + 1u);
+        body = he_weights_as_plain_in(arena, body, body_of_rule, memory, depth + 1u);
         if (!weight || !body) return NULL;
         if (weight->kind == ATOM_GROUNDED && !check)
             return body;
@@ -9314,8 +9338,8 @@ static Atom *he_weights_as_plain(Arena *arena, Atom *term, bool body_of_rule,
     }
     Atom **parts = NULL;
     for (CettaExprIndex index = 0u; index < term->expr.len; index++) {
-        Atom *part = he_weights_as_plain(arena, term->expr.elems[index],
-                                         body_of_rule, depth + 1u);
+        Atom *part = he_weights_as_plain_in(arena, term->expr.elems[index],
+                                            body_of_rule, memory, depth + 1u);
         if (!part) return NULL;
         if (part == term->expr.elems[index]) continue;
         if (!parts) {
@@ -9333,7 +9357,7 @@ static Atom *he_rule_body_as_plain(Arena *arena, Atom *body) {
     if (!body || !space_weights_are_spelled() || !eval_reads_weights_apart() ||
         !native_control_profile_active())
         return body;
-    Atom *plain = he_weights_as_plain(arena, body, true, 0u);
+    Atom *plain = he_weights_as_plain(arena, body, true);
     return plain ? plain : body;
 }
 
@@ -9504,7 +9528,7 @@ static inline __attribute__((always_inline)) bool he_shared_execution_try_kernel
         CettaCallOutcome result;
         if (prepared_pure_closed_result_try(
                 space, arena, source, fuel, false, false, cache,
-                PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, &result)) {
+                PREPARED_PURE_PROGRAM_OPTIONAL_VALUE, NULL, &result)) {
             if (result.kind == CETTA_CALL_VALUE)
                 outcome_set_add_prefixed(arena, outcomes, result.term, &empty,
                     outer, preserve_bindings);
@@ -9545,7 +9569,7 @@ static bool he_shared_execution_read(Space *space, Arena *arena, Atom *reading,
         return false;
     CETTA_SCOPED_SPACE_DEFINITIONS(he_execution_observation, space);
     HeSharedExecutionPlan plan;
-    Atom *plain = he_weights_as_plain(arena, reading, false, 0u);
+    Atom *plain = he_weights_as_plain(arena, reading, false);
     if (!plain || !he_shared_execution_admit_environment(space, arena, plain,
             preserve_bindings, environment, &plan) ||
         !he_shared_execution_effects_allowed(&plan, reading))

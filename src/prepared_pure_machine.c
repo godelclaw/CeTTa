@@ -49,6 +49,9 @@ typedef enum {
      * names it.  Where it has an answer, the names of its pattern have their
      * values and the child before the last answers; where not, the last. */
     PREPARED_PURE_ASK,
+    /* Notes the value of child 0 as a weight that the run has met: the bound
+     * value of a let whose variable nothing reads. */
+    PREPARED_PURE_WEIGH,
     PREPARED_PURE_IF,
     PREPARED_PURE_CALL,
     /* Choice zero: no answer.  A producer's step lowering makes it a failing
@@ -679,6 +682,8 @@ typedef enum {
      * one, or that the question names: its names take their values, or, where
      * no atom fits, it continues at `target`. */
     PREPARED_PURE_CODE_ASK,
+    /* Note the operand as a weight that the run has met. */
+    PREPARED_PURE_CODE_WEIGH,
     /* Bind fresh-pair pattern `auxiliary` against what decons-atom node
      * `target` answers for the operand, its two parts met directly where
      * the pair they make is an ordinary expression. */
@@ -823,12 +828,14 @@ typedef struct {
  * activation of its PROTECT, by the number of activations up to it, and the
  * instruction there.  Its registers are those below slot_len, which every
  * activation above it leaves alone, and the range instances above witness_len
- * are owed by activations that end (PartialReturn.Stack.guard). */
+ * are owed by activations that end (PartialReturn.Stack.guard).  The weights
+ * noted above met_len belong to no answer. */
 typedef struct {
     uint32_t pc;
     uint32_t frames;
     uint32_t slot_len;
     uint32_t witness_len;
+    size_t met_len;
 } PreparedPureHandler;
 
 /* How a call of a head enters its equation, decided when the program is
@@ -1285,9 +1292,9 @@ struct CettaPreparedPureProgram {
     /* Some application's head is bound at run time
      * (PREPARED_PURE_BUILD_DATA_HEAD). */
     bool applies_bound_head;
-    /* Some node is a PREPARED_PURE_CASE or a PREPARED_PURE_ASK, whose second
-     * way on only register code has. */
-    bool catches_absence;
+    /* Some node is one that only register code runs: a PREPARED_PURE_CASE or
+     * a PREPARED_PURE_ASK, for its second way on, or a PREPARED_PURE_WEIGH. */
+    bool needs_code;
     /* Whether some part of it makes an answer of none, rather than passing one
      * on: choice zero, a pattern or a guard that a value may miss, an operation
      * without a value for some operands. */
@@ -1310,6 +1317,14 @@ struct CettaPreparedPureProgram {
     Arena gc_survivor;
     bool gc_survivor_ready;
     size_t gc_survivor_bytes;
+    /* The weights that the run has met so far (PREPARED_PURE_CODE_WEIGH):
+     * literals of the program, or values kept in met_values. */
+    Atom **met;
+    size_t met_len;
+    size_t met_cap;
+    Arena met_values;
+    ArenaMark met_values_base;
+    bool met_values_ready;
     /* Typings inferred for untyped heads (PreparedPureHead.first_inferred). */
     struct PreparedPureTypeSet *inferred_sets;
     size_t inferred_len;
@@ -4464,8 +4479,8 @@ static bool prepared_pure_add_node(
              CETTA_GSLT_PREPARED_PURE_INTRINSIC_CONSTRUCT_EXPRESSION_CONS);
     program->applies_bound_head |= node.kind == PREPARED_PURE_BUILD &&
         node.auxiliary == PREPARED_PURE_BUILD_DATA_HEAD;
-    program->catches_absence |= node.kind == PREPARED_PURE_CASE ||
-        node.kind == PREPARED_PURE_ASK;
+    program->needs_code |= node.kind == PREPARED_PURE_CASE ||
+        node.kind == PREPARED_PURE_ASK || node.kind == PREPARED_PURE_WEIGH;
     program->makes_absence |= prepared_pure_node_makes_absence(program, &node);
     program->has_native_calls |= node.kind == PREPARED_PURE_INTRINSIC &&
         node.intrinsic_instruction ==
@@ -5663,6 +5678,14 @@ static const void *prepared_pure_projected_source_child(
     return NULL;
 }
 
+/* Whether a rule of HEAD can have a weight that the program's run notes: the
+ * rule is then no answer by itself. */
+static bool prepared_pure_rules_weigh(const CettaPreparedPureProgram *program,
+                                      SymbolId head) {
+    return program->source_view.weighs &&
+        space_may_grade_head(program->space, head);
+}
+
 typedef enum {
     PREPARED_PURE_GUARDED_EQUATION_ERROR = -1,
     PREPARED_PURE_GUARDED_EQUATION_NOT_APPLICABLE = 0,
@@ -5675,7 +5698,8 @@ static bool prepared_pure_equations_say_empty(
         CettaPreparedPureProgram *program, SymbolId head) {
     prepared_pure_note_read_head(program, head);
     SpaceEquationCursor cursor;
-    if (!space_equation_cursor_init(program->space, head, &cursor))
+    if (prepared_pure_rules_weigh(program, head) ||
+        !space_equation_cursor_init(program->space, head, &cursor))
         return false;
     for (;;) {
         SpaceEquationOccurrenceId id;
@@ -6960,6 +6984,9 @@ static Atom *prepared_pure_substitute_var(
     return result;
 }
 
+static bool prepared_pure_rules_weigh(const CettaPreparedPureProgram *program,
+                                      SymbolId head);
+
 /* A function answering Empty answers nothing, and one answering
  * NotReducible leaves its call to HE: both are the canonical evaluator's to
  * answer. */
@@ -6982,8 +7009,9 @@ static bool prepared_pure_written_constructor(
         if (arguments[i] != HE_MACRO_ARGUMENT_WRITTEN)
             return false;
     }
-    Atom *equation = space_single_linear_equation(
-        program->space, atom_symbol_current_id(call->expr.elems[0]));
+    SymbolId head = atom_symbol_current_id(call->expr.elems[0]);
+    Atom *equation = prepared_pure_rules_weigh(program, head)
+        ? NULL : space_single_linear_equation(program->space, head);
     return equation && equation->kind == ATOM_EXPR &&
         equation->expr.len == 3u &&
         atom_is_symbol_id(equation->expr.elems[2],
@@ -7120,7 +7148,8 @@ static HeMinimalFold prepared_pure_fold_step(
     bool defined = false;
     if (head == SYMBOL_ID_NONE || call->kind != ATOM_EXPR ||
         space_query_effect_for_head(program->space, head, eval_admitted_rule_forms(), &defined) !=
-            CETTA_GSLT_QUERY_EFFECT_PURE || !defined)
+            CETTA_GSLT_QUERY_EFFECT_PURE || !defined ||
+        prepared_pure_rules_weigh(program, head))
         return HE_MINIMAL_FOLD_DYNAMIC;
     SpaceEquationCursor cursor;
     if (!space_equation_cursor_init(program->space, head, &cursor))
@@ -7534,6 +7563,9 @@ static bool prepared_pure_try_expand_macro(
     if (expand == HE_MACRO_NOT_A_MACRO)
         return true;
     *expanded = true;
+    if (prepared_pure_rules_weigh(program, atom_symbol_current_id(source->expr.elems[0])))
+        return prepared_pure_reject(
+            program, "an expansion does not note its rule's weight", source);
     if (expand != HE_MACRO_EXPANDED)
         return prepared_pure_reject(
             program, "macro definition cannot be instantiated", source);
@@ -7679,6 +7711,10 @@ static bool prepared_pure_try_inline_syntax_consumer(
             program, call->expr.elems[syntax_index + 1u], NULL,
             &argument_view) == CETTA_PREPARED_PURE_EXPRESSION_CANONICAL_ONLY)
         return true;
+    if (prepared_pure_rules_weigh(program, head) || prepared_pure_rules_weigh(program,
+            atom_symbol_current_id(call->expr.elems[syntax_index + 1u]->expr.elems[0])))
+        return prepared_pure_reject(
+            program, "an expansion does not note its rule's weight", call);
     Atom *equation = space_single_linear_equation(program->space, head);
     Arena *arena = prepared_pure_syntax_arena(program);
     Atom *fresh = equation && arena
@@ -7987,11 +8023,12 @@ static bool prepared_pure_add_selection(
 }
 
 /* The operand that VIEW projects from SOURCE, for each answer of the one
- * before it: a let of a variable that nothing reads. */
+ * before it, which is a weight where the run WEIGHS: a let of a variable that
+ * nothing reads. */
 static bool prepared_pure_compile_after(
         CettaPreparedPureProgram *program, PreparedPureCompileContext *context,
         Atom *source, const void *source_view,
-        const CettaPreparedPureExpressionView *view, uint32_t depth,
+        const CettaPreparedPureExpressionView *view, bool weighs, uint32_t depth,
         uint32_t *node_out) {
     const void *projected = prepared_pure_projected_source_child(
         program, source, source_view, view->projected);
@@ -8004,7 +8041,10 @@ static bool prepared_pure_compile_after(
     if (!unread || !prepared_pure_compile_eval(program, context, view->before,
             prepared_pure_projected_source_child(
                 program, source, source_view, view->before),
-            depth + 1u, &first))
+            depth + 1u, &first) ||
+        (weighs && !prepared_pure_add_node(
+            program, (PreparedPureNode){.kind = PREPARED_PURE_WEIGH},
+            &first, 1u, &first)))
         return prepared_pure_reject(
             program, "what is computed first is outside the fragment", source);
     size_t bindings = context->len;
@@ -9326,9 +9366,11 @@ static bool prepared_pure_compile_eval_with_role_in_source(
             CETTA_PREPARED_PURE_EXPRESSION_SELECT)
             return prepared_pure_compile_select(
                 program, context, source, source_view, depth, node_out);
-        if (expression_view_state == CETTA_PREPARED_PURE_EXPRESSION_AFTER)
+        if (expression_view_state == CETTA_PREPARED_PURE_EXPRESSION_AFTER ||
+            expression_view_state == CETTA_PREPARED_PURE_EXPRESSION_WEIGH)
             return prepared_pure_compile_after(
                 program, context, source, source_view, &expression_view,
+                expression_view_state == CETTA_PREPARED_PURE_EXPRESSION_WEIGH,
                 depth, node_out);
         if (expression_view_state == CETTA_PREPARED_PURE_EXPRESSION_ASK)
             return prepared_pure_compile_question(
@@ -11035,6 +11077,24 @@ static Atom *prepared_pure_scoped_code(CettaPreparedPureProgram *program, Atom *
         ? cetta_scope_let_names(prepared_pure_syntax_arena(program), code) : code;
 }
 
+/* Takes the rule ID of a program that weighs with its weight, if it has one. */
+static bool prepared_pure_weighted_rule(
+    CettaPreparedPureProgram *program, SpaceEquationOccurrenceId id,
+    SpaceEquationOccurrence *occurrence) {
+    Atom *row = space_get_at64(id.read.space, id.logical_index);
+    Atom *weight = NULL;
+    if (!row || !space_equation_view(row, true, NULL, NULL, &weight))
+        return false;
+    if (!weight)
+        return true;
+    Arena *syntax = prepared_pure_syntax_arena(program);
+    Atom *weighted = syntax
+        ? space_weighted_rule_as(syntax, row, occurrence->equation) : NULL;
+    return weighted && space_equation_view(weighted, false, &occurrence->lhs,
+                                           &occurrence->rhs, NULL) &&
+        (occurrence->equation = weighted, true);
+}
+
 static bool prepared_pure_compile_head(
     CettaPreparedPureProgram *program, uint32_t head_index) {
     if (!program || head_index >= program->head_len)
@@ -11117,6 +11177,10 @@ static bool prepared_pure_compile_head(
             occurrence.lhs = execution->expr.elems[1];
             occurrence.rhs = execution->expr.elems[2];
         }
+        if (program->source_view.weighs &&
+            !prepared_pure_weighted_rule(program, id, &occurrence))
+            return prepared_pure_reject(
+                program, "a rule whose weight is not at hand", occurrence.rhs);
         head = &program->heads[head_index];
         if (head->functions) {
             Arena *syntax = prepared_pure_syntax_arena(program);
@@ -18842,6 +18906,18 @@ static bool prepared_pure_code_node(
             program->code[join].target = (uint32_t)program->code_len;
         return true;
     }
+    case PREPARED_PURE_WEIGH: {
+        /* Nothing reads the destination. */
+        uint32_t weight = 0u;
+        return !tail && node.child_count == 1u &&
+            node.first_child < program->child_len &&
+            prepared_pure_code_operand(
+                lowering, program->children[node.first_child], depth + 1u,
+                &weight) &&
+            prepared_pure_code_emit(
+                program, (PreparedPureCode){.kind = PREPARED_PURE_CODE_WEIGH},
+                &weight, 1u, NULL);
+    }
     case PREPARED_PURE_DECLINE:
         return prepared_pure_code_emit(
             program, (PreparedPureCode){.kind = PREPARED_PURE_CODE_DECLINE},
@@ -20746,12 +20822,12 @@ prepared_pure_program_compile_closed_mode(
         return NULL;
     }
     if ((program->return_checks || program->structural_checks ||
-         program->catches_absence ||
+         program->needs_code ||
          (program->makes_absence && program->he_shows_operands)) &&
         !program->code_ready) {
         (void)prepared_pure_reject(program,
-            "a value checked at return, or an absent answer beside a case or an "
-            "HE operand, needs register code", NULL);
+            "a value checked at return, a weight, or an absent answer beside a "
+            "case or an HE operand, needs register code", NULL);
         prepared_pure_compile_failure_report(report, space, NULL, false,
             entry_arguments_are_values, call_mode, answer_producer);
         cetta_prepared_pure_program_free(program);
@@ -25719,6 +25795,41 @@ static void prepared_pure_init_root_code_frame(
     };
     program->code_frame_len = 1u;
     program->handler_len = 0u;
+    if (program->met_len) {
+        program->met_len = 0u;
+        if (program->met_values_ready)
+            arena_reset(&program->met_values, program->met_values_base);
+    }
+}
+
+/* The run has met the value of OPERAND, a weight.  False for one that is no
+ * weight, or without memory. */
+static __attribute__((noinline)) bool prepared_pure_meet_weight(
+    CettaPreparedPureProgram *program, uint32_t operand, Atom *value) {
+    if (!value || atom_has_vars(value) || atom_is_error(value) ||
+        atom_is_symbol_id(value, g_builtin_syms.empty) ||
+        !prepared_pure_reserve((void **)&program->met, sizeof(*program->met),
+                               &program->met_cap, program->met_len + 1u))
+        return false;
+    if ((operand & PREPARED_PURE_CODE_LITERAL) == 0u) {
+        if (!program->met_values_ready) {
+            arena_init(&program->met_values);
+            arena_set_hashcons(&program->met_values, NULL);
+            program->met_values_base = arena_mark(&program->met_values);
+            program->met_values_ready = true;
+        }
+        value = atom_deep_copy(&program->met_values, value);
+        if (!value)
+            return false;
+    }
+    program->met[program->met_len++] = value;
+    return true;
+}
+
+Atom *const *cetta_prepared_pure_program_met(
+    const CettaPreparedPureProgram *program, size_t *count_out) {
+    *count_out = program->met_len;
+    return program->met;
 }
 
 /* A call that no equation takes, as the value it is. */
@@ -25821,6 +25932,7 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
                 .frames = (uint32_t)program->code_frame_len,
                 .slot_len = (uint32_t)program->slot_len,
                 .witness_len = program->witness_mark_len,
+                .met_len = program->met_len,
             };
             continue;
         case PREPARED_PURE_CODE_RELEASE:
@@ -26224,6 +26336,14 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
                 frame->pc = code->target;
             continue;
         }
+        case PREPARED_PURE_CODE_WEIGH:
+            if (!prepared_pure_meet_weight(
+                    program, operands[0],
+                    prepared_pure_code_value(program, registers, operands[0]))) {
+                decline = "a weight that is no value";
+                goto declined;
+            }
+            continue;
         case PREPARED_PURE_CODE_CALL:
         case PREPARED_PURE_CODE_TAIL_CALL: {
             if (--poll_countdown == 0u) {
@@ -26684,6 +26804,7 @@ static PREPARED_PURE_ALWAYS_INLINE bool prepared_pure_run_code_worker(
             }
             program->code_frame_len = handler->frames;
             program->slot_len = handler->slot_len;
+            program->met_len = handler->met_len;
             frame = &program->code_frames[program->code_frame_len - 1u];
             frame->pc = handler->pc;
             registers = &program->slots[frame->base];
@@ -27414,6 +27535,7 @@ static const char *prepared_pure_native_code_reason(uint8_t kind) {
     case PREPARED_PURE_CODE_MATCH:
     case PREPARED_PURE_CODE_MATCH_ELSE: return "a let pattern";
     case PREPARED_PURE_CODE_ASK: return "a question to a space";
+    case PREPARED_PURE_CODE_WEIGH: return "a weight to note";
     case PREPARED_PURE_CODE_CALL:
     case PREPARED_PURE_CODE_TAIL_CALL: return "a call";
     case PREPARED_PURE_CODE_SCALAR_TREE: return "a floating-point tree";
@@ -28819,7 +28941,7 @@ static bool PREPARED_PURE_HOT prepared_pure_program_execute_retained(
             program, arena, nursery_budget_bytes, interrupt_poll,
             interrupt_context, result_out, outcome);
     if (program->return_checks || program->structural_checks ||
-        program->catches_absence)
+        program->needs_code)
         return prepared_pure_runtime_decline(
             program, "the node executor keeps no return checks and no second "
                      "way on", NULL);
@@ -28929,6 +29051,7 @@ static bool PREPARED_PURE_HOT prepared_pure_program_execute_retained(
                     if (state ==
                             CETTA_PREPARED_PURE_EXPRESSION_CANONICAL_ONLY ||
                         state == CETTA_PREPARED_PURE_EXPRESSION_AFTER ||
+                        state == CETTA_PREPARED_PURE_EXPRESSION_WEIGH ||
                         state == CETTA_PREPARED_PURE_EXPRESSION_ZERO ||
                         state == CETTA_PREPARED_PURE_EXPRESSION_ASK ||
                         state ==
@@ -31041,6 +31164,9 @@ void cetta_prepared_pure_program_free(
     free(program->code_live);
     free(program->code_frames);
     free(program->handlers);
+    free(program->met);
+    if (program->met_values_ready)
+        arena_free(&program->met_values);
     free(program->values);
     free(program->slots);
     free(program->typings);

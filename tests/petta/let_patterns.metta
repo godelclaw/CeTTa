@@ -66,3 +66,14 @@
 (= (grow $name) (let $_ (add-atom &self (= ($name $x) (+ $x 1))) $name))
 (= (after $v) (let (foo (grow later) (later 2)) $v yes))
 !(collapse (after (foo later 3)))
+
+; A call in the pattern that the host has answered goes on to the call around
+; it, whose value the pattern still waits for.
+(= (made-of $x) (made $x))
+(= (shown $x) (let $done (println! (shows $x)) $x))
+(= (shown-inside $q) (let (shown (pair $a (shown 1))) (made-of 2) $a))
+(= (shown-fits $q) (let (shown (pair $a (shown 1))) (pair $q 1) $a))
+(= (shown-first $q) (let (made-of (pair (shown $a) 1)) (made (pair $q 1)) $a))
+!(collapse (shown-inside 2))
+!(collapse (shown-fits 2))
+!(collapse (shown-first 2))

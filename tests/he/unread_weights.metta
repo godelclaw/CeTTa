@@ -42,3 +42,19 @@
                            (foldl-atom $list 0 $all $x (weight:where (+ $all $x) 2))))
 !(let $list (1 2 3) (alike (filter-atom $list $x (> $x 1))
                            (filter-atom $list $x (weight:where (> $x 1) (one)))))
+
+; An operation refuses what a weight stands at, as it is written.
+(= (unequal $n) (== True (weight:where $n 2)))
+(= (unadded) (+ 1 (weight:where "a" (one))))
+!(collapse (unequal 1))
+!(collapse (unadded))
+
+; A rule holds a value whose parts are the same many times over; another call
+; with a weight reads the rules.
+(= (diamond $n) (if (== $n 0) leaf (let $d (diamond (- $n 1)) (d $d $d))))
+(: size-of (-> Atom Number))
+(= (size-of $x) (function (chain (eval (size-atom $x)) $n (return $n))))
+!(let $d (diamond 50) (add-atom &self (= (kept) $d)))
+!(let $d (kept) (weight:where (size-of $d) 2))
+!(let $d (diamond 50) (let $part (weight:where $d (one)) (add-atom &self (= (kept-too) (weight:where $part 2)))))
+!(let $d (kept-too) (size-atom $d))
