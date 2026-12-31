@@ -4181,6 +4181,11 @@ static PettaPlanNode *petta_plan_build_in(
                 CettaExprIndex child = cetta_control_operation_series_result(node->computation.control, nargs);
                 if (form == PETTA_FORM_TRACE && nargs == 2u)
                     child = 2u;
+                /* A weight form is its body.  One with a check may stay as it
+                 * is written. */
+                else if (nargs == 2u && node->role == PETTA_PLAN_STATIC_CALL &&
+                         space_unweighted(atom) != atom)
+                    child = 1u;
                 else if ((form == PETTA_FORM_LET ||
                           form == PETTA_FORM_CHAIN) && nargs == 3u)
                     child = 3u;
@@ -12235,15 +12240,17 @@ static bool petta_table_safety_scan_nodes(
             continue;
         }
         bool opaque = false;
-        bool primitive = reading == PETTA_SAFETY_OBSERVABLE
+        /* A body and its weight; a check would be code it is handed. */
+        bool weight = atom->expr.len == 3u && space_unweighted(atom) != atom;
+        bool primitive = weight ? reading == PETTA_SAFETY_PROGRAM_EFFECTS ||
+              (native_observers & CETTA_OBSERVER_WEIGHTS_APART) != 0u
+            : reading == PETTA_SAFETY_OBSERVABLE
             ? petta_table_safety_operation_is_silent(atom, &opaque)
             : petta_table_safety_primitive(call_head, atom->expr.len - 1u,
                                            native_observers, &opaque) ||
               (reading == PETTA_SAFETY_PROGRAM_EFFECTS &&
                (petta_table_safety_writes_no_space(call_head, atom->expr.len - 1u) ||
-                petta_table_safety_spares_program(call_head) ||
-                /* A body and its weight; a check would be code it is handed. */
-                (atom->expr.len == 3u && space_unweighted(atom) != atom)));
+                petta_table_safety_spares_program(call_head)));
         if (primitive && opaque)
             continue;
         if (plan->child_count != atom->expr.len) {
@@ -12643,6 +12650,8 @@ bool petta_program_relation_is_observable(
     PETTA_PROGRAM_SECTION(program);
     struct { size_t caller, callee; } *calls = NULL;
     size_t call_len = 0u, call_cap = 0u;
+    const uint64_t native_observers = eval_current_native_observer_mask
+        ? eval_current_native_observer_mask() : 0u;
     bool ok = true;
     for (; ok && next < known->len; next++) {
         PettaTableSafetyRelation *callees = NULL;
@@ -12650,7 +12659,7 @@ bool petta_program_relation_is_observable(
         known->items[next].observable = petta_table_safety_scan_relation(
                 program, space, (PettaTableSafetyRelation){
                     known->items[next].head, known->items[next].arity},
-                0u, PETTA_SAFETY_OBSERVABLE, &callees, &callee_len,
+                native_observers, PETTA_SAFETY_OBSERVABLE, &callees, &callee_len,
                 &callee_cap, NULL, NULL) != PETTA_RELATION_SAFETY_STATIC;
         for (size_t index = 0u; ok && index < callee_len; index++) {
             size_t callee = 0u;
@@ -12746,7 +12755,11 @@ static bool petta_program_push_preceding_goals(
         }
         return true;
     }
-    for (CettaExprIndex index = 1u; index < before_child; index++) {
+    /* The weight of a weight form stands behind the body that it precedes. */
+    const bool weighted = before_child == 1u && space_unweighted(source) != source;
+    const CettaExprIndex first = weighted ? 2u : 1u;
+    const CettaExprIndex end = weighted ? source->expr.len : before_child;
+    for (CettaExprIndex index = first; index < end; index++) {
         const PettaPlanNode *child = petta_plan_child(plan, index);
         if (child && child->contains_call &&
             !petta_table_safety_push_node(nodes, len, cap,

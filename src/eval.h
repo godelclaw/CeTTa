@@ -714,6 +714,10 @@ bool eval_current_pattern_module_enabled(void) __attribute__((weak));
 uint32_t eval_current_pattern_control_arity(SymbolId head) __attribute__((weak));
 uint32_t eval_current_pattern_operation_arity(SymbolId head) __attribute__((weak));
 uint64_t eval_current_native_observer_mask(void) __attribute__((weak));
+/* A bit of that mask beside the native modules' own: a reader of weights
+ * collects them here, and an evaluation that nobody reads only drops them.
+ * So all that a weight form without a check does is what its parts do. */
+#define CETTA_OBSERVER_WEIGHTS_APART (UINT64_C(1) << 63)
 SymbolId eval_current_pattern_head(SymbolId head) __attribute__((weak));
 Space *eval_resolve_space_read(Space *space) __attribute__((weak));
 /* The space that SPACE_REF names in ROOT, for those who will write there later on;

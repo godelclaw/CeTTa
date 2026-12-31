@@ -20242,8 +20242,15 @@ next_node:
             source->expr.len != plan->child_count ||
             plan->output_child >= source->expr.len)
             goto fail;
+        /* A reading answers with the error that a computed weight gives. */
+        if (__builtin_expect(machine->reading != 0u, 0) &&
+            space_unweighted(source) != source &&
+            source->expr.elems[2]->kind != ATOM_GROUNDED) {
+            plan = NULL;
+            break;
+        }
         CettaExprIndex child = plan->output_child;
-        if (!preceded && child > 1u)
+        if (!preceded && petta_part_is_preceded(source, child))
             preceded = petta_machine_occurrence_may_change_program(
                 machine, source, plan, child);
         source = source->expr.elems[child];
@@ -43869,6 +43876,7 @@ static bool petta_push_after_part(
         .first = first, .second = goal->second,
         .third = body, .third_plan = body_plan, .fourth = check,
         .answer_weight = source, .holds_body = goal->holds_body,
+        .result_matched = goal->result_matched,
         .activation_template = framed ? goal->activation_template : NULL,
         .activation_epoch = framed
             ? goal->activation_epoch : CETTA_FRAME_IDENTITY_NONE,
@@ -43884,9 +43892,14 @@ static Atom *petta_part_as_written(
 static bool petta_push_body(
     PettaMachineImpl *machine, const PettaGoal *goal, Atom *body,
     const PettaPlanNode *plan) {
-    if (!goal->holds_body)
-        return petta_push_part(machine, goal, body, goal->second, plan,
-                               goal->barrier, false);
+    if (!goal->holds_body) {
+        if (!petta_push_part(machine, goal, body, goal->second, plan,
+                             goal->barrier, false))
+            return false;
+        machine->goals[machine->goal_len - 1u].result_matched =
+            goal->result_matched;
+        return true;
+    }
     body = petta_part_as_written(machine, goal, body);
     return body && petta_machine_unify(machine, goal->second, body);
 }

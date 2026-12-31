@@ -30793,9 +30793,10 @@ Space *eval_current_root_space(void) {
 /* Use the native provider's actual import/loaded-module availability, not a
  * second naming rule. Standalone clients without that provider get no credit. */
 uint64_t eval_current_native_observer_mask(void) {
-    return g_library_context && cetta_native_module_available_mask
+    uint64_t weights = eval_reads_weights_apart() ? CETTA_OBSERVER_WEIGHTS_APART : 0u;
+    return weights | (g_library_context && cetta_native_module_available_mask
         ? cetta_native_module_available_mask(g_library_context,
-            g_library_context->active_mask, CETTA_NATIVE_IMPORT_BINARY) : 0u;
+            g_library_context->active_mask, CETTA_NATIVE_IMPORT_BINARY) : 0u);
 }
 
 static const char *string_like_atom(Atom *atom) {

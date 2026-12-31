@@ -51,3 +51,30 @@
         (collapse (let (Pair 5 $x) (count-weighted 0) $x)))
 !(alike (collapse (let (Pair 5 $x) (count-up 0) $x))
         (collapse (let (Pair 5 $x) (count-computed 0) $x)))
+
+; What a form shows meets the pattern of its let first, as what a let shows
+; does: where they differ, neither the weight nor the body runs, and the calls
+; in a pattern look for that value only.
+(= (plus Z $n) $n)
+(= (plus (S $m) $n) (S (plus $m $n)))
+(= (shows $k) (let $y (told $k) (weight:where (S $y) (told weight))))
+!(collapse (let (foo $a) (let $dropped (told weight) (bar 1)) $a))
+!(collapse (let (foo $a) (weight:where (bar 1) (told weight)) $a))
+!(collapse (let (foo $a) (weight:where (let $y (told 1) (bar $y)) 2) $a))
+!(collapse (let (foo $a) (shows 1) $a))
+!(collapse (let (S $a) (shows 1) $a))
+!(alike (collapse (let (plus $left $right) (S (S Z)) ($left $right)))
+        (collapse (let (plus $left $right) (weight:where (S (S Z)) 2) ($left $right))))
+!(alike (collapse (let (plus $left $right) (let $dropped (two) (S (S Z))) ($left $right)))
+        (collapse (let (plus $left $right) (weight:where (S (S Z)) (two)) ($left $right))))
+
+; A list meets what is wanted of it element by element, where nobody could
+; tell: an endless one ends at the first element that does not fit.
+(= (from $n) (cons $n (from (S $n))))
+(= (from-tail $n) (cons $n (weight:where (from-tail (S $n)) 2)))
+(= (from-head $n) (cons (weight:where $n (one)) (from-head (S $n))))
+(= (from-whole $n) (weight:where (cons $n (from-whole (S $n))) (one)))
+!(collapse (let (Z (S (S Z))) (from Z) endless))
+!(collapse (let (Z (S (S Z))) (from-tail Z) endless))
+!(collapse (let (Z (S (S Z))) (from-head Z) endless))
+!(collapse (let (Z (S (S Z))) (from-whole Z) endless))

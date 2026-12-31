@@ -1210,6 +1210,12 @@ PettaRelationSafety petta_program_relation_safety(
     PettaProgram *program, Space *space,
     SymbolId head, CettaExprLen arity);
 
+/* Whether SOURCE may run something before its part CHILD: what stands before
+ * it and, in a weight form, the weight. */
+static inline bool petta_part_is_preceded(Atom *source, CettaExprIndex child) {
+    return child > 1u || space_unweighted(source) != source;
+}
+
 /* Whether running SOURCE under PLAN may change the program, or, for a
  * nonzero BEFORE_CHILD, running the goals SOURCE runs before that child (a
  * binding's pattern is data, not a goal).  May change: a goal reaches an

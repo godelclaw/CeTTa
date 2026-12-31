@@ -4803,6 +4803,10 @@ static bool oem_output_waits_for_call(const Atom *expr,
         return false;
     bool data = plan->output == PETTA_PLAN_OUTPUT_CONSTRUCTOR;
     CettaExprIndex end = data ? expr->expr.len : plan->output_child;
+    /* The weight of a weight form runs before its body. */
+    if (!data && space_unweighted((Atom *)expr) != expr)
+        oem_output_waits_for_call(expr->expr.elems[2],
+            petta_plan_child(plan, 2u), depth + 1u, called);
     for (CettaExprIndex index = 0u; index < end && index < expr->expr.len;
          index++) {
         if (oem_output_waits_for_call(expr->expr.elems[index],
@@ -6966,7 +6970,7 @@ static bool oem_known_output(OemCompile *compile, Atom *expr,
             plan->output_child >= expr->expr.len)
             return oem_reject(compile, "output child");
         CettaExprIndex child = plan->output_child;
-        if (!preceded && child > 1u)
+        if (!preceded && petta_part_is_preceded(expr, child))
             preceded = oem_may_change_program(compile, expr, plan, child,
                                               relied_unchanged);
         expr = expr->expr.elems[child];
