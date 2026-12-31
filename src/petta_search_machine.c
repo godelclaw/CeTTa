@@ -45553,6 +45553,40 @@ static Atom *petta_machine_with_element(
     return atom_expr(&machine->heap, elements, expression->expr.len);
 }
 
+/* The generator of a fold is code, and a weight form there is its body.
+ * What PeTTa evaluates before the fold is that body's; the weight is asked
+ * for inside, where the body's answers are.  The body of GENERATOR, whose
+ * plan PLAN then is. */
+static Atom *petta_machine_generator_body(
+    const PettaMachineImpl *machine, Atom *generator, const PettaPlanNode **plan) {
+    while (machine->host.weight_forms && generator->kind == ATOM_EXPR &&
+           (generator->expr.len == 3u || generator->expr.len == 4u) &&
+           atom_head_symbol_id(generator) == machine->host.weight_forms->where) {
+        generator = generator->expr.elems[1];
+        *plan = petta_plan_child(*plan, 1u);
+    }
+    return generator;
+}
+
+/* Whether GENERATOR is a weight form whose weight is written down. */
+static bool petta_machine_written_weight(
+    const PettaMachineImpl *machine, const Atom *generator) {
+    return machine->host.weight_forms && generator->kind == ATOM_EXPR &&
+        generator->expr.len == 3u &&
+        atom_head_symbol_id(generator) == machine->host.weight_forms->where &&
+        generator->expr.elems[2]->kind == ATOM_GROUNDED;
+}
+
+/* GENERATOR with INSIDE for its BODY. */
+static Atom *petta_machine_generator_around(
+    PettaMachineImpl *machine, Atom *generator, const Atom *body, Atom *inside) {
+    if (!inside || generator == body)
+        return inside;
+    inside = petta_machine_generator_around(
+        machine, generator->expr.elems[1], body, inside);
+    return inside ? petta_machine_with_element(machine, generator, 1u, inside) : NULL;
+}
+
 /* Whether an argument holds a call.  A list's first element may be one too. */
 static bool petta_machine_argument_calls(
     PettaMachineImpl *machine, Atom *argument) {
@@ -45567,9 +45601,9 @@ static bool petta_machine_argument_calls(
  * by a let, or NULL when none does or the generator's head is no function: a
  * special form runs as written. */
 static Atom *petta_machine_generator_arguments(
-    PettaMachineImpl *machine, Atom *expression, const PettaPlanNode *plan) {
-    Atom *generator = expression->expr.elems[2];
-    const PettaPlanNode *generator_plan = petta_plan_child(plan, 2u);
+    PettaMachineImpl *machine, Atom *expression, const PettaPlanNode *generator_plan) {
+    Atom *written = expression->expr.elems[2];
+    Atom *generator = petta_machine_generator_body(machine, written, &generator_plan);
     if (generator->kind != ATOM_EXPR || generator->expr.len < 2u ||
         generator->expr.elems[0]->kind != ATOM_SYMBOL)
         return NULL;
@@ -45592,6 +45626,7 @@ static Atom *petta_machine_generator_arguments(
         Atom *value = petta_fresh_variable(machine);
         Atom *run = value ? petta_machine_with_element(
                                 machine, generator, i, value) : NULL;
+        run = petta_machine_generator_around(machine, written, generator, run);
         Atom *form = run ? petta_machine_with_element(
                                machine, expression, 2u, run) : NULL;
         Atom *let_form[4] = {
@@ -49545,8 +49580,16 @@ translated:
      * counts without binding anything: `(foldall + (match S P c) i)` is
      * `(+ (* c (size-atom (collapse (match S P c)))) i)`.  The initial value
      * is a literal, so no effect is reordered. */
+    const PettaPlanNode *generator_plan = NULL;
     if (form == PETTA_FORM_FOLDALL && nargs == 3u) {
         Atom *held = petta_machine_values_as_variables(machine, expression, plan, NULL);
+        generator_plan = petta_plan_child(plan, 2u);
+        /* A weight that is written down has one value, and no fold reads it. */
+        while (held && petta_machine_written_weight(machine, held->expr.elems[2])) {
+            held = petta_machine_with_element(
+                machine, held, 2u, held->expr.elems[2]->expr.elems[1]);
+            generator_plan = petta_plan_child(generator_plan, 1u);
+        }
         if (!held) {
             *failure = PETTA_MACHINE_STEP_CAPACITY;
             return false;
@@ -49556,7 +49599,7 @@ translated:
     Atom *lowered = form == PETTA_FORM_FOLDALL && nargs == 3u
         ? petta_machine_constant_sum_count(machine, expression) : NULL;
     if (!lowered && form == PETTA_FORM_FOLDALL && nargs == 3u)
-        lowered = petta_machine_generator_arguments(machine, expression, plan);
+        lowered = petta_machine_generator_arguments(machine, expression, generator_plan);
     if (lowered) {
         const PettaPlanNode *lowered_plan = machine->host.translate_source
             ? petta_machine_translate_source(machine, lowered)
@@ -49581,8 +49624,9 @@ translated:
          * choices are the caller's; inside it the head is applied to those
          * values (reduce).  A generator that is no application is applied
          * to nothing.  Every answer is a value: none is evaluated again. */
-        const PettaPlanNode *generator_plan = petta_plan_child(plan, 2u);
-        Atom *generator = expression->expr.elems[2];
+        Atom *written_generator = expression->expr.elems[2];
+        Atom *generator = petta_machine_generator_body(
+            machine, written_generator, &generator_plan);
         Atom *function = petta_fresh_variable(machine);
         Atom *initial = petta_fresh_variable(machine);
         Atom *reduce = atom_symbol_id(&machine->heap, g_builtin_syms.reduce);
@@ -49627,6 +49671,8 @@ translated:
             inside = applied
                 ? atom_expr2(&machine->heap, reduce, applied) : NULL;
         }
+        inside = petta_machine_generator_around(
+            machine, written_generator, generator, inside);
         Atom *chain = inside
             ? petta_machine_foldall_chain(machine, inside) : NULL;
         const PettaPlanNode *chain_plan =

@@ -26365,6 +26365,10 @@ typedef struct {
 typedef struct {
     Space *space;
     SpaceTheoryToken theory;  /* the definitions the heads were judged by */
+    /* The parts of data need no look: the steps run in the pure program or not
+     * at all, which refuses what it cannot run in PeTTa's, and leaves them as
+     * they are in the others, for the reader of the collection to run. */
+    bool pure;
     PreparedFoldHead *heads;
     size_t len;
     size_t cap;
@@ -26588,6 +26592,8 @@ static bool prepared_fold_expression_replay_safe(
     }
     if (is_grounded_op(head_id) || symbol_id_is_builtin_for(head_id, eval_current_language_id()))
         return false;
+    if (safety->pure && !eval_space_has_equations(safety->space, head_id))
+        return true;
     /* What the agenda runs by its shape, or for a weight that the call meets,
      * is neither data nor a rule. */
     if (prepared_pure_requires_native_handler(safety->space, expression))
@@ -27538,7 +27544,8 @@ static inline __attribute__((always_inline)) PreparedFoldResult prepared_unary_c
             /* Retain the existing context-independent cache. The additional
              * occurrence-qualified check is local: its result must not be
              * reused for identical spelling with different source/value roles. */
-            PreparedFoldSafety safety = {.space = s, .theory = replay_theory};
+            PreparedFoldSafety safety = {
+                .space = s, .theory = replay_theory, .pure = true};
             replay_safe = prepared_fold_expression_replay_safe(
                 &safety, closed_body, (const PettaPlanNode *)source_view.root) &&
                 space_theory_token_is_current(replay_theory);
@@ -28130,7 +28137,10 @@ static inline __attribute__((always_inline)) PreparedFoldResult prepared_foldl_s
     CettaExprLen fold_item_len = 0u;
     if (!atom_sequence_view(closed_items, &fold_items, &fold_item_len))
         return PREPARED_FOLD_NOT_APPLICABLE;
-    PreparedFoldSafety safety = {.space = s};
+    /* Outside PeTTa a step may leave a part of data that it has not run, and
+     * the next step may drop it. */
+    PreparedFoldSafety safety = {.space = s,
+        .pure = eval_current_language_id() == CETTA_LANGUAGE_PETTA};
     bool replay_safe = false;
     {
         /* The replay analysis reads the step's equations against the
@@ -38735,7 +38745,8 @@ static bool prepared_collection_cached_replay_safe(
                 return cache->replay->entries[i].safe;
             }
     }
-    PreparedFoldSafety safety = {.space = space, .theory = space_theory_token(space)};
+    PreparedFoldSafety safety = {
+        .space = space, .theory = space_theory_token(space), .pure = true};
     prepared_unary_collection_count(kind, PREPARED_UNARY_SAFETY_CHECK);
     bool safe = prepared_fold_expression_replay_safe(&safety, body, NULL);
     bool current = space_theory_token_is_current(safety.theory);

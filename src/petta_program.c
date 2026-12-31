@@ -7439,7 +7439,8 @@ static void petta_translation_value_keep(
 
 /* Whether HEAD names something that runs, where a translation decides it:
  * an operation of the language, of an extension or of the host, or a
- * function of the program. */
+ * function of the program. An error that a term holds is a value there; the
+ * term that is one itself never comes to be translated. */
 static bool petta_translated_head_runs(
         const PettaProgram *program, const PettaCallabilityDomain *callability,
         SymbolId head) {
@@ -7449,7 +7450,8 @@ static bool petta_translated_head_runs(
         petta_head_transports_source_occurrences(head) ||
         head == g_builtin_syms.size || head == g_builtin_syms.size_atom ||
         petta_semantics_form(head) == PETTA_FORM_LENGTH ||
-        (program->is_host_intrinsic && program->is_host_intrinsic(head));
+        (program->is_host_intrinsic && head != g_builtin_syms.error &&
+         program->is_host_intrinsic(head));
 }
 
 /* This is a sufficient fragment of the translator's value rule. A dynamic
@@ -12239,7 +12241,9 @@ static bool petta_table_safety_scan_nodes(
                                            native_observers, &opaque) ||
               (reading == PETTA_SAFETY_PROGRAM_EFFECTS &&
                (petta_table_safety_writes_no_space(call_head, atom->expr.len - 1u) ||
-                petta_table_safety_spares_program(call_head)));
+                petta_table_safety_spares_program(call_head) ||
+                /* A body and its weight; a check would be code it is handed. */
+                (atom->expr.len == 3u && space_unweighted(atom) != atom)));
         if (primitive && opaque)
             continue;
         if (plan->child_count != atom->expr.len) {

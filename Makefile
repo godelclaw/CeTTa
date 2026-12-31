@@ -34506,12 +34506,15 @@ SUITE_ASYMPTOTIC_GATES += test-weighted-rules-elsewhere
 .PHONY: test-weights-in-programs
 # Every answer has the weights that were met on its own way, each once for
 # every time it was met; a step of a fold or of a map runs with all that is
-# written in it; an argument with a weight is the argument; and what a nested
-# run binds reaches whoever reads it.  The same on every route.
+# written in it; an argument with a weight is the argument; what a nested run
+# binds reaches whoever reads it; and a weight that nobody reads leaves the
+# program as it is.  The same on every route.
 WEIGHTS_IN_PROGRAMS_V1 = petta/fold_steps he/fold_steps \
 	petta/weights_of_each_answer he/weights_of_each_answer \
+	petta/unread_weights he/unread_weights \
 	he/weighted_arguments he/bindings_of_nested_runs \
-	$(if $(filter 1,$(ENABLE_LANG_PRIME)),prime/fold_steps prime/weights_of_each_answer)
+	$(if $(filter 1,$(ENABLE_LANG_PRIME)),prime/fold_steps prime/weights_of_each_answer \
+		prime/unread_weights)
 SUITE_CORRECTNESS_GATES += test-weights-in-programs
 test-weights-in-programs: $(BIN) $(WEIGHTS_IN_PROGRAMS_V1:%=tests/%.metta) \
 		$(WEIGHTS_IN_PROGRAMS_V1:%=tests/%.expected)
