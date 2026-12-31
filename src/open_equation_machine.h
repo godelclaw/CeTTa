@@ -97,6 +97,12 @@ typedef struct {
      * compiled code reads.  *BEFORE is what is then computed first, its
      * answers unread, or NULL. */
     bool (*weight_unread)(const Atom *expression, Atom **body, Atom **before);
+    /* The code is for runs that read weights: every answer then carries what
+     * its path met (CettaOpenEquationRuntime.weight_number). */
+    bool reads_weights;
+    /* Under `reads_weights`: whether EXPRESSION gives its body, *BODY, the
+     * weight *WEIGHT, which is computed first and met. */
+    bool (*weight_read)(const Atom *expression, Atom **body, Atom **weight);
     /* Whether an expression inside an equation head is a relational
      * occurrence, evaluated after the structural match with its value
      * unified with the query subterm, rather than data.  It mirrors the
@@ -430,6 +436,11 @@ typedef struct {
     /* Where the run's observer keeps what each answer rests on; NULL when
      * no answer is asked for it. */
     CettaReadLog *reads;
+    /* A run that reads weights: the next of the numbers that name what a
+     * path meets.  Each answer, terminal host goal and export then comes
+     * with what its path has met (cetta_open_equation_cursor_met).  NULL:
+     * nobody reads them. */
+    uint64_t (*weight_number)(void);
     /* The host's truth value, in `arena`, as a grounded operation's truth
      * result becomes when the search machine runs the operation. */
     Atom *(*boolean_value)(void *context, Arena *arena, bool value);
@@ -685,6 +696,23 @@ bool cetta_open_equation_cursor_pending_above(
 uint64_t cetta_open_equation_cursor_answer_weight(
     const CettaOpenEquationCursor *cursor, bool *folded_out);
 
+/* What a path has met (`runtime.weight_number`): the weight ATOM, under its
+ * own NUMBER and the SOURCE shared by the values of one evaluation, or,
+ * where NUMBER is zero, the item a host goal's answer came with. */
+typedef struct {
+    uint64_t number;
+    uint64_t source;
+    Atom *atom;
+} CettaOpenEquationMet;
+
+/* What the newest answer, terminal host goal or exported continuation rests
+ * on, oldest first, in the answer arena; valid until the next step. */
+const CettaOpenEquationMet *cetta_open_equation_cursor_met(
+    const CettaOpenEquationCursor *cursor, uint32_t *count_out);
+/* The same for the path to the host goal that CURSOR waits for; false without
+ * memory. */
+bool cetta_open_equation_cursor_met_waiting(CettaOpenEquationCursor *cursor);
+
 /* How the host takes a HOST step's goal. */
 typedef enum {
     /* Evaluate it under its plan. */
@@ -839,13 +867,14 @@ uint32_t cetta_open_equation_cursor_raise_height(
  * afterwards.  Frames made from here on start at depth `*base_out`.  With
  * `last` the goal has no answer after this one: its frame leaves the
  * cursor, and the answer's frames join those from depth `last_base`, the
- * frames of the choice that waited for the goal.  False rejects the answer:
- * it does not unify with the cells (the handoff stays NONE), or the cursor
- * cannot take it (the handoff says why). */
+ * frames of the choice that waited for the goal.  MET is the item that holds
+ * what the goal has met on the way to this answer, or NULL: nothing.  False
+ * rejects the answer: it does not unify with the cells (the handoff stays
+ * NONE), or the cursor cannot take it (the handoff says why). */
 bool cetta_open_equation_cursor_accept(
     CettaOpenEquationCursor *cursor, Atom *const *query_vars,
     Atom *const *host_vars, Atom *const *host_values, uint32_t host_count,
-    bool last, uint32_t last_base, uint32_t *base_out);
+    Atom *met, bool last, uint32_t last_base, uint32_t *base_out);
 /* Run on from an accepted answer: the frames at depth `base` and above. */
 CettaOpenEquationStep cetta_open_equation_cursor_continue(
     CettaOpenEquationCursor *cursor, Atom *const *query_vars, uint32_t base,

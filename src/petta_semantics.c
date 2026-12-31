@@ -2741,12 +2741,16 @@ Atom *petta_semantics_materialize_logical_list(
     return result;
 }
 
+static Atom *petta_flatten_part(Arena *arena, Atom *atom,
+                                AtomPairMemory *images);
+
 /* A chain of cells whose end is no complete list stays a chain, but its
  * items and its end may hold closed chains: [[a|[b]]|T] is [[a,b]|T].  The
  * chain is walked along its cells, not recursed into, so its length does
  * not bound the walk; each item and the end are flattened, and the cells
  * from the first changed one back to the front are rebuilt. */
-static Atom *petta_flatten_open_chain_parts(Arena *arena, Atom *chain) {
+static Atom *petta_flatten_open_chain_parts(Arena *arena, Atom *chain,
+                                            AtomPairMemory *images) {
     PeTTaListItems cells = {0};
     Atom *end = chain;
     while (petta_semantics_is_open_cons_value(end)) {
@@ -2756,11 +2760,10 @@ static Atom *petta_flatten_open_chain_parts(Arena *arena, Atom *chain) {
         }
         end = end->expr.elems[2];
     }
-    Atom *rest = petta_semantics_flatten_closed_open_cons(arena, end);
+    Atom *rest = petta_flatten_part(arena, end, images);
     for (size_t index = cells.length; rest && index > 0u; index--) {
         Atom *cell = cells.items[index - 1u];
-        Atom *head = petta_semantics_flatten_closed_open_cons(
-            arena, cell->expr.elems[1]);
+        Atom *head = petta_flatten_part(arena, cell->expr.elems[1], images);
         rest = head == cell->expr.elems[1] && rest == cell->expr.elems[2]
             ? cell
             : head ? atom_expr3(arena, cell->expr.elems[0], head, rest) : NULL;
@@ -2769,25 +2772,21 @@ static Atom *petta_flatten_open_chain_parts(Arena *arena, Atom *chain) {
     return rest ? rest : chain;
 }
 
-Atom *petta_semantics_flatten_closed_open_cons(Arena *arena, Atom *atom) {
-    if (!arena || !atom || atom->kind != ATOM_EXPR)
-        return atom;
-    /* An open cons needs an internal tag. Constructor-derived absence proves
-     * this entire subtree unchanged; unknown metadata keeps the exact walk. */
-    if (!atom_structural_may_have_internal_tag(atom))
-        return atom;
+static Atom *petta_flatten_expression(Arena *arena, Atom *atom,
+                                      AtomPairMemory *images) {
     if (petta_semantics_is_open_cons_value(atom)) {
         Atom *flat =
             petta_semantics_materialize_closed_logical_list(
                 arena, atom);
         if (!flat)
-            return petta_flatten_open_chain_parts(arena, atom);
+            return petta_flatten_open_chain_parts(arena, atom, images);
         atom = flat;
+        images->cost += flat->expr.len;
     }
     Atom **rebuilt = NULL;
     for (CettaExprIndex index = 0u; index < atom->expr.len; index++) {
-        Atom *child = petta_semantics_flatten_closed_open_cons(
-            arena, atom->expr.elems[index]);
+        Atom *child = petta_flatten_part(arena, atom->expr.elems[index],
+                                         images);
         if (!rebuilt && child != atom->expr.elems[index]) {
             rebuilt = arena_alloc(
                 arena, sizeof(Atom *) * atom->expr.len);
@@ -2801,6 +2800,36 @@ Atom *petta_semantics_flatten_closed_open_cons(Arena *arena, Atom *atom) {
     }
     return rebuilt
         ? atom_expr(arena, rebuilt, atom->expr.len) : atom;
+}
+
+/* A value may hold one part in many places, twice at every level: the part is
+ * flattened once, and its image shared as it was. */
+static Atom *petta_flatten_part(Arena *arena, Atom *atom,
+                                AtomPairMemory *images) {
+    /* An open cons needs an internal tag. Constructor-derived absence proves
+     * this entire subtree unchanged; unknown metadata keeps the exact walk. */
+    if (!atom || atom->kind != ATOM_EXPR ||
+        !atom_structural_may_have_internal_tag(atom))
+        return atom;
+    const AtomPair alone = atom_pair(atom, NULL);
+    const AtomPairKept *known = atom_pair_memory_recall(images, alone);
+    if (known)
+        return (Atom *)known->result;
+    uint64_t begun = atom_pair_memory_begin(images, atom->expr.len);
+    Atom *image = petta_flatten_expression(arena, atom, images);
+    if (image)
+        atom_pair_memory_finish_with(images, alone, begun, (uintptr_t)image);
+    return image;
+}
+
+Atom *petta_semantics_flatten_closed_open_cons(Arena *arena, Atom *atom) {
+    if (!arena || !atom || atom->kind != ATOM_EXPR ||
+        !atom_structural_may_have_internal_tag(atom))
+        return atom;
+    AtomPairMemory images = {0};
+    Atom *image = petta_flatten_part(arena, atom, &images);
+    atom_pair_memory_end(&images);
+    return image;
 }
 
 /* Whether an open-cons carrier has been built in this process.  Until one

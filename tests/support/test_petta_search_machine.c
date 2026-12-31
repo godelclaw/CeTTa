@@ -3941,7 +3941,7 @@ static void test_compiled_stable_host_answer(
         assert(found);
         uint32_t base = 0u;
         assert(cetta_open_equation_cursor_accept(
-            cursor, NULL, variables, host_values, count, true, 0u, &base));
+            cursor, NULL, variables, host_values, count, NULL, true, 0u, &base));
         free(host_values);
         assert(test_open_cursor_value_continue(
             cursor, NULL, base, &value, NULL) ==
@@ -4033,7 +4033,7 @@ static void test_compiled_borrowed_suffix(TermUniverse *universe, Arena *arena) 
             }
             assert(found);
             assert(cetta_open_equation_cursor_accept(cursor, query_vars,
-                variables, values, count, true, 0u, &base));
+                variables, values, count, NULL, true, 0u, &base));
             free(values);
             assert(test_open_cursor_value_continue(cursor, query_vars, base,
                 &value, &query_values) == CETTA_OPEN_EQUATION_ANSWER);
@@ -4095,7 +4095,7 @@ static uint32_t test_compiled_accept_host_value(
     assert(found);
     uint32_t base = 0u;
     assert(cetta_open_equation_cursor_accept(cursor, NULL, variables, values,
-        count, true, 0u, &base));
+        count, NULL, true, 0u, &base));
     free(values);
     return base;
 }
@@ -4958,7 +4958,7 @@ static void test_compiled_terminal_host(TermUniverse *universe, Arena *arena) {
             ? atom_int(&answers, 17) : host_vars[i];
     uint32_t base = 0u;
     assert(cetta_open_equation_cursor_accept(cursor, query_vars, host_vars,
-        host_values, host_count, true, 0u, &base));
+        host_values, host_count, NULL, true, 0u, &base));
     free(host_values);
     assert(test_open_cursor_value_continue(cursor, query_vars, base,
         &value, &query_values) == CETTA_OPEN_EQUATION_ANSWER);

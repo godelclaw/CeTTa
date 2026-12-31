@@ -1041,6 +1041,11 @@ bool petta_program_transaction_catalog_publish_gained(PettaProgram *program,
 bool petta_program_candidate_snapshot(
     PettaProgram *program, Space *space, SymbolId head,
     PettaEquationCandidate **candidates, size_t *candidate_count);
+/* The same for a reader of weights: the body of a weighted rule is the form
+ * that gives it its weight. */
+bool petta_program_weighted_candidate_snapshot(
+    PettaProgram *program, Space *space, SymbolId head,
+    PettaEquationCandidate **candidates, size_t *candidate_count);
 
 /* Return a candidate lease selected from the live Space. A cache generation is
  * retained when its complete read revision is current; a data-only append

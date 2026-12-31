@@ -6998,7 +6998,7 @@ static unsigned oem_callee_owner_controls(void) {
     }
     OemCalleeOwnerProbe probe = {.owner = {.library_context = library, .fuel = -1,
         .prepared_pure_cache = {.root_space = &space}}};
-    CettaOpenEquationHost host = petta_eval_open_compile_host(&probe.owner, &space, false);
+    CettaOpenEquationHost host = petta_eval_open_compile_host(&probe.owner, &space, false, false);
     const char *reason = NULL;
     CettaOpenEquationProgram *program = cetta_open_equation_program_compile(
         library->petta_program, &space,
@@ -7454,7 +7454,7 @@ static unsigned callable_preparation_retry_controls(void) {
         CallablePreparationRetry probe = {.context = {.fuel = -1,
             .library_context = library, .semantic_authority_epoch = 1u},
             .oem_refusal = mode != 0u};
-        CettaOpenEquationHost host = petta_eval_open_compile_host(&probe.context, &space, false);
+        CettaOpenEquationHost host = petta_eval_open_compile_host(&probe.context, &space, false, false);
         const char *reason = NULL;
         CettaOpenEquationProgram *program = cetta_open_equation_program_compile(
             library->petta_program, &space, symbol_intern_cstr(g_symbols, "retry-callable"),
@@ -7510,7 +7510,7 @@ static unsigned callable_preparation_retry_controls(void) {
             assert(found);
             uint32_t base = 0u;
             assert(cetta_open_equation_cursor_accept(cursor, NULL, variables,
-                values, count, true, 0u, &base));
+                values, count, NULL, true, 0u, &base));
             free(values);
             host_calls++;
             step = cetta_open_equation_cursor_continue(cursor, NULL, base, &result, NULL);
@@ -8184,7 +8184,7 @@ static unsigned oem_native_collection_control(void) {
     arena_init_detached(&execution);
     PettaEvalMachineContext context = {.fuel = -1,
         .library_context = library, .semantic_authority_epoch = 1u};
-    CettaOpenEquationHost host = petta_eval_open_compile_host(&context, &space, false);
+    CettaOpenEquationHost host = petta_eval_open_compile_host(&context, &space, false, false);
     const char *reason = NULL;
     CettaOpenEquationProgram *program = cetta_open_equation_program_compile(
         library->petta_program, &space, symbol_intern_cstr(g_symbols, "capacity-driver"),

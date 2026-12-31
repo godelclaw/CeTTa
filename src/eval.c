@@ -84104,6 +84104,8 @@ typedef struct {
     bool count_fusion;
     bool reads_prolog_live_table;
     CettaOpenEquationEntryKind entry_kind;
+    /* Its code meets the weights that a call of the head can meet. */
+    bool weighs;
     SymbolId head;
     uint32_t arity;
     /* Zero, or one more than the program's settled epoch at compilation,
@@ -103039,6 +103041,17 @@ static bool eval_unread_weight(const Atom *expression, Atom **body, Atom **befor
     return true;
 }
 
+/* Whether EXPRESSION gives its body a weight, in a run that reads weights. */
+static bool eval_read_weight(const Atom *expression, Atom **body, Atom **weight) {
+    if (!expression || expression->kind != ATOM_EXPR || expression->expr.len != 3u ||
+        atom_head_symbol_id(expression) != prime_need_symbols()->weight_where ||
+        !native_control_profile_active() || !eval_run_reads_weights())
+        return false;
+    *body = expression->expr.elems[1];
+    *weight = expression->expr.elems[2];
+    return true;
+}
+
 /* A graded callable owns a coefficient continuation even when its authored
  * row is outside the ordinary equation index. Classify at the same source
  * revision as the prepared program; do not turn that call into a duplicated
@@ -114133,8 +114146,10 @@ static bool petta_eval_program_replaces_builtin(Space *space) {
     return false;
 }
 
+/* WEIGHS: the code meets the weights that a run reads. */
 static CettaOpenEquationHost petta_eval_open_compile_host(
-    PettaEvalMachineContext *eval_context, Space *space, bool body_is_data) {
+    PettaEvalMachineContext *eval_context, Space *space, bool body_is_data,
+    bool weighs) {
     CettaLanguageId language = eval_current_language_id();
     bool count_fusion = petta_machine_let_count_fusion_enabled();
     SymbolId reify_head = eval_reify_head();
@@ -114148,6 +114163,8 @@ static CettaOpenEquationHost petta_eval_open_compile_host(
         .entry_body_is_data = body_is_data,
         .equation_body_view = language == CETTA_LANGUAGE_HE ? he_equation_body_view : NULL,
         .weight_unread = eval_unread_weight,
+        .reads_weights = weighs,
+        .weight_read = weighs ? eval_read_weight : NULL,
         /* An HE equation's head is a pattern its call's values meet. */
         .head_callable = language == CETTA_LANGUAGE_HE
             ? NULL : petta_eval_open_pattern_callable,
@@ -114226,7 +114243,7 @@ static bool petta_eval_open_foreign_reads_current(
     if (!entry->program)
         return false;
     CettaOpenEquationHost host = petta_eval_open_compile_host(
-        eval_context, space, body_is_data);
+        eval_context, space, body_is_data, entry->weighs);
     if (!cetta_open_equation_program_host_reads_current(entry->program, &host))
         return false;
     CettaLibPrologReadToken after = cetta_lib_prolog_read_token(library->lib_prolog);
@@ -114296,7 +114313,8 @@ static inline bool petta_eval_open_callees_settled(
 
 static PettaOpenProgramCacheEntry *petta_eval_open_program_lookup_locked(
     PettaEvalMachineContext *eval_context, Space *space, SymbolId head,
-    uint32_t arity, CettaOpenEquationEntryKind entry_kind, bool create) {
+    uint32_t arity, CettaOpenEquationEntryKind entry_kind, bool weighs,
+    bool create) {
     PettaOpenProgramCache *cache = petta_eval_open_program_cache(eval_context);
     if (!cache)
         return NULL;
@@ -114327,7 +114345,8 @@ static PettaOpenProgramCacheEntry *petta_eval_open_program_lookup_locked(
                 break;
             PettaOpenProgramCacheEntry *entry = &cache->entries[encoded - 1u];
             if (entry->token.space == space && entry->head == head &&
-                entry->arity == arity && entry->entry_kind == entry_kind) {
+                entry->arity == arity && entry->entry_kind == entry_kind &&
+                entry->weighs == weighs) {
                 if (entry->token.instance_id == token.instance_id &&
                     entry->admission_revision == revision &&
                     entry->capability_revision == capability_revision &&
@@ -114381,7 +114400,7 @@ static PettaOpenProgramCacheEntry *petta_eval_open_program_lookup_locked(
         for (size_t index = 0u; index < cache->len; index++) {
             PettaOpenProgramCacheEntry *entry = &cache->entries[index];
             if (entry->head != head || entry->arity != arity ||
-                entry->entry_kind != entry_kind)
+                entry->entry_kind != entry_kind || entry->weighs != weighs)
                 continue;
             if (entry->token.space == space &&
                 entry->token.instance_id == token.instance_id &&
@@ -114479,14 +114498,14 @@ static PettaOpenProgramCacheEntry *petta_eval_open_program_lookup_locked(
     /* Collect a certificate only after this relation has needed a rebuild.
      * Stable programs retain their original preparation path and cost. */
     CettaOpenEquationHost host = petta_eval_open_compile_host(
-        eval_context, space, entry_kind == CETTA_OPEN_ENTRY_BODY_DATA);
+        eval_context, space, entry_kind == CETTA_OPEN_ENTRY_BODY_DATA, weighs);
     bool share = language == CETTA_LANGUAGE_PETTA &&
-        entry_kind == CETTA_OPEN_ENTRY_BODY_VALUE;
+        entry_kind == CETTA_OPEN_ENTRY_BODY_VALUE && !weighs;
     if (share && cache->shared_bodies) {
         PettaOpenProgramCacheEntry *owner = &cache->entries[cache->shared_bodies - 1u];
         if (owner != reusable && owner->token.space == space &&
             petta_eval_open_program_lookup_locked(eval_context, space, owner->head,
-                owner->arity, owner->entry_kind, false) == owner &&
+                owner->arity, owner->entry_kind, owner->weighs, false) == owner &&
             cetta_open_equation_program_admitted(owner->program)) {
             host.shared_bodies = owner->program;
         } else {
@@ -114530,6 +114549,7 @@ static PettaOpenProgramCacheEntry *petta_eval_open_program_lookup_locked(
         .head = head,
         .arity = arity,
         .entry_kind = entry_kind,
+        .weighs = weighs,
         .left_changing = g_petta_open_left_changing
             ? petta_program_settled_epoch(library->petta_program) + 1u : 0u,
         .program = compiled,
@@ -114569,8 +114589,11 @@ static CettaOpenEquationProgram *petta_eval_open_program_acquire_entry(
             *cached_out = false;
         return NULL;
     }
-    /* This tier keeps no weights. */
-    if (eval_run_weighs_head(space, head)) {
+    /* A run that reads weights has its own code for a head that can meet
+     * one, where the machine keeps the weights and in PeTTa. */
+    const bool weighs = eval_run_weighs_head(space, head);
+    if (weighs && (eval_current_language_id() != CETTA_LANGUAGE_PETTA ||
+                   !eval_machine_runs_weight_forms())) {
         if (cached_out)
             *cached_out = true;
         return NULL;
@@ -114581,7 +114604,7 @@ static CettaOpenEquationProgram *petta_eval_open_program_acquire_entry(
     CETTA_SCOPED_SPACE_DEFINITIONS(open_program_observation, space);
     pthread_mutex_lock(&g_petta_open_programs_lock);
     PettaOpenProgramCacheEntry *entry = petta_eval_open_program_lookup_locked(
-        eval_context, space, head, arity, entry_kind, create);
+        eval_context, space, head, arity, entry_kind, weighs, create);
     CettaOpenEquationProgram *program =
         entry && cetta_open_equation_program_admitted(entry->program)
             ? entry->program : NULL;
@@ -114619,7 +114642,8 @@ static bool petta_eval_open_program_current(
         if (entry->program == program) {
             PettaOpenProgramCacheEntry *validated =
                 petta_eval_open_program_lookup_locked(eval_context, space,
-                    entry->head, entry->arity, entry->entry_kind, false);
+                    entry->head, entry->arity, entry->entry_kind,
+                    entry->weighs, false);
             current = validated && validated->program == program;
             found_head = entry->head;
             break;
@@ -114814,7 +114838,8 @@ static CettaOpenEquationProgram *petta_eval_open_compile_callable(
     PettaLexicalSource opened;
     bool ready = petta_open_lexical_source(
         &source, callable, arity, "__lexical_arg", &opened);
-    CettaOpenEquationHost host = petta_eval_open_compile_host(eval_context, space, false);
+    CettaOpenEquationHost host =
+        petta_eval_open_compile_host(eval_context, space, false, false);
     const char *reason = NULL;
     CettaOpenEquationProgram *program = ready
         ? cetta_open_equation_program_compile_body(
@@ -115086,6 +115111,8 @@ static CettaOpenEquationRuntime petta_eval_open_runtime(
         .resolve_space = petta_eval_machine_resolve_space,
         .observe_space_read = eval_observe_match_read_at,
         .reads = g_eval_reads,
+        .weight_number = !he && eval_run_reads_weights() && eval_machine_runs_weight_forms()
+            ? eval_weight_forms()->number : NULL,
         .boolean_value = petta_eval_machine_boolean_value,
         .grounded_call = he ? he_machine_grounded_values : NULL,
         .admit_atom = petta_eval_open_admit_atom,
@@ -115208,7 +115235,7 @@ static CettaOpenEquationCursor *petta_eval_machine_open_body_cursor(
         return NULL;
     Atom *no_parameters[1] = {NULL};
     CettaOpenEquationHost host =
-        petta_eval_open_compile_host(eval_context, space, false);
+        petta_eval_open_compile_host(eval_context, space, false, false);
     const char *reason = NULL;
     CettaOpenEquationProgram *program = NULL;
     {

@@ -11525,6 +11525,13 @@ bool petta_program_candidate_snapshot(
         program, space, head, candidates, candidate_count, NULL);
 }
 
+bool petta_program_weighted_candidate_snapshot(
+    PettaProgram *program, Space *space, SymbolId head,
+    PettaEquationCandidate **candidates, size_t *candidate_count) {
+    return petta_program_candidates_copy(
+        program, space, head, true, candidates, candidate_count, NULL);
+}
+
 bool petta_program_equation_snapshot(
     PettaProgram *program, Space *space,
     Atom ***equations, size_t *equation_count) {

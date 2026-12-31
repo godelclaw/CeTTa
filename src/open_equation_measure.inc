@@ -55,7 +55,7 @@ static bool om_equations(OemMeasureProof *p, SymbolId head, unsigned arity,
                          PettaEquationCandidate **rows, size_t *count) {
     if (!head || om_declared(p->program, head) ||
         !oem_algebraic_recursive_protocol(p->program, p->petta, p->host, head, arity) ||
-        !petta_program_candidate_snapshot(p->petta, p->program->space, head, rows, count))
+        !oem_equations_of(p->program, p->petta, head, rows, count))
         return false;
     for (size_t i = 0; i < *count; ++i) {
         Atom *eq = (*rows)[i].equation;

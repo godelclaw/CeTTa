@@ -34503,14 +34503,24 @@ test-weighted-rules-elsewhere: $(BIN) tests/support/check_weighted_rules_elsewhe
 
 SUITE_ASYMPTOTIC_GATES += test-weighted-rules-elsewhere
 
+.PHONY: test-weights-cost
+# A weight in a function's body costs little: at most the plain program's work
+# again where nobody reads it, and some two dozen calls where it is read.
+test-weights-cost: $(BIN) tests/support/check_weights_cost.py
+	@$(CETTA_SCRIPT_RUN_ENV) python3 tests/support/check_weights_cost.py ./$(BIN)
+
+SUITE_ASYMPTOTIC_GATES += test-weights-cost
+
 .PHONY: test-weights-in-programs
 # Every answer has the weights that were met on its own way, each once for
 # every time it was met; a step of a fold or of a map runs with all that is
 # written in it; an argument with a weight is the argument; what a nested run
 # binds reaches whoever reads it; and a weight that nobody reads leaves the
-# program as it is.  The same on every route.
+# program as it is.  The same on every route, and where the compiled code
+# collects its garbage at every chance.
 WEIGHTS_IN_PROGRAMS_V1 = petta/fold_steps he/fold_steps \
 	petta/weights_of_each_answer he/weights_of_each_answer \
+	petta/weights_in_functions \
 	petta/unread_weights he/unread_weights \
 	he/weighted_arguments he/bindings_of_nested_runs \
 	$(if $(filter 1,$(ENABLE_LANG_PRIME)),prime/fold_steps prime/weights_of_each_answer \
@@ -34527,7 +34537,8 @@ test-weights-in-programs: $(BIN) $(WEIGHTS_IN_PROGRAMS_V1:%=tests/%.metta) \
 		esac; \
 		for route in "" CETTA_PREPARED_PURE_REFERENCE=1 CETTA_HE_SHARED_EXECUTION=0 \
 				CETTA_PREPARED_PURE_NATIVE=eager \
-				"CETTA_OPEN_EQUATIONS_REFERENCE=1 CETTA_PREPARED_PURE_REFERENCE=1"; do \
+				"CETTA_OPEN_EQUATIONS_REFERENCE=1 CETTA_PREPARED_PURE_REFERENCE=1" \
+				"CETTA_OEM_COLLECT_STRESS=1 CETTA_PREPARED_PURE_REFERENCE=1"; do \
 			env $$route $(CETTA_BIN_INVOKE) --lang $$lang $$profile tests/$$program.metta \
 				| sh tests/support/answers_agree.sh $$lang tests/$$program.metta \
 					tests/$$program.expected ./$(BIN) --lang $$lang $$profile; \
