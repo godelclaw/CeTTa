@@ -6,7 +6,12 @@ bindings, a chain of a thousand conditions, a sum of a thousand terms.  In
 PeTTa, HE and Relay a body that is four times as long costs at most six times
 as much to read, prepare and run, from a hundred parts to more than a
 thousand.  A part of a long body costs no more, each time it runs, than one of
-a short body.  And a body of twenty thousand parts runs."""
+a short body.  And a body of twenty thousand parts runs.
+
+With PeTTa's extended profile a program may add equations to `if` or `+`, so
+each part keeps its text for that case.  A body that ends in a choice is a
+search's: it too costs its length, and so does a value that grows around a
+variable that is still free."""
 import sys
 
 from instruction_count import instructions
@@ -42,6 +47,35 @@ def shared(n):
             f"!(let $t (tree {n}) (add-atom &self (= (known $t) yes)))\n!(known (tree {n}))\n")
 
 
+def around(n):
+    """Whether the variable occurs in the value is asked at each step."""
+    return ("(= (around $n $x $value) (if (== $n 0) $value (around (- $n 1) $x (cons $x (cons $value ())))))\n"
+            "(= (long $n) (let $value (around $n $free none) done))\n"
+            f"!(long {n})\n")
+
+
+CHOICE = "(superpose (0 1))"
+# In PeTTa's extended profile.
+SEARCHED = {
+    "conditions over a choice": (
+        lambda n: f"(= (sel $x) {nested(n, lambda i, t: f'(if (== $x {i}) (hit {i}) {t})', CHOICE)})\n"
+        f"!(sel {n})\n!(sel 0)\n", lambda n: [[f"(hit {n})"], ["0", "1"]]),
+    "cases over a choice": (
+        lambda n: f"(= (sel $x) {nested(n, lambda i, t: f'(case $x (({i} (hit {i})) ($_ {t})))', CHOICE)})\n"
+        f"!(sel {n})\n!(sel 0)\n", lambda n: [[f"(hit {n})"], ["0", "1"]]),
+    "a sum over a choice": (
+        lambda n: f"(= (long) {nested(n, lambda i, t: f'(+ 1 {t})', CHOICE)})\n!(long)\n",
+        lambda n: [[str(n), str(n + 1)]]),
+    "calls over a choice": (
+        lambda n: "(= (inc $x) (+ $x 1))\n"
+        f"(= (long) {nested(n, lambda i, t: f'(inc {t})', CHOICE)})\n!(long)\n",
+        lambda n: [[str(n), str(n + 1)]]),
+    "data over a choice": (
+        lambda n: f"(= (long $x) {nested(n, lambda i, t: f'(P $x {t})', CHOICE)})\n!(let $r (long 0) ok)\n",
+        lambda n: [["ok", "ok"]]),
+    "a value around a free variable": (around, lambda n: [["done"]]),
+}
+
 # What is written, and what it answers.
 KINDS = {
     "a let*": (lambda n: bindings(n) + "!(long 0)\n", lambda n: [[str(n)]]),
@@ -70,13 +104,14 @@ PETTA_ONLY = ("a let* over a choice", "a head with shared parts")
 # below a long body is the general machine's in HE and Relay.
 LANGUAGES = {
     "petta": ([100, 400, 1600], KINDS),
+    "petta extended": ([100, 400, 1600], {**KINDS, **SEARCHED}),
     "he": ([75, 300, 1200], {k: v for k, v in KINDS.items() if k not in PETTA_ONLY}),
     "relay": ([100, 400, 1600], {k: v for k, v in KINDS.items() if k not in PETTA_ONLY}),
 }
 
 
 def printed(language, answers):
-    text = " ".join(" ".join(some) if language == "petta" else "[" + ", ".join(some) + "]"
+    text = " ".join(" ".join(some) if language.startswith("petta") else "[" + ", ".join(some) + "]"
                     for some in answers)
     return text.split()
 
@@ -85,7 +120,8 @@ def main():
     cetta = sys.argv[1]
     wrong = []
     for language, (sizes, kinds) in LANGUAGES.items():
-        options = ("--lang", language)
+        name, _, profile = language.partition(" ")
+        options = ("--lang", name, *(("--profile", profile) if profile else ()))
         base = instructions(cetta, "!(+ 1 2)\n", options=options)
         for kind, (program, answers) in kinds.items():
             costs = [instructions(cetta, program(n), printed(language, answers(n)), options) - base

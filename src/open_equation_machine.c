@@ -54,6 +54,9 @@ typedef enum {
 typedef struct {
     uint8_t kind;
     uint8_t representation;
+    /* While an equation is compiled, a large text's expression has here one
+     * more than its row of the slots that the text names (OemCompile.text_slots),
+     * or zero. */
     uint32_t slot;
     uint32_t first;
     uint32_t count;
@@ -1593,6 +1596,12 @@ typedef struct {
     Atom *generic_host_inline[4];
     Atom **generic_host_exprs;
     uint32_t generic_host_len, generic_host_cap;
+    /* The templates of text that is lowered as it stands
+     * (oem_lower_pattern), and which slots the large ones name, in rows of
+     * VAR_LEN bytes and one more (oem_note_named_slots). */
+    AtomPairMemory written;
+    uint8_t *text_slots;
+    uint32_t text_slot_len, text_slot_cap;
     const char *reason;
 } OemCompile;
 
@@ -2363,6 +2372,8 @@ static const OemPatternGoal *oem_goal_of_pattern(const OemCompile *compile,
     return NULL;
 }
 
+static void oem_note_named_slots(OemCompile *compile, uint32_t template_index);
+
 static bool oem_lower_pattern(OemCompile *compile, Atom *pattern,
                               const PettaPlanNode *plan, uint32_t depth,
                               bool lists, uint32_t *out) {
@@ -2377,6 +2388,17 @@ static bool oem_lower_pattern(OemCompile *compile, Atom *pattern,
     }
     if (pattern->kind != ATOM_EXPR || pattern->expr.len == 0u)
         return oem_template_literal(compile, pattern, out);
+    /* The sources that a changed program runs lie within one another, as deep
+     * as the text is nested: without a plan a part has one template, wherever
+     * it is lowered. */
+    const bool written = !plan && !lists;
+    const AtomPair part = atom_pair(pattern, NULL);
+    const AtomPairKept *kept =
+        written ? atom_pair_memory_recall(&compile->written, part) : NULL;
+    if (kept) {
+        *out = (uint32_t)kept->result;
+        return true;
+    }
     if (lists && petta_semantics_is_cons_constraint(pattern)) {
         uint32_t head = 0u;
         uint32_t tail = 0u;
@@ -2417,6 +2439,7 @@ static bool oem_lower_pattern(OemCompile *compile, Atom *pattern,
     uint32_t *children = malloc(sizeof(*children) * count);
     if (!children)
         return oem_reject(compile, "out of memory");
+    const uint64_t begun = atom_pair_memory_begin(&compile->written, count);
     bool ok = true;
     for (uint32_t index = 0u; ok && index < count; index++)
         ok = oem_lower_pattern(compile, pattern->expr.elems[index],
@@ -2425,6 +2448,11 @@ static bool oem_lower_pattern(OemCompile *compile, Atom *pattern,
     compile->let_part_stays = within;
     ok = ok && oem_template_build(compile, children, count, out);
     free(children);
+    if (ok && written) {
+        atom_pair_memory_finish_with(&compile->written, part, begun, *out);
+        if (compile->written.cost == begun)
+            oem_note_named_slots(compile, *out);
+    }
     return ok;
 }
 
@@ -7242,17 +7270,42 @@ static bool oem_template_reads(const CettaOpenEquationProgram *program,
 }
 
 static void oem_template_fallback_reads(
-    const CettaOpenEquationProgram *program, uint32_t template_index,
-    uint8_t *flow) {
+    const OemCompile *compile, uint32_t template_index, uint8_t *flow) {
+    const CettaOpenEquationProgram *program = compile->program;
     const OemTemplate *item = &program->templates[template_index];
     if (item->kind == OEM_T_SLOT) {
         flow[item->slot] |= OEM_SLOT_FALLBACK;
         return;
     }
-    if (item->kind == OEM_T_BUILD || oem_template_is_list(item))
-        for (uint32_t child = 0u; child < item->count; child++)
-            oem_template_fallback_reads(program,
-                program->template_children[item->first + child], flow);
+    if (item->kind != OEM_T_BUILD && !oem_template_is_list(item))
+        return;
+    if (item->slot) {
+        const uint8_t *named = &compile->text_slots[
+            (size_t)(item->slot - 1u) * (compile->var_len + 1u)];
+        for (uint32_t slot = 0u; slot < compile->var_len; slot++)
+            flow[slot] |= named[slot];
+        return;
+    }
+    for (uint32_t child = 0u; child < item->count; child++)
+        oem_template_fallback_reads(compile,
+            program->template_children[item->first + child], flow);
+}
+
+/* The slots that a large text names are asked for at every text around it:
+ * it notes them once.  Without room for a row it is read again. */
+static void oem_note_named_slots(OemCompile *compile, uint32_t template_index) {
+    enum { OEM_NAMED_SLOTS_MOST = 1u << 24 };
+    const uint32_t width = compile->var_len + 1u;
+    if (width > OEM_NAMED_SLOTS_MOST ||
+        compile->text_slot_len > OEM_NAMED_SLOTS_MOST - width ||
+        !oem_reserve((void **)&compile->text_slots, &compile->text_slot_cap,
+                     compile->text_slot_len + width, sizeof(*compile->text_slots)))
+        return;
+    uint8_t *row = memset(&compile->text_slots[compile->text_slot_len], 0, width);
+    oem_template_fallback_reads(compile, template_index, row);
+    compile->program->templates[template_index].slot =
+        compile->text_slot_len / width + 1u;
+    compile->text_slot_len += width;
 }
 
 /* A case pattern binds a slot on the successful edge at its first
@@ -7410,7 +7463,7 @@ static bool oem_mark_first_stores(OemCompile *compile, OemEquation *equation) {
              * that is empty itself expects nothing. */
             if (result == UINT32_MAX || result != output)
                 oem_template_reads(program, step->pattern, flow, celled);
-            oem_template_fallback_reads(program, step->first_arg - 1u, flow);
+            oem_template_fallback_reads(compile, step->first_arg - 1u, flow);
         }
         if (step->kind == OEM_S_CALL || step->kind == OEM_S_TAIL ||
             step->kind == OEM_S_PRIM || step->kind == OEM_S_TEST) {
@@ -7507,7 +7560,7 @@ static bool oem_mark_first_stores(OemCompile *compile, OemEquation *equation) {
                  * slots acquire cells at that boundary, not on the normal
                  * path before a let's producer has even run. */
                 memcpy(entry_flow, flow, slots);
-                oem_template_fallback_reads(program, step->value, entry_flow);
+                oem_template_fallback_reads(compile, step->value, entry_flow);
                 edge_flow = entry_flow;
                 for (uint32_t slot = 0u; slot < slots; slot++)
                     mentioned[slot] |= edge_flow[slot] &
@@ -7994,6 +8047,8 @@ static bool oem_compile_equation_version(CettaOpenEquationProgram *program,
             program->read_heads_complete = false;
     }
     free(compile.generic_host_exprs);
+    atom_pair_memory_end(&compile.written);
+    free(compile.text_slots);
     free(compile.vars);
     cetta_var_index_free(&compile.var_index);
     free(compile.occurs);
@@ -10543,21 +10598,34 @@ typedef struct {
     CettaExprLen right_offset;
 } OemPair;
 
-/* A negative occurrence fact earned while this branch's bindings hold.
+#define OEM_NO_CELL UINT32_MAX
+
+/* What an atom leads to, for as long as this branch's bindings hold: to no
+ * cell (OEM_NO_CELL), or to CELL and to no other.  That cell was unbound when
+ * this was found; once it has a value, the atom leads to what its value does.
  * Collisions discard facts; the ordinary graph walk remains the fallback. */
 typedef struct {
     const Atom *atom;
-    uint64_t epoch;
+    uint32_t epoch;
+    uint32_t cell;
 } OemGroundFact;
 
-/* A component is complete when its pending children have left the walk.
- * An unchanged unsettled count certifies that no open or unresolved shared
- * graph was read within that component, even if a sibling remains open. */
+/* An expression that a walk has begun, when it had met MET open places and
+ * PENDING atoms were left: it is read when they are left again. */
 typedef struct {
     Atom *atom;
-    uint64_t unsettled;
+    uint64_t met;
     uint32_t pending;
 } OemOccursClose;
+
+/* The open places a walk has met, one after the other: unbound cells, and
+ * what may lead anywhere (OEM_NO_CELL).  Since the first SETTLED of them it
+ * has met CELL alone. */
+typedef struct {
+    uint64_t met;
+    uint64_t settled;
+    uint32_t cell;
+} OemOpenPlaces;
 
 typedef struct {
     const Atom *source;
@@ -10813,7 +10881,7 @@ struct CettaOpenEquationCursor {
     uint32_t occurs_close_cap;
     OemGroundFact *ground_facts;
     uint32_t ground_fact_cap;
-    uint64_t ground_fact_epoch;
+    uint32_t ground_fact_epoch;
     bool ground_facts_live;
     uint32_t query_var_count;
     /* The caller's variables, borrowed for the duration of one call. */
@@ -11314,25 +11382,35 @@ static inline void oem_forget_ground_facts(CettaOpenEquationCursor *cursor) {
     }
 }
 
-static inline bool oem_known_ground(const CettaOpenEquationCursor *cursor,
-                                     const Atom *atom) {
+static inline const OemGroundFact *oem_ground_fact(
+    const CettaOpenEquationCursor *cursor, const Atom *atom) {
     const OemGroundFact *fact = &cursor->ground_facts[
         oem_atom_map_hash(atom) & (cursor->ground_fact_cap - 1u)];
-    return fact->epoch == cursor->ground_fact_epoch && fact->atom == atom;
+    return fact->epoch == cursor->ground_fact_epoch && fact->atom == atom
+        ? fact : NULL;
 }
 
-static inline void oem_record_ground_atom(CettaOpenEquationCursor *cursor,
-                                         const Atom *atom) {
+static inline bool oem_known_ground(const CettaOpenEquationCursor *cursor,
+                                     const Atom *atom) {
+    const OemGroundFact *fact = oem_ground_fact(cursor, atom);
+    return fact && fact->cell == OEM_NO_CELL;
+}
+
+/* Only cursor-owned headers may be retained: external answer storage can be
+ * released independently.  A binding adds nothing to what an atom leads to;
+ * rollback and collection forget the facts. */
+static inline void oem_record_ground_fact(CettaOpenEquationCursor *cursor,
+                                          const Atom *atom, uint32_t cell) {
     if (!atom || (atom->arena_id != cursor->region.identity &&
                   (!cursor->old_ready || atom->arena_id != cursor->old.identity)))
         return;
     OemGroundFact *fact = &cursor->ground_facts[
         oem_atom_map_hash(atom) & (cursor->ground_fact_cap - 1u)];
-    *fact = (OemGroundFact){atom, cursor->ground_fact_epoch};
+    *fact = (OemGroundFact){atom, cursor->ground_fact_epoch, cell};
     cursor->ground_facts_live = true;
 }
 
-/* A ground-fact table for `used` facts: false when none could be made. */
+/* A table for `used` facts, with those it has: false when none could be made. */
 static bool oem_ground_facts_reserve(CettaOpenEquationCursor *cursor,
                                      size_t used) {
     uint32_t capacity = 64u;
@@ -11342,6 +11420,12 @@ static bool oem_ground_facts_reserve(CettaOpenEquationCursor *cursor,
         OemGroundFact *facts = calloc(capacity, sizeof(*facts));
         if (!facts)
             return false;
+        for (uint32_t at = 0u;
+             cursor->ground_facts_live && at < cursor->ground_fact_cap; at++) {
+            const OemGroundFact *fact = &cursor->ground_facts[at];
+            if (fact->atom && fact->epoch == cursor->ground_fact_epoch)
+                facts[oem_atom_map_hash(fact->atom) & (capacity - 1u)] = *fact;
+        }
         free(cursor->ground_facts);
         cursor->ground_facts = facts;
         cursor->ground_fact_cap = capacity;
@@ -11349,28 +11433,14 @@ static bool oem_ground_facts_reserve(CettaOpenEquationCursor *cursor,
     return true;
 }
 
-static void oem_record_ground_graph(CettaOpenEquationCursor *cursor,
-                                    const OemOccursSet *visited, Atom *root) {
-    if (!oem_ground_facts_reserve(cursor, visited->used))
-        return;
-    /* Only cursor-owned headers may be retained: external answer storage
-     * can be released independently. A forward binding cannot reopen a
-     * dereferenced ground graph; rollback and collection forget the facts. */
-    if (visited->used > 1u)
-        for (size_t index = 0u; index < visited->used; index++)
-            oem_record_ground_atom(
-                cursor, visited->buckets[visited->dense[index]].source);
-    oem_record_ground_atom(cursor, root);
-}
-
-static inline void oem_record_ground(CettaOpenEquationCursor *cursor,
-                                     const OemOccursSet *visited, Atom *root) {
-    /* Repeated shallow graphs reuse the table without another capacity
-     * calculation or a scan of the traversal's empty inline buckets. */
-    if (visited->used <= 1u && cursor->ground_fact_cap)
-        oem_record_ground_atom(cursor, root);
-    else
-        oem_record_ground_graph(cursor, visited, root);
+static inline void oem_open_place(OemOpenPlaces *places, uint32_t cell) {
+    if (cell != places->cell) {
+        places->cell = cell;
+        places->settled = places->met;
+    }
+    places->met++;
+    if (cell == OEM_NO_CELL)
+        places->settled = places->met;
 }
 
 /* Does cell `index` occur in `atom`? The dereferenced graph is fixed
@@ -11379,76 +11449,64 @@ static inline void oem_record_ground(CettaOpenEquationCursor *cursor,
  * values an occurs check meets are small, and a walk of a few expansions
  * needs no table to end: a shared expression is only read again.  So a walk
  * starts without one (oem_occurs_walk), and one that outgrows that budget
- * goes on from where it is with a table of the expressions it expanded
+ * begins again with a table of the expressions it expands
  * (oem_occurs_tabled). */
 enum { OEM_OCCURS_UNTABLED_EXPANSIONS = 16u };
 
-/* The walk past its budget: the expressions it expanded seed the table,
- * and the `len` pending atoms of the cursor's walk are read on. */
+/* The walk past its budget.  Of every expression that it has read whole it
+ * keeps what that leads to, if that is one cell or none: a value that grows
+ * around a variable is not read again at every step. */
 static __attribute__((noinline)) bool oem_occurs_tabled(
     CettaOpenEquationCursor *cursor, uint32_t index, Atom *atom,
-    uint32_t len, Atom *const *expanded, uint32_t expanded_len, bool open,
-    bool *failed, bool cached) {
-    bool found = false;
-    uint64_t unsettled = open ? 1u : 0u;
+    bool *failed) {
+    OemOpenPlaces places = {.cell = OEM_NO_CELL};
+    uint32_t len = 0u;
     uint32_t close_len = 0u;
     /* Completion metadata is optional: allocation failure leaves the
      * ordinary occurrence walk and its result intact. */
-    bool certificates = oem_ground_facts_reserve(cursor, expanded_len + 1u) &&
+    bool certificates =
+        oem_ground_facts_reserve(cursor, OEM_OCCURS_UNTABLED_EXPANSIONS + 1u) &&
         oem_reserve((void **)&cursor->occurs_close,
                     &cursor->occurs_close_cap, 16u, sizeof(*cursor->occurs_close));
     OemOccursSet *visited = &cursor->occurs_seen;
     visited->used = 0u;
-    for (uint32_t at = 0u; !*failed && at < expanded_len; at++) {
-        bool first;
-        if (!oem_occurs_set_mark(visited, expanded[at], &first))
-            *failed = true;
-    }
-    while (!*failed) {
+    cursor->walk[len++] = atom;
+    for (;;) {
         while (certificates && close_len &&
                cursor->occurs_close[close_len - 1u].pending == len) {
-            OemOccursClose completed = cursor->occurs_close[--close_len];
-            if (completed.unsettled == unsettled)
-                oem_record_ground_atom(cursor, completed.atom);
+            OemOccursClose read = cursor->occurs_close[--close_len];
+            if (read.met == places.met)
+                oem_record_ground_fact(cursor, read.atom, OEM_NO_CELL);
+            else if (read.met >= places.settled)
+                oem_record_ground_fact(cursor, read.atom, places.cell);
         }
         if (!len)
-            break;
+            return false;
         Atom *current = oem_deref(cursor, cursor->walk[--len]);
-        uint32_t other = 0u;
-        if (oem_is_cell(cursor, current, &other)) {
-            open = true;
-            if (unsettled == UINT64_MAX)
-                certificates = false;
-            else
-                unsettled++;
-            if (other == index) {
-                found = true;
-                break;
-            }
+        uint32_t cell = 0u;
+        if (oem_is_cell(cursor, current, &cell)) {
+            if (cell == index)
+                return true;
+            oem_open_place(&places, cell);
             continue;
         }
-        if (current->kind == ATOM_VAR) {
-            open = true;
-            if (unsettled == UINT64_MAX)
-                certificates = false;
-            else
-                unsettled++;
-        }
-        if (current->kind != ATOM_EXPR || !atom_has_vars(current) ||
-            ((cached || certificates) && oem_known_ground(cursor, current)))
+        if (current->kind == ATOM_VAR)
+            oem_open_place(&places, OEM_NO_CELL);
+        if (current->kind != ATOM_EXPR || !atom_has_vars(current))
             continue;
+        const OemGroundFact *fact = cursor->ground_fact_cap
+            ? oem_ground_fact(cursor, current) : NULL;
+        if (fact) {
+            if (fact->cell != OEM_NO_CELL)
+                cursor->walk[len++] = cursor->cell_names[fact->cell];
+            continue;
+        }
         bool first;
-        if (!oem_occurs_set_mark(visited, current, &first)) {
-            *failed = true;
+        if (!oem_occurs_set_mark(visited, current, &first))
             break;
-        }
         if (!first) {
-            /* A seen graph without a completed certificate may be open.
-             * Conservatively prevent its containing node being certified. */
-            if (unsettled == UINT64_MAX)
-                certificates = false;
-            else
-                unsettled++;
+            /* A graph that was read and has no fact may lead anywhere. */
+            oem_open_place(&places, OEM_NO_CELL);
             continue;
         }
         if (certificates) {
@@ -11459,7 +11517,7 @@ static __attribute__((noinline)) bool oem_occurs_tabled(
                 certificates = false;
             else {
                 cursor->occurs_close[close_len++] =
-                    (OemOccursClose){current, unsettled, len};
+                    (OemOccursClose){current, places.met, len};
                 if (visited->used > cursor->ground_fact_cap &&
                     cursor->ground_fact_cap < 65536u)
                     (void)oem_ground_facts_reserve(cursor, visited->used);
@@ -11467,16 +11525,13 @@ static __attribute__((noinline)) bool oem_occurs_tabled(
         }
         if (current->expr.len > UINT32_MAX - len ||
             !oem_reserve((void **)&cursor->walk, &cursor->walk_cap,
-                         len + current->expr.len, sizeof(*cursor->walk))) {
-            *failed = true;
+                         len + current->expr.len, sizeof(*cursor->walk)))
             break;
-        }
         for (CettaExprIndex child = 0u; child < current->expr.len; child++)
             cursor->walk[len++] = current->expr.elems[child];
     }
-    if (!found && !open && !*failed)
-        oem_record_ground(cursor, visited, atom);
-    return found;
+    *failed = true;
+    return false;
 }
 
 static inline __attribute__((always_inline)) bool oem_occurs_walk(
@@ -11505,15 +11560,18 @@ static inline __attribute__((always_inline)) bool oem_occurs_walk(
         }
         if (current->kind == ATOM_VAR)
             open = true;
-        if (current->kind != ATOM_EXPR || !atom_has_vars(current) ||
-            (cached && oem_known_ground(cursor, current)))
+        if (current->kind != ATOM_EXPR || !atom_has_vars(current))
             continue;
-        if (expanded_len == OEM_OCCURS_UNTABLED_EXPANSIONS) {
+        const OemGroundFact *fact =
+            cached ? oem_ground_fact(cursor, current) : NULL;
+        if (fact) {
             /* The slot `current` was read from is still the walk's. */
-            cursor->walk[len++] = current;
-            return oem_occurs_tabled(cursor, index, atom, len, expanded,
-                                     expanded_len, open, failed, cached);
+            if (fact->cell != OEM_NO_CELL)
+                cursor->walk[len++] = cursor->cell_names[fact->cell];
+            continue;
         }
+        if (expanded_len == OEM_OCCURS_UNTABLED_EXPANSIONS)
+            return oem_occurs_tabled(cursor, index, atom, failed);
         expanded[expanded_len++] = current;
         if (current->expr.len > UINT32_MAX - len ||
             !oem_reserve((void **)&cursor->walk, &cursor->walk_cap,
@@ -11526,8 +11584,8 @@ static inline __attribute__((always_inline)) bool oem_occurs_walk(
     }
     if (!open && oem_ground_facts_reserve(cursor, expanded_len + 1u)) {
         for (uint32_t at = 0u; at < expanded_len; at++)
-            oem_record_ground_atom(cursor, expanded[at]);
-        oem_record_ground_atom(cursor, atom);
+            oem_record_ground_fact(cursor, expanded[at], OEM_NO_CELL);
+        oem_record_ground_fact(cursor, atom, OEM_NO_CELL);
     }
     return false;
 }

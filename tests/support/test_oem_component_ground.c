@@ -409,6 +409,156 @@ static void shared_entry_facts(CettaOpenEquationCursor *cursor, Atom *x, Atom *y
     checks += 11u;
 }
 
+/* Values over a few cells, sharing their parts: the nodes, each made of nodes
+ * before it, then the cells, then a closed atom.  LEADS has the unbound cells
+ * that each of them leads to, read off the parts and the bindings without the
+ * walker. */
+enum { MET_NODES = 120, MET_CELLS = 6, MET_CLOSED = MET_NODES + MET_CELLS,
+       MET_ATOMS, MET_PARTS = 3 };
+typedef struct {
+    Atom *atoms[MET_ATOMS];
+    unsigned parts[MET_NODES][MET_PARTS];
+    uint64_t leads[MET_ATOMS];
+    uint32_t random;
+} MetValues;
+
+static unsigned any_below(MetValues *met, unsigned bound) {
+    met->random = met->random * 1664525u + 1013904223u;
+    return (met->random >> 8) % bound;
+}
+
+static uint64_t leads(const CettaOpenEquationCursor *cursor,
+                      const MetValues *met, const Atom *atom) {
+    uint32_t cell;
+    if (oem_is_cell(cursor, atom, &cell))
+        return met->leads[MET_NODES + cell];
+    for (unsigned at = 0u; at < MET_ATOMS; at++)
+        if (met->atoms[at] == atom)
+            return met->leads[at];
+    assert(false);
+    return 0u;
+}
+
+static void find_leads(const CettaOpenEquationCursor *cursor, MetValues *met) {
+    memset(met->leads, 0, sizeof met->leads);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (unsigned at = 0u; at < MET_CLOSED; at++) {
+            uint64_t found = 0u;
+            if (at < MET_NODES) {
+                for (unsigned part = 0u; part < MET_PARTS; part++)
+                    found |= met->leads[met->parts[at][part]];
+            } else {
+                Atom *value = cursor->cells[at - MET_NODES];
+                found = value ? leads(cursor, met, value)
+                              : UINT64_C(1) << (at - MET_NODES);
+            }
+            changed |= found != met->leads[at];
+            met->leads[at] = found;
+        }
+    }
+}
+
+/* Whatever the cursor remembers of these values is so.  Counts what leads to
+ * one cell and what leads to none. */
+static void remembered_is_so(const CettaOpenEquationCursor *cursor,
+                             const MetValues *met, uint64_t counts[2]) {
+    for (uint32_t at = 0u;
+         cursor->ground_facts_live && at < cursor->ground_fact_cap; at++) {
+        const OemGroundFact *fact = &cursor->ground_facts[at];
+        if (!fact->atom || fact->epoch != cursor->ground_fact_epoch)
+            continue;
+        const bool none = fact->cell == OEM_NO_CELL;
+        assert(leads(cursor, met, fact->atom) ==
+               (none ? 0u : met->leads[MET_NODES + fact->cell]));
+        counts[none]++;
+        checks++;
+    }
+}
+
+/* Cells meet such values in a random order, and are bound to some.  The walk
+ * finds what the bindings say, and what it remembers stays so through later
+ * bindings and rollback. */
+static void walks_remember_what_values_lead_to(Arena *source) {
+    CettaOpenEquationProgram program = {0};
+    program.spelling = symbol_intern_cstr(g_symbols, "met-cell");
+    CettaOpenEquationCursor cursor = {.program = &program, .epoch = {31u}};
+    arena_init_detached(&cursor.names);
+    arena_init_detached(&cursor.region);
+    static MetValues met;
+    uint64_t counts[2] = {0u, 0u};
+    Atom *tag = atom_symbol(source, "Node");
+    met.atoms[MET_CLOSED] = atom_symbol(source, "done");
+    for (unsigned cell = 0u; cell < MET_CELLS; cell++)
+        assert((met.atoms[MET_NODES + cell] = oem_new_cell(&cursor)));
+    for (unsigned round = 0u; round < 1500u; round++) {
+        OemFrame frames[2] = {{.mark = arena_mark(&cursor.region),
+                               .cell_mark = cursor.cell_len}};
+        cursor.frames = frames;
+        cursor.frame_len = 1u;
+        const unsigned cells = 1u + any_below(&met, MET_CELLS);
+        const unsigned near = 1u + any_below(&met, 8u);
+        for (unsigned node = 0u; node < MET_NODES; node++) {
+            Atom *items[MET_PARTS + 1u] = {tag};
+            for (unsigned part = 0u; part < MET_PARTS; part++) {
+                const unsigned kind = any_below(&met, 8u);
+                /* The first part of all keeps the node open. */
+                const unsigned at = node && kind < 3u + 2u * (part == 1u)
+                    ? node - 1u - any_below(&met, node < near ? node : near)
+                    : part == 0u || kind < 6u
+                    ? MET_NODES + any_below(&met, cells) : MET_CLOSED;
+                met.parts[node][part] = at;
+                items[part + 1u] = met.atoms[at];
+            }
+            met.atoms[node] = atom_expr(&cursor.region, items, MET_PARTS + 1u);
+        }
+        find_leads(&cursor, &met);
+        for (unsigned step = 0u; step < 14u; step++) {
+            if (step == 5u) {
+                frames[1] = (OemFrame){.mark = arena_mark(&cursor.region),
+                    .cell_mark = cursor.cell_len, .trail_mark = cursor.trail_len};
+                cursor.frame_len = 2u;
+            } else if (step == 10u) {
+                oem_restore(&cursor, &frames[1]);
+                cursor.frame_len = 1u;
+                find_leads(&cursor, &met);
+                remembered_is_so(&cursor, &met, counts);
+            }
+            const unsigned cell = any_below(&met, MET_CELLS);
+            if (cursor.cells[cell])
+                continue;
+            Atom *value = met.atoms[MET_NODES - 1u -
+                                    any_below(&met, 1u + 30u * (step % 4u))];
+            bool failed = false;
+            const bool occurs = oem_occurs(&cursor, cell, value, &failed);
+            assert(!failed &&
+                   occurs == ((leads(&cursor, &met, value) >> cell & 1u) != 0u));
+            checks++;
+            remembered_is_so(&cursor, &met, counts);
+            if (step % 3u)
+                continue;
+            if (occurs)
+                value = met.atoms[any_below(&met, 4u)
+                    ? MET_CLOSED : MET_NODES + any_below(&met, cells)];
+            const bool within = leads(&cursor, &met, value) >> cell & 1u;
+            assert(oem_unify(&cursor, met.atoms[MET_NODES + cell], value) ==
+                       OEM_UNIFY_OK || within);
+            find_leads(&cursor, &met);
+            remembered_is_so(&cursor, &met, counts);
+        }
+        oem_restore(&cursor, &frames[0]);
+    }
+    /* Both kinds were there to be wrong. */
+    assert(counts[0] > 5000u && counts[1] > 5000u);
+    cursor.frames = NULL;
+    cursor.frame_len = 0u;
+    free(cursor.cells); free(cursor.cell_names); free(cursor.trail);
+    free(cursor.pairs); free(cursor.walk); free(cursor.occurs_close);
+    free(cursor.occurs_seen.buckets); free(cursor.occurs_seen.dense);
+    free(cursor.ground_facts);
+    arena_free(&cursor.region); arena_free(&cursor.names);
+}
+
 /* Every suffix of an interleaved two-coordinate relation. A blank
  * position on the left imposes no test. An open input imposes none
  * either. The second test is inside a constructor of known length.
@@ -487,6 +637,7 @@ int main(void) {
     arena_init_detached(&cursor.region);
     Arena source;
     arena_init_detached(&source);
+    walks_remember_what_values_lead_to(&source);
     Atom *tag = atom_symbol(&source, "Node");
     Atom *done = atom_symbol(&source, "done");
     Atom *x = oem_new_cell(&cursor);
@@ -562,7 +713,8 @@ int main(void) {
         checks++;
     }
     printf("PASS: %llu occurrence, paired selection and root-read checks, closed components with "
-           "open siblings, duplicate open DAGs, aliases, cycles, rollback "
+           "open siblings, duplicate open DAGs, aliases, cycles, rollback, "
+           "values that lead to one cell, "
            "logical headers and optional-allocation failure\n", (unsigned long long)checks);
     free(cursor.cells);
     free(cursor.cell_names);
